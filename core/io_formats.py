@@ -1,0 +1,559 @@
+"""I/O support for FITS sequences, SER videos, Bayer utilities, and FITS/TIFF/PNG export."""
+
+from __future__ import annotations
+
+import glob
+import os
+import struct
+import warnings
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+from PIL import Image
+
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+
+BAYER_PATTERNS = ("GBRG", "RGGB", "GRBG", "BGGR")
+
+# Top-left 2x2 mapping in TOP-DOWN image coordinates (y%2, x%2) -> channel index (0=R, 1=G, 2=B)
+_BAYER_MAP = {
+    "RGGB": ((0, 1), (1, 2)),
+    "GRBG": ((1, 0), (2, 1)),
+    "GBRG": ((1, 2), (0, 1)),
+    "BGGR": ((2, 1), (1, 0)),
+}
+
+_SER_COLOR_IDS = {
+    0: ("MONO", False, None),
+    8: ("RGGB", True, "RGGB"),
+    9: ("GRBG", True, "GRBG"),
+    10: ("GBRG", True, "GBRG"),
+    11: ("BGGR", True, "BGGR"),
+    100: ("RGB", True, None),
+    101: ("BGR", True, None),
+}
+
+
+def bayer_masks(height: int, width: int, pattern: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return boolean (r_mask, g_mask, b_mask) for a top-down crop starting at even global origin."""
+    pat = pattern.upper()
+    if pat not in _BAYER_MAP:
+        raise ValueError(f"Unsupported Bayer pattern: {pattern}")
+    m = _BAYER_MAP[pat]
+    yy, xx = np.mgrid[0:height, 0:width]
+    gy = yy & 1
+    gx = xx & 1
+    ch = np.empty((height, width), dtype=np.uint8)
+    ch[(gy == 0) & (gx == 0)] = m[0][0]
+    ch[(gy == 0) & (gx == 1)] = m[0][1]
+    ch[(gy == 1) & (gx == 0)] = m[1][0]
+    ch[(gy == 1) & (gx == 1)] = m[1][1]
+    return ch == 0, ch == 1, ch == 2
+
+
+def bayer_channel_slices(pattern: str) -> Dict[str, Tuple[int, int]]:
+    """Return {(dy, dx)} slices for R, G1, G2, B in a 2x2 top-down Bayer cell."""
+    pat = pattern.upper()
+    m = _BAYER_MAP[pat]
+    res: Dict[str, Tuple[int, int]] = {}
+    g_count = 0
+    for dy in (0, 1):
+        for dx in (0, 1):
+            c = m[dy][dx]
+            if c == 0:
+                res["R"] = (dy, dx)
+            elif c == 2:
+                res["B"] = (dy, dx)
+            else:
+                g_count += 1
+                res[f"G{g_count}"] = (dy, dx)
+    return res
+
+
+def _conv2d_3x3(img: np.ndarray, k: np.ndarray) -> np.ndarray:
+    p = np.pad(img, 1, mode="edge")
+    out = np.zeros_like(img, dtype=np.float64)
+    h, w = img.shape
+    for dy in range(3):
+        for dx in range(3):
+            wgt = k[dy, dx]
+            if wgt != 0.0:
+                out += wgt * p[dy : dy + h, dx : dx + w]
+    return out
+
+
+def quick_debayer(raw: np.ndarray, pattern: str, y0_parity: int = 0, x0_parity: int = 0) -> np.ndarray:
+    """Fast pure-NumPy 3x3 bilinear debayer for live preview."""
+    raw_f = raw.astype(np.float64)
+    h, w = raw_f.shape
+    pat = pattern.upper()
+    m = _BAYER_MAP[pat]
+    yy, xx = np.mgrid[0:h, 0:w]
+    gy = (yy + y0_parity) & 1
+    gx = (xx + x0_parity) & 1
+    ch = np.empty((h, w), dtype=np.uint8)
+    ch[(gy == 0) & (gx == 0)] = m[0][0]
+    ch[(gy == 0) & (gx == 1)] = m[0][1]
+    ch[(gy == 1) & (gx == 0)] = m[1][0]
+    ch[(gy == 1) & (gx == 1)] = m[1][1]
+
+    r_mask = (ch == 0).astype(np.float64)
+    g_mask = (ch == 1).astype(np.float64)
+    b_mask = (ch == 2).astype(np.float64)
+
+    k_rb = np.array([[0.25, 0.5, 0.25], [0.5, 1.0, 0.5], [0.25, 0.5, 0.25]])
+    k_g = np.array([[0.0, 0.25, 0.0], [0.25, 1.0, 0.25], [0.0, 0.25, 0.0]])
+    r = _conv2d_3x3(raw_f * r_mask, k_rb)
+    g = _conv2d_3x3(raw_f * g_mask, k_g)
+    b = _conv2d_3x3(raw_f * b_mask, k_rb)
+    return np.stack([r, g, b], axis=-1)
+
+
+def parse_fits_header(fp) -> Tuple[Dict[str, str], int]:
+    """Parse ASCII FITS header from an open binary file, returning (header_dict, data_offset)."""
+    header: Dict[str, str] = {}
+    offset = 0
+    while True:
+        block = fp.read(2880)
+        if len(block) < 2880:
+            raise ValueError("Unexpected EOF while reading FITS header")
+        offset += 2880
+        end_found = False
+        for i in range(0, 2880, 80):
+            card = block[i : i + 80].decode("ascii", errors="replace")
+            key = card[:8].strip()
+            if key == "END":
+                end_found = True
+                break
+            if "=" in card:
+                val_part = card.split("=", 1)[1].split("/", 1)[0].strip()
+                header[key] = val_part.strip("' ")
+        if end_found:
+            break
+    return header, offset
+
+
+def parse_date_obs_seconds(date_str: Optional[str]) -> Optional[float]:
+    """Parse ISO DATE-OBS string to seconds-of-day (handles midnight rollover later)."""
+    if not date_str:
+        return None
+    try:
+        if "T" in date_str:
+            t_part = date_str.split("T", 1)[1]
+            h, m, s = t_part.split(":")
+            return int(h) * 3600.0 + int(m) * 60.0 + float(s)
+    except Exception:
+        return None
+    return None
+
+
+def read_fits_frame_topdown(path: str, y_band_td: Optional[Tuple[int, int]] = None) -> Tuple[Dict[str, str], np.ndarray]:
+    """
+    Read a 2D FITS frame and return (header, array_topdown).
+    If y_band_td=(y0_td, y1_td) is given (in top-down coords), only reads those rows from disk!
+    """
+    with open(path, "rb") as f:
+        header, data_offset = parse_fits_header(f)
+        w = int(header["NAXIS1"])
+        h = int(header["NAXIS2"])
+        bitpix = int(header["BITPIX"])
+        bzero = float(header.get("BZERO", 0.0))
+        bscale = float(header.get("BSCALE", 1.0))
+        roworder = header.get("ROWORDER", "BOTTOM-UP").upper()
+        is_bottom_up = roworder != "TOP-DOWN"
+
+        if bitpix == 8:
+            dt = np.dtype(np.uint8)
+        elif bitpix == 16:
+            dt = np.dtype(">i2")
+        elif bitpix == -32:
+            dt = np.dtype(">f4")
+        elif bitpix == 32:
+            dt = np.dtype(">i4")
+        else:
+            raise ValueError(f"Unsupported FITS BITPIX={bitpix} in {path}")
+
+        bpp = dt.itemsize
+        if y_band_td is None:
+            raw = f.read(w * h * bpp)
+            arr = np.frombuffer(raw, dtype=dt).reshape((h, w))
+            if is_bottom_up:
+                arr = arr[::-1, :]
+        else:
+            y0_td, y1_td = y_band_td
+            bh = y1_td - y0_td
+            if is_bottom_up:
+                raw_y0 = h - y1_td
+                f.seek(data_offset + raw_y0 * w * bpp)
+                raw = f.read(w * bh * bpp)
+                arr = np.frombuffer(raw, dtype=dt).reshape((bh, w))[::-1, :]
+            else:
+                f.seek(data_offset + y0_td * w * bpp)
+                raw = f.read(w * bh * bpp)
+                arr = np.frombuffer(raw, dtype=dt).reshape((bh, w))
+
+        if bscale != 1.0 or bzero != 0.0:
+            arr = arr.astype(np.float64) * bscale + bzero
+            # Convert unsigned 16-bit (BITPIX=16, BZERO=32768) cleanly to uint16
+            if bitpix == 16 and abs(bzero - 32768.0) < 1e-3 and abs(bscale - 1.0) < 1e-6:
+                arr = np.clip(np.round(arr), 0, 65535).astype(np.uint16)
+        else:
+            arr = arr.copy()
+
+    return header, arr
+
+
+@dataclass
+class SERInfo:
+    path: str
+    width: int
+    height: int
+    pixel_depth: int
+    color_id: int
+    little_endian: bool
+    frame_count: int
+    has_timestamps: bool
+    detected_bayer: Optional[str]
+
+
+def parse_ser_header(path: str) -> SERInfo:
+    with open(path, "rb") as f:
+        hdr = f.read(178)
+        if len(hdr) < 178:
+            raise ValueError(f"Invalid SER file (too small): {path}")
+        # Header offsets per SER v3 specification
+        color_id = struct.unpack_from("<i", hdr, 18)[0]
+        little_endian = struct.unpack_from("<i", hdr, 22)[0] != 0
+        width = struct.unpack_from("<i", hdr, 26)[0]
+        height = struct.unpack_from("<i", hdr, 30)[0]
+        pixel_depth = struct.unpack_from("<i", hdr, 34)[0]
+        frame_count = struct.unpack_from("<i", hdr, 38)[0]
+
+    file_size = os.path.getsize(path)
+    planes = 3 if color_id in (100, 101) else 1
+    bps = 1 if pixel_depth <= 8 else 2
+    expected_data = 178 + frame_count * width * height * planes * bps
+    has_ts = file_size >= expected_data + frame_count * 8
+    det_bayer = _SER_COLOR_IDS.get(color_id, (None, None, None))[2]
+    return SERInfo(
+        path=path,
+        width=width,
+        height=height,
+        pixel_depth=pixel_depth,
+        color_id=color_id,
+        little_endian=little_endian,
+        frame_count=frame_count,
+        has_timestamps=has_ts,
+        detected_bayer=det_bayer,
+    )
+
+
+class FrameSequence:
+    """Unified random-access sequence reader for a FITS folder or a single SER file (always TOP-DOWN)."""
+
+    def __init__(self, source_path: str):
+        self.source_path = source_path
+        self.kind: str = ""
+        self.files: List[str] = []
+        self.ser_info: Optional[SERInfo] = None
+        self.width: int = 0
+        self.height: int = 0
+        self.raw_max: float = 255.0
+        self.bitpix: int = 8
+        self.is_bottom_up_fits: bool = False
+        self.detected_bayer: Optional[str] = None
+        self.frame_names: List[str] = []
+        self._timestamps_cache: Optional[np.ndarray] = None
+
+        if os.path.isdir(source_path):
+            self.kind = "fits_dir"
+            pats = ("*.fit", "*.fits", "*.FIT", "*.FITS")
+            found: List[str] = []
+            for p in pats:
+                found.extend(glob.glob(os.path.join(source_path, p)))
+            dedup = {os.path.normcase(os.path.abspath(p)): p for p in found}
+            all_fits = sorted(dedup.values())
+            raw_fits = [p for p in all_fits if not os.path.basename(p).startswith("AstroDrizzle_")]
+            self.files = raw_fits if raw_fits else all_fits
+            if not self.files:
+                raise ValueError(f"文件夹中未找到 .fit / .fits 文件: {source_path}")
+            self.frame_names = [os.path.basename(p) for p in self.files]
+
+            with open(self.files[0], "rb") as f:
+                hdr, _ = parse_fits_header(f)
+            if int(hdr.get("NAXIS", 2)) != 2:
+                raise ValueError("仅支持未 Debayer 的二维原始 FITS 帧 (NAXIS=2)")
+            self.width = int(hdr["NAXIS1"])
+            self.height = int(hdr["NAXIS2"])
+            self.bitpix = int(hdr["BITPIX"])
+            self.is_bottom_up_fits = hdr.get("ROWORDER", "BOTTOM-UP").upper() != "TOP-DOWN"
+            bayer_kw = hdr.get("BAYERPAT", "").upper()
+            if bayer_kw in BAYER_PATTERNS:
+                self.detected_bayer = bayer_kw
+            if self.bitpix == 8:
+                self.raw_max = float(hdr.get("DATAMAX", 255.0))
+            elif self.bitpix == 16:
+                self.raw_max = float(hdr.get("DATAMAX", 65535.0))
+            else:
+                self.raw_max = 1.0
+
+        elif os.path.isfile(source_path) and source_path.lower().endswith(".ser"):
+            self.kind = "ser"
+            self.ser_info = parse_ser_header(source_path)
+            if self.ser_info.color_id in (100, 101):
+                raise ValueError("当前 SER 已是 RGB 彩色格式，请选择未 Debayer 的原始 Bayer/Mono SER")
+            self.width = self.ser_info.width
+            self.height = self.ser_info.height
+            self.bitpix = 8 if self.ser_info.pixel_depth <= 8 else 16
+            self.raw_max = float((1 << self.ser_info.pixel_depth) - 1)
+            self.detected_bayer = self.ser_info.detected_bayer
+            self.frame_names = [f"f{i + 1:05d}" for i in range(self.ser_info.frame_count)]
+        else:
+            raise ValueError(f"不支持的输入源: {source_path}")
+
+    def __len__(self) -> int:
+        if self.kind == "fits_dir":
+            return len(self.files)
+        assert self.ser_info is not None
+        return self.ser_info.frame_count
+
+    def read_frame(self, idx: int, y_band_td: Optional[Tuple[int, int]] = None) -> Tuple[np.ndarray, Optional[float]]:
+        """Read frame `idx` in TOP-DOWN coordinates, returning (array, timestamp_sec_or_None)."""
+        if self.kind == "fits_dir":
+            hdr, arr = read_fits_frame_topdown(self.files[idx], y_band_td=y_band_td)
+            ts = parse_date_obs_seconds(hdr.get("DATE-OBS"))
+            return arr, ts
+
+        assert self.ser_info is not None
+        info = self.ser_info
+        bps = 1 if info.pixel_depth <= 8 else 2
+        frame_bytes = info.width * info.height * bps
+        dt = np.dtype(np.uint8) if bps == 1 else (np.dtype("<u2") if info.little_endian else np.dtype(">u2"))
+        offset = 178 + idx * frame_bytes
+        with open(info.path, "rb") as f:
+            if y_band_td is None:
+                f.seek(offset)
+                raw = f.read(frame_bytes)
+                arr = np.frombuffer(raw, dtype=dt).reshape((info.height, info.width)).copy()
+            else:
+                y0, y1 = y_band_td
+                bh = y1 - y0
+                f.seek(offset + y0 * info.width * bps)
+                raw = f.read(bh * info.width * bps)
+                arr = np.frombuffer(raw, dtype=dt).reshape((bh, info.width)).copy()
+        ts = None
+        if info.has_timestamps:
+            ts = float(self.get_ser_timestamps()[idx])
+        return arr, ts
+
+    def get_ser_timestamps(self) -> np.ndarray:
+        if self._timestamps_cache is not None:
+            return self._timestamps_cache
+        assert self.ser_info is not None
+        info = self.ser_info
+        n = info.frame_count
+        if not info.has_timestamps:
+            self._timestamps_cache = np.arange(n, dtype=np.float64) / 30.0
+            return self._timestamps_cache
+        bps = 1 if info.pixel_depth <= 8 else 2
+        ts_offset = 178 + n * info.width * info.height * bps
+        with open(info.path, "rb") as f:
+            f.seek(ts_offset)
+            ticks = np.frombuffer(f.read(n * 8), dtype="<i8")
+        # Convert 100ns ticks relative to frame 0 into seconds
+        t_sec = (ticks - ticks[0]).astype(np.float64) * 1e-7
+        self._timestamps_cache = t_sec
+        return self._timestamps_cache
+
+
+def _format_fits_card(key: str, value, comment: str = "") -> bytes:
+    key_str = f"{key:<8s}"
+    if isinstance(value, bool):
+        val_str = f"{'T' if value else 'F':>20s}"
+    elif isinstance(value, int):
+        val_str = f"{value:>20d}"
+    elif isinstance(value, float):
+        val_str = f"{value:>20.10G}"
+    elif isinstance(value, str):
+        s = f"'{value}'"
+        val_str = f"{s:<20s}"
+    else:
+        raise TypeError(f"Unsupported FITS value type: {type(value)}")
+    card = f"{key_str}= {val_str}"
+    if comment:
+        card += f" / {comment}"
+    return card[:80].ljust(80).encode("ascii")
+
+
+def write_fits_float32(
+    path: str,
+    img_topdown_0to1: np.ndarray,
+    is_color: bool,
+    extra_cards: Optional[List[Tuple[str, object, str]]] = None,
+) -> None:
+    """
+    Write standard 32-bit float FITS in BOTTOM-UP orientation (matching PixInsight/Siril).
+    If is_color=True: shape=(H, W, 3) -> written as NAXIS=3, (3, H, W).
+    If is_color=False: shape=(H, W) -> written as NAXIS=2, (H, W).
+    """
+    if is_color:
+        if img_topdown_0to1.ndim != 3 or img_topdown_0to1.shape[2] != 3:
+            raise ValueError("Color FITS expects (H, W, 3)")
+        h, w, _ = img_topdown_0to1.shape
+        bu = img_topdown_0to1[::-1, :, :].astype(">f4")
+        planes = np.ascontiguousarray(np.transpose(bu, (2, 0, 1)), dtype=">f4")
+        cards = [
+            _format_fits_card("SIMPLE", True, "Standard FITS format"),
+            _format_fits_card("BITPIX", -32, "IEEE 32-bit floating point"),
+            _format_fits_card("NAXIS", 3, "3D RGB image cube"),
+            _format_fits_card("NAXIS1", w, "Width in pixels"),
+            _format_fits_card("NAXIS2", h, "Height in pixels"),
+            _format_fits_card("NAXIS3", 3, "RGB planes (R, G, B)"),
+            _format_fits_card("EXTEND", True),
+            _format_fits_card("ROWORDER", "BOTTOM-UP", "Standard FITS / PixInsight row order"),
+            _format_fits_card("CTYPE3", "RGB", "Color planes"),
+        ]
+    else:
+        arr2d = img_topdown_0to1[:, :, 0] if img_topdown_0to1.ndim == 3 else img_topdown_0to1
+        h, w = arr2d.shape
+        planes = np.ascontiguousarray(arr2d[::-1, :], dtype=">f4")
+        cards = [
+            _format_fits_card("SIMPLE", True, "Standard FITS format"),
+            _format_fits_card("BITPIX", -32, "IEEE 32-bit floating point"),
+            _format_fits_card("NAXIS", 2, "2D Monochrome image"),
+            _format_fits_card("NAXIS1", w, "Width in pixels"),
+            _format_fits_card("NAXIS2", h, "Height in pixels"),
+            _format_fits_card("EXTEND", True),
+            _format_fits_card("ROWORDER", "BOTTOM-UP", "Standard FITS / PixInsight row order"),
+        ]
+
+    cards.extend([
+        _format_fits_card("DATAMIN", 0.0, "Normalized linear scale [0, 1]"),
+        _format_fits_card("DATAMAX", 1.0, "Normalized linear scale [0, 1]"),
+    ])
+    if extra_cards:
+        for k, v, c in extra_cards:
+            cards.append(_format_fits_card(k, v, c))
+    cards.append("END".ljust(80).encode("ascii"))
+
+    hdr_bytes = b"".join(cards)
+    hdr_bytes += b" " * ((2880 - (len(hdr_bytes) % 2880)) % 2880)
+    raw_bytes = planes.tobytes()
+    pad_dat = (2880 - (len(raw_bytes) % 2880)) % 2880
+    with open(path, "wb") as f:
+        f.write(hdr_bytes)
+        f.write(raw_bytes)
+        f.write(b"\x00" * pad_dat)
+
+
+def write_tiff_uint16(path: str, img_topdown_0to1: np.ndarray, is_color: bool) -> None:
+    """Write standard uncompressed 16-bit little-endian TIFF (RGB or Grayscale) in TOP-DOWN orientation."""
+    if is_color:
+        if img_topdown_0to1.ndim != 3 or img_topdown_0to1.shape[2] != 3:
+            raise ValueError("Color TIFF expects (H, W, 3)")
+        h, w, _ = img_topdown_0to1.shape
+        samples = 3
+        photometric = 2
+        arr = np.clip(np.round(img_topdown_0to1 * 65535.0), 0, 65535).astype("<u2")
+    else:
+        arr2d = img_topdown_0to1[:, :, 0] if img_topdown_0to1.ndim == 3 else img_topdown_0to1
+        h, w = arr2d.shape
+        samples = 1
+        photometric = 1
+        arr = np.clip(np.round(arr2d * 65535.0), 0, 65535).astype("<u2")
+
+    pixel_bytes = np.ascontiguousarray(arr).tobytes()
+    n_entries = 12
+    ifd_offset = 8
+    extra_offset = ifd_offset + 2 + n_entries * 12 + 4
+    if samples == 3:
+        bps_offset = extra_offset
+        xres_offset = bps_offset + 6
+    else:
+        bps_offset = 16
+        xres_offset = extra_offset
+    yres_offset = xres_offset + 8
+    data_offset = yres_offset + 8
+
+    entries = [
+        (256, 4, 1, w),
+        (257, 4, 1, h),
+        (258, 3, samples, bps_offset),
+        (259, 3, 1, 1),
+        (262, 3, 1, photometric),
+        (273, 4, 1, data_offset),
+        (277, 3, 1, samples),
+        (278, 4, 1, h),
+        (279, 4, 1, len(pixel_bytes)),
+        (282, 5, 1, xres_offset),
+        (283, 5, 1, yres_offset),
+        (296, 3, 1, 2),
+    ]
+
+    with open(path, "wb") as f:
+        f.write(struct.pack("<2sHI", b"II", 42, ifd_offset))
+        f.write(struct.pack("<H", n_entries))
+        for tag, typ, cnt, val in entries:
+            if typ == 3 and cnt == 1:
+                f.write(struct.pack("<HHIHH", tag, typ, cnt, val, 0))
+            else:
+                f.write(struct.pack("<HHII", tag, typ, cnt, val))
+        f.write(struct.pack("<I", 0))
+        if samples == 3:
+            f.write(struct.pack("<HHH", 16, 16, 16))
+        f.write(struct.pack("<II", 72, 1))
+        f.write(struct.pack("<II", 72, 1))
+        f.write(pixel_bytes)
+
+
+def apply_display_stretch(
+    img_topdown_0to1: np.ndarray,
+    is_color: bool,
+    stretch_mode: str = "gamma",
+    gamma: float = 0.55,
+    arcsinh_a: float = 12.0,
+    wb_rgb: Optional[Tuple[float, float, float]] = None,
+) -> np.ndarray:
+    """Apply display stretch returning uint8 array (H, W, 3) or (H, W)."""
+    x = np.maximum(img_topdown_0to1, 0.0).astype(np.float64)
+    if is_color and wb_rgb is not None:
+        x = x * np.array(wb_rgb, dtype=np.float64)[None, None, :]
+
+    if stretch_mode == "extreme":
+        # Extreme stretch to inspect faint moons / sky seams
+        vmax = max(float(np.percentile(x, 99.98)) * 0.025, 1e-5)
+        x = np.clip(x / vmax, 0.0, 1.0)
+        x = np.power(x, 0.65)
+    else:
+        vmax = max(float(np.percentile(x, 99.99)), 1e-6)
+        x = np.clip(x / vmax, 0.0, 1.0)
+        if stretch_mode == "gamma":
+            x = np.power(x, gamma)
+        elif stretch_mode == "arcsinh":
+            if is_color and x.ndim == 3:
+                lum = 0.2126 * x[:, :, 0] + 0.7152 * x[:, :, 1] + 0.0722 * x[:, :, 2]
+                gain = np.where(lum > 1e-9, np.arcsinh(arcsinh_a * lum) / (np.arcsinh(arcsinh_a) * lum), arcsinh_a / np.arcsinh(arcsinh_a))
+                x = np.clip(x * gain[:, :, None], 0.0, 1.0)
+            else:
+                x = np.arcsinh(arcsinh_a * x) / np.arcsinh(arcsinh_a)
+            x = np.power(x, 0.90)
+        # "linear": leave normalized linear x as-is
+
+    u8 = np.clip(np.round(x * 255.0), 0, 255).astype(np.uint8)
+    return u8
+
+
+def save_preview_png(
+    path: str,
+    img_topdown_0to1: np.ndarray,
+    is_color: bool,
+    stretch_mode: str = "gamma",
+    gamma: float = 0.55,
+    arcsinh_a: float = 12.0,
+    wb_rgb: Optional[Tuple[float, float, float]] = None,
+) -> None:
+    u8 = apply_display_stretch(img_topdown_0to1, is_color, stretch_mode, gamma, arcsinh_a, wb_rgb)
+    if u8.ndim == 3 and u8.shape[2] == 1:
+        u8 = u8[:, :, 0]
+    Image.fromarray(u8).save(path)

@@ -1,0 +1,1459 @@
+"""Main window for AstroDrizzle Studio."""
+
+from __future__ import annotations
+
+import os
+import warnings
+from typing import Optional, Tuple
+
+import numpy as np
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.derotation import DerotationEstimate, calc_altaz_rate_deg_per_min, estimate_field_rotation
+from core.drizzle import DrizzleResult, KernelRecommendation, recommend_drizzle_params, run_drizzle
+from core.extractor import ExtractedDataset, extract_sequence
+from core.io_formats import (
+    BAYER_PATTERNS,
+    FrameSequence,
+    apply_display_stretch,
+    quick_debayer,
+    save_preview_png,
+    write_fits_float32,
+    write_tiff_uint16,
+)
+from core.registration import AlignmentResult, align_and_score
+from .image_viewer import ImageViewerWidget
+from .quality_plot import QualityPlotWidget
+from .worker import PipelineWorker
+
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("AstroDrizzle Studio — 行星 & 空间站幸运成像 Drizzle 工具")
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if avail.width() >= 1024 and avail.height() >= 680:
+                w = min(1440, max(1240, avail.width() - 32))
+                h = min(900, max(680, avail.height() - 32))
+                self.resize(w, h)
+            else:
+                self.resize(1440, 900)
+        else:
+            self.resize(1440, 900)
+        self._last_dir: str = os.path.expanduser("~")
+
+        self.seq: Optional[FrameSequence] = None
+        self.dataset: Optional[ExtractedDataset] = None
+        self.align_res: Optional[AlignmentResult] = None
+        self.drizzle_res: Optional[DrizzleResult] = None
+        self._active_worker: Optional[PipelineWorker] = None
+        self._preview_raw_frame: Optional[np.ndarray] = None
+        self._auto_wb: Optional[Tuple[float, float, float]] = None
+        self._play_indices: list[int] = []
+        self._current_frame_idx: int = 0
+        self._play_timer = QTimer(self)
+        self._play_timer.timeout.connect(self._on_play_tick)
+
+        self._build_ui()
+        self._log("AstroDrizzle Studio 已就绪。支持未 Debayer 的 FITS 序列与 SER 视频（彩色 Bayer / 黑白 Mono）。")
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(8, 8, 8, 6)
+        root.setSpacing(6)
+
+        main_split = QSplitter(Qt.Orientation.Horizontal)
+        root.addWidget(main_split, stretch=1)
+
+        # ---- Left scrollable control dock ----
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFixedWidth(404)
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(4, 2, 8, 6)
+        left_layout.setSpacing(6)
+        left_scroll.setWidget(left_panel)
+        main_split.addWidget(left_scroll)
+
+        # 1. Input & Sensor Extraction Group
+        g1 = QGroupBox("1. 数据导入与提取")
+        g1_l = QVBoxLayout(g1)
+        g1_l.setSpacing(5)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.btn_open_dir = QPushButton("选择 FITS 文件夹")
+        self.btn_open_ser = QPushButton("选择 SER 视频")
+        self.btn_open_dir.clicked.connect(self._on_open_fits_dir)
+        self.btn_open_ser.clicked.connect(self._on_open_ser)
+        btn_row.addWidget(self.btn_open_dir)
+        btn_row.addWidget(self.btn_open_ser)
+        g1_l.addLayout(btn_row)
+
+        self.lbl_source = QLabel("未加载数据")
+        self.lbl_source.setWordWrap(True)
+        self.lbl_source.setProperty("role", "hint")
+        g1_l.addWidget(self.lbl_source)
+
+        form1 = QFormLayout()
+        self._style_form(form1)
+        self.cb_target_mode = QComboBox()
+        self.cb_target_mode.addItem("行星 / 缓慢漂移 (土星/木星/月面)", "planet")
+        self.cb_target_mode.addItem("空间站 / 高速凌过 (自动背景抠除)", "transit")
+        self.cb_target_mode.currentIndexChanged.connect(self._on_target_mode_changed)
+
+        self.cb_cam_mode = QComboBox()
+        self.cb_cam_mode.addItem("彩色 Bayer (OSC)", True)
+        self.cb_cam_mode.addItem("黑白 Mono", False)
+        self.cb_cam_mode.currentIndexChanged.connect(self._on_sensor_changed)
+
+        self.cb_bayer = QComboBox()
+        for pat in BAYER_PATTERNS:
+            self.cb_bayer.addItem(f"{pat} (PixInsight/Siril 显示序)", pat)
+        self.cb_bayer.currentIndexChanged.connect(self._on_sensor_changed)
+
+        self.cb_crop_size = QComboBox()
+        for sz in (128, 192, 256, 384, 512, 768, 1024):
+            self.cb_crop_size.addItem(f"{sz} × {sz} px", sz)
+        self.cb_crop_size.addItem("最大正方形 (传感器短边)", 0)
+        self.cb_crop_size.addItem("自定义像素...", -1)
+        self.cb_crop_size.currentIndexChanged.connect(self._on_crop_size_changed)
+
+        self.sp_crop_custom = QSpinBox()
+        self.sp_crop_custom.setRange(64, 4096)
+        self.sp_crop_custom.setSingleStep(16)
+        self.sp_crop_custom.setValue(320)
+        self.sp_crop_custom.setSuffix(" px")
+        self.sp_crop_custom.setVisible(False)
+
+        crop_row = QHBoxLayout()
+        crop_row.setContentsMargins(0, 0, 0, 0)
+        crop_row.setSpacing(6)
+        crop_row.addWidget(self.cb_crop_size, stretch=1)
+        crop_row.addWidget(self.sp_crop_custom)
+
+        form1.addRow("目标模式:", self.cb_target_mode)
+        form1.addRow("相机类型:", self.cb_cam_mode)
+        form1.addRow("拜耳阵型:", self.cb_bayer)
+        form1.addRow("裁切大小:", crop_row)
+        g1_l.addLayout(form1)
+
+        self.btn_extract = QPushButton("1. 扫描并提取帧")
+        self.btn_extract.setProperty("accent", "primary")
+        self.btn_extract.setEnabled(False)
+        self.btn_extract.clicked.connect(self.run_extract)
+        g1_l.addWidget(self.btn_extract)
+        left_layout.addWidget(g1)
+
+        # 2. Unified Registration, Quality Screening & Alt-Az Derotation Group
+        g2 = QGroupBox("2. 配准、筛片与消场旋")
+        g2_l = QVBoxLayout(g2)
+        g2_l.setSpacing(5)
+
+        self.btn_align = QPushButton("2. 亚像素配准与质量评分")
+        self.btn_align.setProperty("accent", "primary")
+        self.btn_align.setEnabled(False)
+        self.btn_align.clicked.connect(self.run_align)
+        g2_l.addWidget(self.btn_align)
+
+        keep_row = QHBoxLayout()
+        keep_row.setSpacing(6)
+        keep_row.addWidget(QLabel("保留比例:"))
+        self.sl_keep = QSlider(Qt.Orientation.Horizontal)
+        self.sl_keep.setRange(5, 100)
+        self.sl_keep.setValue(50)
+        self.sl_keep.valueChanged.connect(self._on_keep_changed)
+        self.lbl_keep = QLabel("50% (0 帧)")
+        self.lbl_keep.setMinimumWidth(78)
+        self.lbl_keep.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.btn_restore_all = QPushButton("恢复全部")
+        self.btn_restore_all.setToolTip("恢复全部已剔除帧")
+        self.btn_restore_all.setFixedWidth(72)
+        self.btn_restore_all.setEnabled(False)
+        self.btn_restore_all.clicked.connect(self._on_restore_all_frames)
+        keep_row.addWidget(self.sl_keep, stretch=1)
+        keep_row.addWidget(self.lbl_keep)
+        keep_row.addWidget(self.btn_restore_all)
+        g2_l.addLayout(keep_row)
+
+        div2 = QFrame()
+        div2.setProperty("role", "divider")
+        g2_l.addWidget(div2)
+
+        lbl_derot_sub = QLabel("经纬仪消场旋 (Alt-Az Derotation)")
+        lbl_derot_sub.setProperty("role", "subhead")
+        g2_l.addWidget(lbl_derot_sub)
+
+        form_derot_mode = QFormLayout()
+        self._style_form(form_derot_mode)
+        self.cb_derot_mode = QComboBox()
+        self.cb_derot_mode.addItem("关闭 (赤道仪 / 短时凌过)", "off")
+        self.cb_derot_mode.addItem("自动图像测算 (推荐)", "auto")
+        self.cb_derot_mode.addItem("手动输入速率", "manual")
+        self.cb_derot_mode.addItem("经纬仪公式计算 (纬度/高度/方位)", "formula")
+        self.cb_derot_mode.currentIndexChanged.connect(self._on_derot_mode_changed)
+        form_derot_mode.addRow("消旋模式:", self.cb_derot_mode)
+        g2_l.addLayout(form_derot_mode)
+
+        self.derot_detail_box = QWidget()
+        dd_l = QVBoxLayout(self.derot_detail_box)
+        dd_l.setContentsMargins(0, 2, 0, 0)
+        dd_l.setSpacing(5)
+
+        form3 = QFormLayout()
+        self._style_form(form3)
+        self.sp_derot_rate = QDoubleSpinBox()
+        self.sp_derot_rate.setRange(-15.0, 15.0)
+        self.sp_derot_rate.setDecimals(3)
+        self.sp_derot_rate.setSingleStep(0.05)
+        self.sp_derot_rate.setSuffix(" °/min")
+        self.sp_derot_rate.setToolTip("经纬仪场旋速率 (°/min)")
+        self.sp_derot_rate.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        self.sp_epoch_offset = QDoubleSpinBox()
+        self.sp_epoch_offset.setRange(-180.0, 180.0)
+        self.sp_epoch_offset.setDecimals(2)
+        self.sp_epoch_offset.setSingleStep(0.5)
+        self.sp_epoch_offset.setSuffix(" °")
+        self.sp_epoch_offset.setToolTip("目标历元旋转角偏移 (°)")
+        self.sp_epoch_offset.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        derot_val_row = QHBoxLayout()
+        derot_val_row.setContentsMargins(0, 0, 0, 0)
+        derot_val_row.setSpacing(6)
+        derot_val_row.addWidget(self.sp_derot_rate, stretch=1)
+        derot_val_row.addWidget(self.sp_epoch_offset, stretch=1)
+
+        form3.addRow("速率 / 偏移:", derot_val_row)
+        dd_l.addLayout(form3)
+
+        self.formula_box = QWidget()
+        f_form = QFormLayout(self.formula_box)
+        self._style_form(f_form)
+        f_form.setContentsMargins(0, 2, 0, 0)
+        f_form.setVerticalSpacing(4)
+        self.sp_lat = QDoubleSpinBox()
+        self.sp_lat.setRange(-90.0, 90.0)
+        self.sp_lat.setValue(22.54)
+        self.sp_lat.setSuffix(" °")
+        self.sp_alt = QDoubleSpinBox()
+        self.sp_alt.setRange(0.0, 89.5)
+        self.sp_alt.setValue(45.0)
+        self.sp_alt.setSuffix(" °")
+        self.sp_az = QDoubleSpinBox()
+        self.sp_az.setRange(0.0, 360.0)
+        self.sp_az.setValue(180.0)
+        self.sp_az.setSuffix(" °")
+        for sp in (self.sp_lat, self.sp_alt, self.sp_az):
+            sp.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.btn_calc_formula = QPushButton("按天体位置计算速率")
+        self.btn_calc_formula.clicked.connect(self._on_calc_formula)
+        f_form.addRow("观测纬度:", self.sp_lat)
+        f_form.addRow("目标高度角:", self.sp_alt)
+        f_form.addRow("目标方位角:", self.sp_az)
+        f_form.addRow(self.btn_calc_formula)
+        self.formula_box.setVisible(False)
+        dd_l.addWidget(self.formula_box)
+
+        self.btn_auto_derot = QPushButton("自动测算场旋")
+        self.btn_auto_derot.setEnabled(False)
+        self.btn_auto_derot.clicked.connect(self.run_auto_derot)
+        dd_l.addWidget(self.btn_auto_derot)
+
+        g2_l.addWidget(self.derot_detail_box)
+        left_layout.addWidget(g2)
+
+        # 3. Drizzle Reconstruction & Export Group
+        g4 = QGroupBox("3. Drizzle 重建与导出")
+        g4_l = QVBoxLayout(g4)
+        g4_l.setSpacing(5)
+
+        form4 = QFormLayout()
+        self._style_form(form4)
+        self.cb_scale = QComboBox()
+        for sc in (1.0, 1.5, 2.0, 2.5, 3.0, 4.0):
+            self.cb_scale.addItem(f"{sc:.1f} ×", sc)
+        self.cb_scale.setCurrentIndex(2)  # 2.0x default
+        self.cb_scale.currentIndexChanged.connect(self._on_scale_changed)
+
+        self.cb_out_size = QComboBox()
+        self.cb_out_size.addItem("自动匹配 (裁切×倍率)", 0)
+        for osz in (128, 256, 384, 512, 768, 1024, 1536, 2048):
+            self.cb_out_size.addItem(f"{osz} × {osz} px", osz)
+        self.cb_out_size.addItem("自定义像素...", -1)
+        self.cb_out_size.setCurrentIndex(0)  # Auto match default
+        self.cb_out_size.currentIndexChanged.connect(self._on_out_size_changed)
+
+        self.sp_out_custom = QSpinBox()
+        self.sp_out_custom.setRange(64, 4096)
+        self.sp_out_custom.setSingleStep(16)
+        self.sp_out_custom.setValue(640)
+        self.sp_out_custom.setSuffix(" px")
+        self.sp_out_custom.setVisible(False)
+
+        out_row = QHBoxLayout()
+        out_row.setContentsMargins(0, 0, 0, 0)
+        out_row.setSpacing(6)
+        out_row.addWidget(self.cb_out_size, stretch=1)
+        out_row.addWidget(self.sp_out_custom)
+
+        self.cb_kernel = QComboBox()
+        self.cb_kernel.addItem("Gaussian 高斯核 (平滑)", "gaussian")
+        self.cb_kernel.addItem("Square 方形核 (高锐)", "square")
+        self.cb_kernel.currentIndexChanged.connect(self._on_kernel_changed)
+
+        self.sp_param = QDoubleSpinBox()
+        self.sp_param.setRange(0.15, 1.50)
+        self.sp_param.setDecimals(2)
+        self.sp_param.setSingleStep(0.05)
+        self.sp_param.setValue(0.35)
+        self.sp_param.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        self.btn_auto_kernel = QPushButton("自动推荐")
+        self.btn_auto_kernel.setEnabled(False)
+        self.btn_auto_kernel.setFixedWidth(74)
+        self.btn_auto_kernel.clicked.connect(lambda: self._apply_auto_kernel_recommendation(pick_kernel=True, log_it=True))
+
+        param_row = QHBoxLayout()
+        param_row.setContentsMargins(0, 0, 0, 0)
+        param_row.setSpacing(6)
+        param_row.addWidget(self.sp_param, stretch=1)
+        param_row.addWidget(self.btn_auto_kernel)
+
+        form4.addRow("放大倍率:", self.cb_scale)
+        form4.addRow("输出画幅:", out_row)
+        form4.addRow("水滴核类型:", self.cb_kernel)
+        self.lbl_param_name = QLabel("核半径 σ:")
+        form4.addRow(self.lbl_param_name, param_row)
+        g4_l.addLayout(form4)
+
+        self.chk_auto_kernel = QCheckBox("配准/调参后自动推荐核参数")
+        self.chk_auto_kernel.setChecked(True)
+        self.lbl_kernel_hint = QLabel("提示：完成第 2 步亚像素配准后将根据亚像素覆盖密度自动推荐。")
+        self.lbl_kernel_hint.setWordWrap(True)
+        self.lbl_kernel_hint.setProperty("role", "hint")
+        g4_l.addWidget(self.chk_auto_kernel)
+        g4_l.addWidget(self.lbl_kernel_hint)
+
+        self.chk_flux_norm = QCheckBox("逐帧光度归一化 (消除薄云闪烁)")
+        self.chk_flux_norm.setChecked(True)
+        self.chk_q_weight = QCheckBox("质量加权叠加")
+        self.chk_q_weight.setChecked(False)
+        self.chk_rgb_align = QCheckBox("自动对齐 RGB 大气色散")
+        self.chk_rgb_align.setChecked(True)
+        g4_l.addWidget(self.chk_flux_norm)
+        g4_l.addWidget(self.chk_q_weight)
+        g4_l.addWidget(self.chk_rgb_align)
+
+        self.btn_drizzle = QPushButton("3. 执行 Drizzle 重建")
+        self.btn_drizzle.setProperty("accent", "gold")
+        self.btn_drizzle.setEnabled(False)
+        self.btn_drizzle.clicked.connect(self.run_drizzle_now)
+        g4_l.addWidget(self.btn_drizzle)
+
+        exp_opts = QHBoxLayout()
+        exp_opts.setSpacing(8)
+        self.chk_exp_fits = QCheckBox("32-bit FITS")
+        self.chk_exp_fits.setChecked(True)
+        self.chk_exp_tiff = QCheckBox("16-bit TIFF")
+        self.chk_exp_tiff.setChecked(True)
+        self.chk_exp_png = QCheckBox("预览 PNG")
+        self.chk_exp_png.setChecked(True)
+        exp_opts.addWidget(self.chk_exp_fits)
+        exp_opts.addWidget(self.chk_exp_tiff)
+        exp_opts.addWidget(self.chk_exp_png)
+        g4_l.addLayout(exp_opts)
+
+        self.btn_export = QPushButton("导出结果文件...")
+        self.btn_export.setEnabled(False)
+        self.btn_export.clicked.connect(self._on_export)
+        g4_l.addWidget(self.btn_export)
+
+        left_layout.addWidget(g4)
+        left_layout.addStretch(1)
+
+        # ---- Right main workspace ----
+        right_split = QSplitter(Qt.Orientation.Vertical)
+        main_split.addWidget(right_split)
+        main_split.setStretchFactor(1, 1)
+
+        # Top right: viewer + toolbar
+        viewer_container = QWidget()
+        vc_l = QVBoxLayout(viewer_container)
+        vc_l.setContentsMargins(0, 0, 0, 0)
+        vc_l.setSpacing(4)
+
+        tb = QHBoxLayout()
+        tb.setContentsMargins(6, 4, 6, 2)
+        tb.setSpacing(6)
+        tb.addWidget(QLabel("视图:"))
+        self.cb_view_mode = QComboBox()
+        self.cb_view_mode.addItem("Drizzle 结果", "drizzle")
+        self.cb_view_mode.addItem("对齐后单帧 (配准居中检查)", "aligned_single")
+        self.cb_view_mode.addItem("单帧原始 / 验色", "single")
+        self.cb_view_mode.addItem("对齐单帧 vs Drizzle 对比", "compare")
+        self.cb_view_mode.addItem("权重覆盖图 (Weight Map)", "weights")
+        self.cb_view_mode.currentIndexChanged.connect(self._refresh_viewer)
+        tb.addWidget(self.cb_view_mode)
+
+        tb.addWidget(QLabel("拉伸:"))
+        self.cb_stretch = QComboBox()
+        self.cb_stretch.addItem("Gamma (0.55)", "gamma")
+        self.cb_stretch.addItem("Arcsinh 保色", "arcsinh")
+        self.cb_stretch.addItem("Linear 线性", "linear")
+        self.cb_stretch.addItem("极暗强拉 (查卫星/接缝)", "extreme")
+        self.cb_stretch.currentIndexChanged.connect(self._refresh_viewer)
+        tb.addWidget(self.cb_stretch)
+
+        self.chk_wb = QCheckBox("中性白平衡预览")
+        self.chk_wb.setChecked(True)
+        self.chk_wb.setStyleSheet("padding-right: 6px;")
+        self.chk_wb.stateChanged.connect(self._refresh_viewer)
+        tb.addWidget(self.chk_wb)
+
+        self.btn_fit = QPushButton("适应")
+        self.btn_z1 = QPushButton("1:1")
+        self.btn_z4 = QPushButton("4×")
+        for b in (self.btn_fit, self.btn_z1, self.btn_z4):
+            b.setFixedWidth(48)
+        self.btn_fit.clicked.connect(lambda: self.viewer.canvas.fit_to_view())
+        self.btn_z1.clicked.connect(lambda: self.viewer.canvas.set_zoom(1.0))
+        self.btn_z4.clicked.connect(lambda: self.viewer.canvas.set_zoom(4.0))
+        tb.addWidget(self.btn_fit)
+        tb.addWidget(self.btn_z1)
+        tb.addWidget(self.btn_z4)
+
+        tb.addStretch(1)
+        self.lbl_bxt_badge = QLabel("BXT PSF 推荐: -")
+        self.lbl_bxt_badge.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Preferred)
+        self.lbl_bxt_badge.setStyleSheet("background-color: #202632; color: #D0B68C; border: 1px solid #353D4F; border-radius: 4px; padding: 3px 8px; font-weight: 600;")
+        tb.addWidget(self.lbl_bxt_badge)
+        vc_l.addLayout(tb)
+
+        self.viewer = ImageViewerWidget()
+        vc_l.addWidget(self.viewer, stretch=1)
+
+        # Dedicated Frame Playback & Blink Bar beneath viewer
+        self.player_bar = QFrame()
+        self.player_bar.setStyleSheet(
+            "QFrame { background-color: #131720; border: 1px solid #262E3D; border-radius: 6px; }"
+            "QLabel { border: none; background: transparent; }"
+        )
+        pb_l = QHBoxLayout(self.player_bar)
+        pb_l.setContentsMargins(8, 5, 8, 5)
+        pb_l.setSpacing(6)
+
+        self.btn_play = QPushButton("▶ 播放")
+        self.btn_play.setToolTip("播放 / 暂停闪烁预览 (空格键)")
+        self.btn_play.setFixedWidth(74)
+        self.btn_play.setEnabled(False)
+        self.btn_play.clicked.connect(self._on_play_toggle)
+        self.btn_prev = QPushButton("◀")
+        self.btn_prev.setToolTip("上一帧 (←)")
+        self.btn_prev.setFixedWidth(28)
+        self.btn_prev.setEnabled(False)
+        self.btn_prev.clicked.connect(lambda: self._on_step_frame(-1))
+        self.btn_next = QPushButton("▶")
+        self.btn_next.setToolTip("下一帧 (→)")
+        self.btn_next.setFixedWidth(28)
+        self.btn_next.setEnabled(False)
+        self.btn_next.clicked.connect(lambda: self._on_step_frame(1))
+
+        self.cb_play_fps = QComboBox()
+        self.cb_play_fps.addItem("5 fps", 200)
+        self.cb_play_fps.addItem("10 fps", 100)
+        self.cb_play_fps.addItem("15 fps", 67)
+        self.cb_play_fps.addItem("25 fps", 40)
+        self.cb_play_fps.setCurrentIndex(1)
+        self.cb_play_fps.setEnabled(False)
+        self.cb_play_fps.currentIndexChanged.connect(self._on_play_fps_changed)
+
+        self.cb_play_filter = QComboBox()
+        self.cb_play_filter.addItem("仅有效帧 (跳过剔除)", "included")
+        self.cb_play_filter.addItem("仅叠加保留帧 (Top N%)", "top_keep")
+        self.cb_play_filter.addItem("全部帧 (含已剔除)", "all")
+        self.cb_play_filter.setCurrentIndex(0)
+        self.cb_play_filter.setEnabled(False)
+        self.cb_play_filter.currentIndexChanged.connect(self._on_play_filter_changed)
+
+        self.sl_play = QSlider(Qt.Orientation.Horizontal)
+        self.sl_play.setRange(0, 0)
+        self.sl_play.setEnabled(False)
+        self.sl_play.valueChanged.connect(self._on_play_scrub)
+
+        self.lbl_play_info = QLabel("未提取帧")
+        self.lbl_play_info.setMinimumWidth(145)
+        self.lbl_play_info.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_play_info.setStyleSheet("color: #C8D0E0;")
+
+        self.btn_toggle_frame = QPushButton("剔除当前帧")
+        self.btn_toggle_frame.setToolTip("剔除或恢复当前预览帧 (X 键)")
+        self.btn_toggle_frame.setFixedWidth(96)
+        self.btn_toggle_frame.setEnabled(False)
+        self.btn_toggle_frame.clicked.connect(self._on_toggle_current_frame)
+
+        pb_l.addWidget(self.btn_play)
+        pb_l.addWidget(self.btn_prev)
+        pb_l.addWidget(self.btn_next)
+        pb_l.addWidget(self.cb_play_fps)
+        pb_l.addWidget(self.cb_play_filter)
+        pb_l.addWidget(self.sl_play, stretch=1)
+        pb_l.addWidget(self.lbl_play_info)
+        pb_l.addWidget(self.btn_toggle_frame)
+        vc_l.addWidget(self.player_bar)
+
+        right_split.addWidget(viewer_container)
+
+        # Bottom right: tabs (Quality plots, Frame list, Log)
+        self.tabs = QTabWidget()
+        self.quality_plot = QualityPlotWidget()
+        self.tabs.addTab(self.quality_plot, "质量与光度曲线")
+
+        self.table_frames = QTableWidget(0, 5)
+        self.table_frames.setHorizontalHeaderLabels(["#", "文件名 / 帧号", "总通量", "锐度评分", "状态"])
+        self.table_frames.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table_frames.setAlternatingRowColors(True)
+        self.table_frames.cellClicked.connect(self._on_table_clicked)
+        self.tabs.addTab(self.table_frames, "帧列表与剔除")
+
+        self.txt_log = QPlainTextEdit()
+        self.txt_log.setReadOnly(True)
+        self.tabs.addTab(self.txt_log, "运行日志")
+
+        right_split.addWidget(self.tabs)
+        right_split.setSizes([580, 230])
+
+        # ---- Bottom progress bar ----
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(4, 0, 4, 0)
+        self.lbl_status = QLabel("就绪")
+        self.lbl_status.setStyleSheet("color: #A8B0C0;")
+        self.prog_bar = QProgressBar()
+        self.prog_bar.setRange(0, 100)
+        self.prog_bar.setValue(0)
+        self.prog_bar.setFixedWidth(260)
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.clicked.connect(self._on_cancel_worker)
+        status_row.addWidget(self.lbl_status, stretch=1)
+        status_row.addWidget(self.prog_bar)
+        status_row.addWidget(self.btn_cancel)
+        root.addLayout(status_row)
+
+        # Prevent macOS QComboBox dropdown popups from clipping wider items; expand form combos cleanly
+        for cb in (
+            self.cb_target_mode,
+            self.cb_cam_mode,
+            self.cb_bayer,
+            self.cb_crop_size,
+            self.cb_derot_mode,
+            self.cb_scale,
+            self.cb_out_size,
+            self.cb_kernel,
+        ):
+            self._configure_combo(cb, expand=True)
+        self._configure_combo(self.cb_view_mode, min_popup_w=220, min_chars=8, expand=False)
+        self._configure_combo(self.cb_stretch, min_popup_w=190, min_chars=8, expand=False)
+        self._configure_combo(self.cb_play_fps, min_popup_w=95, min_chars=5, expand=False)
+        self._configure_combo(self.cb_play_filter, min_popup_w=195, min_chars=11, expand=False)
+        self._on_derot_mode_changed()
+
+    @staticmethod
+    def _style_form(form: QFormLayout) -> None:
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form.setFormAlignment(Qt.AlignmentFlag.AlignTop)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(5)
+
+    def keyPressEvent(self, event) -> None:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QAbstractSpinBox, QLineEdit, QPlainTextEdit)):
+            super().keyPressEvent(event)
+            return
+        if self.dataset is not None:
+            k = event.key()
+            if k == Qt.Key.Key_Space and self._play_indices:
+                self._on_play_toggle()
+                event.accept()
+                return
+            if k == Qt.Key.Key_Left and self._play_indices:
+                self._on_step_frame(-1)
+                event.accept()
+                return
+            if k == Qt.Key.Key_Right and self._play_indices:
+                self._on_step_frame(1)
+                event.accept()
+                return
+            if k == Qt.Key.Key_X:
+                self._on_toggle_current_frame()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    @staticmethod
+    def _configure_combo(cb: QComboBox, min_popup_w: int = 240, min_chars: int = 10, expand: bool = False) -> None:
+        cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        cb.setMinimumContentsLength(min_chars)
+        cb.view().setMinimumWidth(min_popup_w)
+        if expand:
+            cb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def closeEvent(self, event) -> None:
+        self._stop_playback()
+        super().closeEvent(event)
+
+    # ---- Helpers & UI Callbacks ----
+    def _log(self, msg: str) -> None:
+        self.txt_log.appendPlainText(msg)
+
+    def _set_busy(self, busy: bool, status_text: str = "") -> None:
+        if busy:
+            self._stop_playback()
+        for w in (
+            self.btn_open_dir, self.btn_open_ser, self.btn_extract,
+            self.btn_align, self.btn_auto_derot, self.btn_drizzle, self.btn_export,
+        ):
+            w.setEnabled(not busy)
+        self.btn_cancel.setEnabled(busy)
+        if not busy:
+            self._update_button_states()
+        if status_text:
+            self.lbl_status.setText(status_text)
+
+    def _update_button_states(self) -> None:
+        has_seq = self.seq is not None
+        has_ds = self.dataset is not None
+        has_ar = self.align_res is not None
+        has_drz = self.drizzle_res is not None
+        has_play = has_ds and len(self._play_indices) > 0
+        self.btn_extract.setEnabled(has_seq)
+        self.btn_align.setEnabled(has_ds)
+        self.btn_auto_derot.setEnabled(has_ar)
+        self.btn_auto_kernel.setEnabled(has_ar)
+        self.btn_drizzle.setEnabled(has_ar)
+        self.btn_export.setEnabled(has_drz)
+        self.btn_play.setEnabled(has_play)
+        self.btn_prev.setEnabled(has_play)
+        self.btn_next.setEnabled(has_play)
+        self.sl_play.setEnabled(has_play)
+        self.cb_play_fps.setEnabled(has_ds)
+        self.cb_play_filter.setEnabled(has_ds)
+        self.btn_toggle_frame.setEnabled(has_ds)
+        self.btn_restore_all.setEnabled(has_ds)
+
+    def _on_open_fits_dir(self) -> None:
+        start_dir = self._last_dir if os.path.isdir(self._last_dir) else os.path.expanduser("~")
+        path = QFileDialog.getExistingDirectory(self, "选择包含未 Debayer FITS 帧的文件夹", start_dir)
+        if path:
+            self._last_dir = path
+            self.load_source(path)
+
+    def _on_open_ser(self) -> None:
+        start_dir = self._last_dir if os.path.isdir(self._last_dir) else os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(self, "选择未 Debayer 的 SER 视频文件", start_dir, "SER 视频 (*.ser *.SER)")
+        if path:
+            self._last_dir = os.path.dirname(path)
+            self.load_source(path)
+
+    def load_source(self, path: str) -> None:
+        try:
+            seq = FrameSequence(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "读取失败", str(exc))
+            return
+
+        self._stop_playback()
+        self.seq = seq
+        self.dataset = None
+        self.align_res = None
+        self.drizzle_res = None
+        self._auto_wb = None
+        self._play_indices = []
+        self._current_frame_idx = 0
+        self._rebuild_play_list(keep_current=False)
+
+        kind_str = "FITS 序列" if seq.kind == "fits_dir" else "SER 视频"
+        bayer_hint = f" | 头文件 Bayer: {seq.detected_bayer}" if seq.detected_bayer else ""
+        self.lbl_source.setText(f"{os.path.basename(path)} ({kind_str}, {len(seq)} 帧, {seq.width}×{seq.height}, {seq.bitpix}-bit{bayer_hint})")
+        self._log(f"已加载 {kind_str}: {path} ({len(seq)} 帧, {seq.width}×{seq.height}, {seq.bitpix}-bit)")
+
+        # Auto-select Mono vs Color if SER ColorID explicitly says MONO
+        if seq.ser_info is not None and seq.ser_info.color_id == 0:
+            self.cb_cam_mode.setCurrentIndex(1)
+        else:
+            self.cb_cam_mode.setCurrentIndex(0)
+            if seq.detected_bayer in BAYER_PATTERNS:
+                idx_b = BAYER_PATTERNS.index(seq.detected_bayer)
+                self.cb_bayer.setCurrentIndex(idx_b)
+
+        # Heuristic mode hint: short burst (< 150 frames) defaults to transit if name has iss, else keep user's choice
+        if len(seq) < 120 and "iss" in path.lower():
+            self.cb_target_mode.setCurrentIndex(1)
+        elif len(seq) >= 300:
+            self.cb_target_mode.setCurrentIndex(0)
+
+        # Load frame 0 preview for immediate Bayer verification
+        arr0, _ = seq.read_frame(0)
+        self._preview_raw_frame = arr0
+        idx_single = self.cb_view_mode.findData("single")
+        if idx_single >= 0:
+            self.cb_view_mode.setCurrentIndex(idx_single)  # single frame preview
+        self._refresh_viewer(reset_view=True)
+        self._update_button_states()
+
+    def _on_target_mode_changed(self) -> None:
+        mode = self.cb_target_mode.currentData()
+        if mode == "transit":
+            self.sl_keep.setValue(100)
+            self.cb_derot_mode.setCurrentIndex(0)  # off for short transit
+            self.sp_param.setValue(0.45 if self.cb_kernel.currentData() == "gaussian" else 0.90)
+        else:
+            self.sl_keep.setValue(50)
+            self.cb_derot_mode.setCurrentIndex(1)  # auto derotation
+            self.sp_param.setValue(0.35 if self.cb_kernel.currentData() == "gaussian" else 0.65)
+        self._on_keep_changed()
+
+    def _on_sensor_changed(self) -> None:
+        is_color = bool(self.cb_cam_mode.currentData())
+        self.cb_bayer.setEnabled(is_color)
+        self.chk_rgb_align.setEnabled(is_color)
+        self._refresh_viewer()
+
+    def _on_kernel_changed(self) -> None:
+        kern = self.cb_kernel.currentData()
+        mode = self.cb_target_mode.currentData()
+        if kern == "gaussian":
+            self.lbl_param_name.setText("核半径 σ:")
+        else:
+            self.lbl_param_name.setText("水滴 pixfrac:")
+        if self.align_res is not None and self.chk_auto_kernel.isChecked():
+            self._apply_auto_kernel_recommendation(pick_kernel=False)
+        else:
+            if kern == "gaussian":
+                self.sp_param.setValue(0.45 if mode == "transit" else 0.35)
+            else:
+                self.sp_param.setValue(0.90 if mode == "transit" else 0.65)
+
+    def _on_scale_changed(self) -> None:
+        if self.align_res is not None and self.chk_auto_kernel.isChecked():
+            self._apply_auto_kernel_recommendation(pick_kernel=False)
+
+    def _apply_auto_kernel_recommendation(self, pick_kernel: bool = True, log_it: bool = False) -> None:
+        if self.dataset is None or self.align_res is None:
+            return
+        sel_idx = self._get_selected_indices()
+        if sel_idx.size == 0:
+            return
+        is_color = bool(self.cb_cam_mode.currentData())
+        scale = float(self.cb_scale.currentData())
+        pref = None if pick_kernel else self.cb_kernel.currentData()
+        rec: KernelRecommendation = recommend_drizzle_params(
+            self.align_res.shifts_xy, sel_idx, is_color=is_color, scale=scale, preferred_kernel=pref
+        )
+        self.cb_kernel.blockSignals(True)
+        self.sp_param.blockSignals(True)
+        k_idx = self.cb_kernel.findData(rec.kernel)
+        if k_idx >= 0:
+            self.cb_kernel.setCurrentIndex(k_idx)
+        self.lbl_param_name.setText("核半径 σ:" if rec.kernel == "gaussian" else "水滴 pixfrac:")
+        self.sp_param.setValue(rec.param)
+        self.cb_kernel.blockSignals(False)
+        self.sp_param.blockSignals(False)
+        self.lbl_kernel_hint.setText(rec.reason)
+        if log_it:
+            self._log(rec.reason)
+
+    def _on_derot_mode_changed(self) -> None:
+        dm = self.cb_derot_mode.currentData()
+        self.derot_detail_box.setVisible(dm != "off")
+        self.formula_box.setVisible(dm == "formula")
+        self.sp_derot_rate.setEnabled(dm != "off")
+        if dm == "off":
+            self.sp_derot_rate.setValue(0.0)
+
+    def _on_calc_formula(self) -> None:
+        rate = calc_altaz_rate_deg_per_min(self.sp_lat.value(), self.sp_alt.value(), self.sp_az.value())
+        self.sp_derot_rate.setValue(rate)
+        self._log(f"按经纬仪公式计算场旋速率: {rate:+.4f} °/min (纬度={self.sp_lat.value()}°, 高度={self.sp_alt.value()}°, 方位={self.sp_az.value()}°)")
+
+    def _start_worker(self, fn, on_done, status_msg: str, *args, **kwargs) -> None:
+        if self._active_worker is not None and self._active_worker.isRunning():
+            return
+        self._set_busy(True, status_msg)
+        self.prog_bar.setValue(0)
+        w = PipelineWorker(fn, *args, **kwargs)
+        w.progress.connect(self._on_worker_progress)
+        w.succeeded.connect(lambda res: self._on_worker_done(res, on_done))
+        w.failed.connect(self._on_worker_failed)
+        self._active_worker = w
+        w.start()
+
+    def _on_worker_progress(self, pct: int, msg: str) -> None:
+        self.prog_bar.setValue(pct)
+        self.lbl_status.setText(msg)
+
+    def _on_worker_done(self, res, cb) -> None:
+        self.prog_bar.setValue(100)
+        self._set_busy(False, "完成")
+        cb(res)
+
+    def _on_worker_failed(self, err: str) -> None:
+        self._set_busy(False, "已停止 / 出错")
+        self._log(f"[错误] {err}")
+        if "操作已取消" not in err:
+            QMessageBox.warning(self, "处理出错", err.splitlines()[0])
+
+    def _on_cancel_worker(self) -> None:
+        if self._active_worker is not None and self._active_worker.isRunning():
+            self._active_worker.request_cancel()
+            self.lbl_status.setText("正在取消...")
+
+    def _on_crop_size_changed(self) -> None:
+        self.sp_crop_custom.setVisible(self.cb_crop_size.currentData() == -1)
+
+    def _on_out_size_changed(self) -> None:
+        self.sp_out_custom.setVisible(self.cb_out_size.currentData() == -1)
+
+    def _resolve_crop_size(self) -> int:
+        val = int(self.cb_crop_size.currentData())
+        if val == 0:
+            return 0
+        if val == -1:
+            return (int(self.sp_crop_custom.value()) // 2) * 2
+        return val
+
+    def _resolve_out_size(self, scale: float) -> int:
+        assert self.dataset is not None
+        val = int(self.cb_out_size.currentData())
+        if val == 0:
+            return max(64, (int(round(self.dataset.crop_size * scale)) // 2) * 2)
+        if val == -1:
+            return max(64, (int(self.sp_out_custom.value()) // 2) * 2)
+        return val
+
+    # ---- Step 1: Extract ----
+    def run_extract(self) -> None:
+        if self.seq is None:
+            return
+        mode = self.cb_target_mode.currentData()
+        is_color = bool(self.cb_cam_mode.currentData())
+        pat = self.cb_bayer.currentData()
+        cs = self._resolve_crop_size()
+        self._start_worker(
+            extract_sequence,
+            self._after_extract,
+            "正在扫描并提取目标帧...",
+            self.seq,
+            mode=mode,
+            is_color=is_color,
+            bayer_pattern=pat,
+            crop_size=cs,
+        )
+
+    def _after_extract(self, ds: ExtractedDataset) -> None:
+        self.dataset = ds
+        self.align_res = None
+        self.drizzle_res = None
+        n_total = len(ds.crops)
+        n_inc = int(ds.included.sum())
+        self._log(f"提取完成: 共 {n_total} 帧，自动保留有效帧 {n_inc} 帧 (裁剪 {ds.crop_size}×{ds.crop_size})")
+        if ds.static_centers:
+            self._log(f"检测到静态背景天体于 ({ds.static_centers[0][0]:.1f}, {ds.static_centers[0][1]:.1f})，已在运动目标裁切框中建立自动掩膜。")
+
+        self._current_frame_idx = 0
+        self._rebuild_play_list(keep_current=False)
+        self._on_keep_changed()
+        self.quality_plot.set_data(ds.lap_norm, ds.fluxes, ds.included, self.sl_keep.value())
+        self._populate_frame_table()
+        idx_single = self.cb_view_mode.findData("single")
+        if idx_single >= 0:
+            self.cb_view_mode.setCurrentIndex(idx_single)
+        self._refresh_viewer(reset_view=True)
+        self._update_button_states()
+
+    # ---- Step 2: Align & Score ----
+    def run_align(self) -> None:
+        if self.dataset is None:
+            return
+        is_color = bool(self.cb_cam_mode.currentData())
+        pat = self.cb_bayer.currentData()
+        self._start_worker(
+            align_and_score,
+            self._after_align,
+            "正在进行亚像素配准与质量分析...",
+            self.dataset,
+            is_color=is_color,
+            bayer_pattern=pat,
+        )
+
+    def _after_align(self, ar: AlignmentResult) -> None:
+        self.align_res = ar
+        assert self.dataset is not None
+        if self.dataset.is_color:
+            rx, ry = ar.rgb_offsets_2x[0]
+            bx, by = ar.rgb_offsets_2x[2]
+            self._log(f"亚像素配准完成。测得大气色散(2× px): R=({rx:+.3f}, {ry:+.3f}), B=({bx:+.3f}, {by:+.3f})")
+        else:
+            self._log("黑白 Mono 亚像素配准完成。")
+        self.quality_plot.set_data(ar.quality_score, self.dataset.fluxes, self.dataset.included, self.sl_keep.value())
+        self._populate_frame_table()
+        self._on_keep_changed()
+        if self.chk_auto_kernel.isChecked():
+            self._apply_auto_kernel_recommendation(pick_kernel=True, log_it=True)
+
+        # Rebuild playlist skipping excluded frames, then switch to centered aligned preview
+        self._rebuild_play_list(keep_current=True)
+        self._update_button_states()
+        idx_aligned = self.cb_view_mode.findData("aligned_single")
+        if idx_aligned >= 0:
+            self.cb_view_mode.setCurrentIndex(idx_aligned)
+        self._refresh_viewer(reset_view=True)
+
+        # If auto derotation is selected and duration >= 2s, suggest / run automatically!
+        if self.cb_derot_mode.currentData() == "auto":
+            inc_ts = self.dataset.timestamps_sec[self.dataset.included]
+            if inc_ts.size >= 16 and (inc_ts.max() - inc_ts.min()) >= 2.0:
+                self.run_auto_derot()
+
+    # ---- Step 3: Auto Derot ----
+    def run_auto_derot(self) -> None:
+        if self.dataset is None or self.align_res is None:
+            return
+        is_color = bool(self.cb_cam_mode.currentData())
+        pat = self.cb_bayer.currentData()
+        self._start_worker(
+            self._auto_derot_task,
+            self._after_auto_derot,
+            "正在测算经纬仪场旋速率...",
+            self.dataset,
+            self.align_res,
+            is_color,
+            pat,
+        )
+
+    @staticmethod
+    def _auto_derot_task(ds, ar, is_color, pat, progress_cb=None, cancel_flag=None):
+        return estimate_field_rotation(ds, ar, is_color, pat, progress_cb=progress_cb)
+
+    def _after_auto_derot(self, est: DerotationEstimate) -> None:
+        self.sp_derot_rate.setValue(est.rate_deg_per_min)
+        self._log(f"{est.method}: {est.rate_deg_per_min:+.3f} °/min (总时长 {est.duration_sec:.1f}s, 全程 {est.total_deg:+.3f}°, 相关系数={est.correlation:.4f})")
+
+    # ---- Step 4: Drizzle ----
+    def _get_selected_indices(self) -> np.ndarray:
+        assert self.dataset is not None
+        inc = np.where(self.dataset.included)[0]
+        if inc.size == 0:
+            return inc
+        pct = self.sl_keep.value() / 100.0
+        n_keep = max(1, int(round(len(inc) * pct)))
+        if n_keep >= len(inc):
+            return inc
+        scores = self.align_res.quality_score[inc] if self.align_res is not None else self.dataset.lap_norm[inc]
+        order = np.argsort(scores)
+        return inc[order[-n_keep:]]
+
+    def run_drizzle_now(self) -> None:
+        if self.dataset is None or self.align_res is None:
+            return
+        sel_idx = self._get_selected_indices()
+        if sel_idx.size == 0:
+            QMessageBox.warning(self, "无法重建", "没有可用帧，请检查保留帧。")
+            return
+
+        is_color = bool(self.cb_cam_mode.currentData())
+        pat = self.cb_bayer.currentData()
+        scale = float(self.cb_scale.currentData())
+        out_sz = self._resolve_out_size(scale)
+        kernel = self.cb_kernel.currentData()
+        param = float(self.sp_param.value())
+        rate = 0.0 if self.cb_derot_mode.currentData() == "off" else float(self.sp_derot_rate.value())
+        epoch_off = float(self.sp_epoch_offset.value())
+
+        self._start_worker(
+            run_drizzle,
+            self._after_drizzle,
+            "正在执行 Drizzle 投影重建...",
+            self.dataset,
+            self.align_res,
+            sel_idx,
+            is_color,
+            pat,
+            scale=scale,
+            out_size=out_sz,
+            kernel=kernel,
+            param=param,
+            use_flux_norm=self.chk_flux_norm.isChecked(),
+            use_quality_weights=self.chk_q_weight.isChecked(),
+            use_rgb_align=self.chk_rgb_align.isChecked(),
+            derot_rate_deg_per_min=rate,
+            epoch_offset_deg=epoch_off,
+        )
+
+    def _after_drizzle(self, res: DrizzleResult) -> None:
+        self.drizzle_res = res
+        # Estimate neutral white balance from top 1.5% brightest pixels in central region
+        if res.is_color:
+            im = res.image_0to1
+            lum = im.mean(axis=-1)
+            thresh = float(np.percentile(lum, 98.8))
+            m = lum > max(thresh, 1e-5)
+            if np.any(m):
+                means = np.array([im[:, :, c][m].mean() for c in range(3)])
+                wb = means[1] / np.maximum(means, 1e-6)
+                self._auto_wb = (float(np.clip(wb[0], 0.5, 2.0)), 1.0, float(np.clip(wb[2], 0.5, 2.0)))
+        else:
+            self._auto_wb = None
+
+        stats_txt = " | ".join(f"{k}: min={v['min']:.1f}, CV={v['cv']:.3f}, 空洞={v['zeros']}" for k, v in res.weight_stats.items())
+        detail_sfx = f" | BXT PSF: {res.est_fwhm_px:.2f} px ({res.est_fwhm_detail})" if res.est_fwhm_detail else f" | BXT PSF: ~{res.est_fwhm_px:.2f} px"
+        self._log(f"Drizzle 重建完成 ({res.used_frames} 帧, {res.scale:.1f}×, {res.out_size}×{res.out_size}): {stats_txt}{detail_sfx}")
+        if res.est_fwhm_method == "point_source":
+            self.lbl_bxt_badge.setText(f"BXT PSF 推荐: {res.est_fwhm_px:.1f} px (点源实测)")
+        else:
+            self.lbl_bxt_badge.setText(f"BXT PSF 推荐: ~{res.est_fwhm_px:.1f} px (边缘估算)")
+        self.lbl_bxt_badge.setToolTip(res.est_fwhm_detail or "PixInsight BlurXTerminator Lunar/Planetary 模式参考 PSF 直径")
+        self.cb_view_mode.setCurrentIndex(0)
+        self._refresh_viewer(reset_view=True)
+        self._update_button_states()
+
+    # ---- Frame Scrub & Selection ----
+    def _on_keep_changed(self) -> None:
+        pct = self.sl_keep.value()
+        self.quality_plot.set_keep_pct(pct)
+        if self.dataset is None:
+            self.lbl_keep.setText(f"{pct}% (0 帧)")
+            return
+        n_inc = int(self.dataset.included.sum())
+        n_keep = max(1, int(round(n_inc * pct / 100.0))) if n_inc > 0 else 0
+        self.lbl_keep.setText(f"{pct}% ({n_keep} 帧)")
+        if self.cb_play_filter.currentData() == "top_keep":
+            self._rebuild_play_list(keep_current=True)
+            self._update_button_states()
+            if self.cb_view_mode.currentData() in ("single", "aligned_single", "compare"):
+                self._refresh_viewer()
+        if self.align_res is not None and self.chk_auto_kernel.isChecked():
+            self._apply_auto_kernel_recommendation(pick_kernel=False)
+
+    # ---- Playback & Blink Bar ----
+    def _stop_playback(self) -> None:
+        if self._play_timer.isActive():
+            self._play_timer.stop()
+        self.btn_play.setText("▶ 播放")
+
+    def _compute_play_indices(self) -> list[int]:
+        if self.dataset is None:
+            return []
+        mode = self.cb_play_filter.currentData()
+        n = len(self.dataset.crops)
+        if mode == "all":
+            return list(range(n))
+        inc = np.where(self.dataset.included)[0]
+        if inc.size == 0:
+            return []
+        if mode == "top_keep":
+            pct = self.sl_keep.value()
+            n_keep = max(1, int(round(inc.size * pct / 100.0)))
+            scores = self.align_res.quality_score if self.align_res is not None else self.dataset.lap_norm
+            top_order = np.argsort(scores[inc])[::-1][:n_keep]
+            chosen = np.sort(inc[top_order])
+            return [int(i) for i in chosen]
+        return [int(i) for i in inc]
+
+    def _rebuild_play_list(self, keep_current: bool = True) -> None:
+        if self.dataset is None:
+            self._stop_playback()
+            self._play_indices = []
+            self._current_frame_idx = 0
+            self.sl_play.blockSignals(True)
+            self.sl_play.setRange(0, 0)
+            self.sl_play.setValue(0)
+            self.sl_play.blockSignals(False)
+            self._update_play_controls()
+            return
+
+        self._play_indices = self._compute_play_indices()
+        if not self._play_indices:
+            self._stop_playback()
+            self.sl_play.blockSignals(True)
+            self.sl_play.setRange(0, 0)
+            self.sl_play.setValue(0)
+            self.sl_play.blockSignals(False)
+            self._update_play_controls()
+            return
+
+        if keep_current and self._current_frame_idx in self._play_indices:
+            pos = self._play_indices.index(self._current_frame_idx)
+        else:
+            later = [p for p, orig in enumerate(self._play_indices) if orig >= self._current_frame_idx]
+            pos = later[0] if later else 0
+            self._current_frame_idx = self._play_indices[pos]
+
+        self.sl_play.blockSignals(True)
+        self.sl_play.setRange(0, len(self._play_indices) - 1)
+        self.sl_play.setValue(pos)
+        self.sl_play.blockSignals(False)
+        self._update_play_controls()
+
+    def _update_play_controls(self) -> None:
+        if self.dataset is None:
+            self.lbl_play_info.setText("未提取帧")
+            self.btn_toggle_frame.setText("剔除当前帧")
+            return
+        k = int(np.clip(self._current_frame_idx, 0, len(self.dataset.crops) - 1))
+        inc = bool(self.dataset.included[k])
+        if self._play_indices and k in self._play_indices:
+            pos = self._play_indices.index(k) + 1
+            tot = len(self._play_indices)
+            tag = "✓" if inc else "✗"
+            self.lbl_play_info.setText(f"{pos}/{tot} (帧#{k + 1}) {tag}")
+        else:
+            tag = "[已剔除]" if not inc else "[未在列表]"
+            self.lbl_play_info.setText(f"-/{len(self._play_indices)} (帧#{k + 1}) {tag}")
+        self.btn_toggle_frame.setText("剔除当前帧" if inc else "恢复当前帧")
+
+    def _ensure_frame_preview_mode(self) -> None:
+        if self.cb_view_mode.currentData() not in ("single", "aligned_single", "compare"):
+            target_mode = "aligned_single" if self.align_res is not None else "single"
+            idx_m = self.cb_view_mode.findData(target_mode)
+            if idx_m >= 0:
+                self.cb_view_mode.blockSignals(True)
+                self.cb_view_mode.setCurrentIndex(idx_m)
+                self.cb_view_mode.blockSignals(False)
+
+    def _on_play_toggle(self) -> None:
+        if self._play_timer.isActive():
+            self._stop_playback()
+            return
+        if not self._play_indices:
+            return
+        self._ensure_frame_preview_mode()
+        interval_ms = int(self.cb_play_fps.currentData() or 100)
+        self._play_timer.start(interval_ms)
+        self.btn_play.setText("⏸ 暂停")
+        self._refresh_viewer()
+
+    def _on_play_tick(self) -> None:
+        if not self._play_indices:
+            self._stop_playback()
+            return
+        cur_pos = self.sl_play.value()
+        next_pos = (cur_pos + 1) % len(self._play_indices)
+        self.sl_play.setValue(next_pos)
+
+    def _on_step_frame(self, delta: int) -> None:
+        if not self._play_indices:
+            return
+        self._ensure_frame_preview_mode()
+        cur_pos = (
+            self._play_indices.index(self._current_frame_idx)
+            if self._current_frame_idx in self._play_indices
+            else self.sl_play.value()
+        )
+        next_pos = (cur_pos + delta) % len(self._play_indices)
+        if next_pos == self.sl_play.value():
+            self._on_play_scrub(next_pos)
+        else:
+            self.sl_play.setValue(next_pos)
+
+    def _on_play_scrub(self, pos: int) -> None:
+        if self.dataset is None or not self._play_indices:
+            self._update_play_controls()
+            return
+        pos = int(np.clip(pos, 0, len(self._play_indices) - 1))
+        self._current_frame_idx = self._play_indices[pos]
+        self._update_play_controls()
+        self._ensure_frame_preview_mode()
+        self._refresh_viewer()
+
+    def _on_play_fps_changed(self) -> None:
+        if self._play_timer.isActive():
+            interval_ms = int(self.cb_play_fps.currentData() or 100)
+            self._play_timer.setInterval(interval_ms)
+
+    def _on_play_filter_changed(self) -> None:
+        self._rebuild_play_list(keep_current=True)
+        self._update_button_states()
+        if self.dataset is not None:
+            self._refresh_viewer()
+
+    def _on_toggle_current_frame(self) -> None:
+        if self.dataset is None:
+            return
+        idx = int(np.clip(self._current_frame_idx, 0, len(self.dataset.crops) - 1))
+        cur = bool(self.dataset.included[idx])
+        self.dataset.included[idx] = not cur
+        self.dataset.exclude_reasons[idx] = "" if not cur else "手动剔除"
+        self._rebuild_play_list(keep_current=True)
+        self._on_keep_changed()
+        self._update_button_states()
+        q = self.align_res.quality_score if self.align_res is not None else self.dataset.lap_norm
+        self.quality_plot.set_data(q, self.dataset.fluxes, self.dataset.included, self.sl_keep.value())
+        self._populate_frame_table()
+        if self.cb_view_mode.currentData() in ("single", "aligned_single", "compare"):
+            self._refresh_viewer()
+
+    def _on_restore_all_frames(self) -> None:
+        if self.dataset is None:
+            return
+        self.dataset.included[:] = True
+        self.dataset.exclude_reasons = [""] * len(self.dataset.crops)
+        self._rebuild_play_list(keep_current=True)
+        self._on_keep_changed()
+        self._update_button_states()
+        q = self.align_res.quality_score if self.align_res is not None else self.dataset.lap_norm
+        self.quality_plot.set_data(q, self.dataset.fluxes, self.dataset.included, self.sl_keep.value())
+        self._populate_frame_table()
+        if self.cb_view_mode.currentData() in ("single", "aligned_single", "compare"):
+            self._refresh_viewer()
+
+    def _populate_frame_table(self) -> None:
+        if self.dataset is None:
+            return
+        n = len(self.dataset.crops)
+        max_rows = 600
+        if n <= max_rows:
+            show_idx = np.arange(n)
+        else:
+            # Show evenly sampled or top/bottom frames so table stays snappy
+            show_idx = np.linspace(0, n - 1, max_rows, dtype=int)
+
+        q_vals = self.align_res.quality_score if self.align_res is not None else self.dataset.lap_norm
+        self.table_frames.setUpdatesEnabled(False)
+        self.table_frames.setRowCount(len(show_idx))
+        for row, k in enumerate(show_idx):
+            it0 = QTableWidgetItem(str(k + 1))
+            it0.setData(Qt.ItemDataRole.UserRole, int(k))
+            it1 = QTableWidgetItem(self.dataset.frame_names[k])
+            it2 = QTableWidgetItem(f"{self.dataset.fluxes[k]:.0f}")
+            it3 = QTableWidgetItem(f"{q_vals[k]:.2f}")
+            st_str = "保留" if self.dataset.included[k] else f"剔除 ({self.dataset.exclude_reasons[k] or '手动'})"
+            it4 = QTableWidgetItem(st_str)
+            self.table_frames.setItem(row, 0, it0)
+            self.table_frames.setItem(row, 1, it1)
+            self.table_frames.setItem(row, 2, it2)
+            self.table_frames.setItem(row, 3, it3)
+            self.table_frames.setItem(row, 4, it4)
+        self.table_frames.setUpdatesEnabled(True)
+
+    def _on_table_clicked(self, row: int, col: int) -> None:
+        it = self.table_frames.item(row, 0)
+        if it is None or self.dataset is None:
+            return
+        k = int(it.data(Qt.ItemDataRole.UserRole))
+        self._current_frame_idx = k
+        if col == 4:
+            self._on_toggle_current_frame()
+            return
+        if k in self._play_indices:
+            pos = self._play_indices.index(k)
+            self.sl_play.blockSignals(True)
+            self.sl_play.setValue(pos)
+            self.sl_play.blockSignals(False)
+        self._update_play_controls()
+        target_mode = "aligned_single" if (self.align_res is not None and self.dataset.included[k]) else "single"
+        idx_m = self.cb_view_mode.findData(target_mode)
+        if idx_m >= 0 and self.cb_view_mode.currentIndex() != idx_m:
+            self.cb_view_mode.setCurrentIndex(idx_m)
+        else:
+            self._refresh_viewer()
+
+    # ---- Viewer Refresh ----
+    def _get_single_frame_0to1(self) -> Optional[np.ndarray]:
+        is_color = bool(self.cb_cam_mode.currentData())
+        pat = self.cb_bayer.currentData()
+        if self.dataset is not None:
+            k = int(np.clip(self._current_frame_idx, 0, len(self.dataset.crops) - 1))
+            raw = self.dataset.crops[k].astype(np.float64)
+            bg = float(np.mean(self.dataset.bg_vals[k]))
+            raw = np.maximum(raw - bg, 0.0) / max(self.dataset.raw_max, 1.0)
+            if is_color:
+                return quick_debayer(raw, pat)
+            return raw
+        if self._preview_raw_frame is not None and self.seq is not None:
+            raw = self._preview_raw_frame.astype(np.float64)
+            raw = np.maximum(raw - float(np.median(raw)), 0.0) / max(self.seq.raw_max, 1.0)
+            # Crop around brightest 2x2 peak for large frames so preview is centered on target
+            h, w = raw.shape
+            if h > 320 or w > 320:
+                eh, ew = (h // 2) * 2, (w // 2) * 2
+                b2 = raw[0:eh:2, 0:ew:2] + raw[0:eh:2, 1:ew:2] + raw[1:eh:2, 0:ew:2] + raw[1:eh:2, 1:ew:2]
+                by, bx = np.unravel_index(np.argmax(b2), b2.shape)
+                py, px = by * 2, bx * 2
+                y0 = max(0, min(((h - 192) // 2) * 2, ((py - 96) // 2) * 2))
+                x0 = max(0, min(((w - 192) // 2) * 2, ((px - 96) // 2) * 2))
+                raw = raw[y0 : y0 + 192, x0 : x0 + 192]
+            if is_color:
+                return quick_debayer(raw, pat)
+            return raw
+        return None
+
+    @staticmethod
+    def _shift_preview_subpixel(img: np.ndarray, dx: float, dy: float) -> np.ndarray:
+        """Bilinear subpixel shift of a 2D or 3D preview array, zero-padding out-of-bounds."""
+        h, w = img.shape[:2]
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+        sy = yy - dy
+        sx = xx - dx
+        inb = (sy >= 0.0) & (sy < h - 1.0) & (sx >= 0.0) & (sx < w - 1.0)
+        y0 = np.clip(np.floor(sy).astype(np.int32), 0, h - 2)
+        x0 = np.clip(np.floor(sx).astype(np.int32), 0, w - 2)
+        wy = sy - y0
+        wx = sx - x0
+        if img.ndim == 3:
+            wy = wy[:, :, None]
+            wx = wx[:, :, None]
+            inb = inb[:, :, None]
+        out = (
+            (1.0 - wy) * (1.0 - wx) * img[y0, x0]
+            + (1.0 - wy) * wx * img[y0, x0 + 1]
+            + wy * (1.0 - wx) * img[y0 + 1, x0]
+            + wy * wx * img[y0 + 1, x0 + 1]
+        )
+        return np.where(inb, out, 0.0)
+
+    def _get_aligned_single_frame_0to1(self) -> Optional[np.ndarray]:
+        sf = self._get_single_frame_0to1()
+        if sf is None or self.dataset is None or self.align_res is None:
+            return sf
+        k = int(np.clip(self._current_frame_idx, 0, len(self.dataset.crops) - 1))
+        cx_l = float(self.align_res.shifts_xy[k, 0] - self.dataset.origins[k, 0])
+        cy_l = float(self.align_res.shifts_xy[k, 1] - self.dataset.origins[k, 1])
+        h, w = sf.shape[:2]
+        dx = w / 2.0 - cx_l
+        dy = h / 2.0 - cy_l
+        return self._shift_preview_subpixel(sf, dx, dy)
+
+    def _refresh_viewer(self, *args, reset_view: bool = False) -> None:
+        view_mode = self.cb_view_mode.currentData()
+        stretch = self.cb_stretch.currentData()
+        is_color = bool(self.cb_cam_mode.currentData())
+        wb = self._auto_wb if (self.chk_wb.isChecked() and is_color) else None
+
+        if view_mode == "drizzle" and self.drizzle_res is not None:
+            raw_f = self.drizzle_res.image_0to1
+            u8 = apply_display_stretch(raw_f, self.drizzle_res.is_color, stretch_mode=stretch, wb_rgb=wb)
+            self.viewer.canvas.set_image(u8, raw_f, reset_view=reset_view, show_crosshair=False)
+        elif view_mode == "weights" and self.drizzle_res is not None:
+            wm = self.drizzle_res.weight_map
+            w_norm = wm / max(float(wm.max()), 1e-6)
+            u8 = np.clip(np.round(w_norm * 255.0), 0, 255).astype(np.uint8)
+            self.viewer.canvas.set_image(u8, wm, reset_view=reset_view, show_crosshair=False)
+        elif view_mode == "aligned_single":
+            sf = self._get_aligned_single_frame_0to1()
+            if sf is not None:
+                u8 = apply_display_stretch(sf, is_color, stretch_mode=stretch, wb_rgb=wb)
+                self.viewer.canvas.set_image(u8, sf, reset_view=reset_view, show_crosshair=(self.align_res is not None))
+        elif view_mode == "compare" and self.drizzle_res is not None:
+            sf = self._get_aligned_single_frame_0to1() if self.align_res is not None else self._get_single_frame_0to1()
+            if sf is not None:
+                # Upsample single frame nearest-neighbor to match drizzle out_size
+                sc = int(round(self.drizzle_res.scale))
+                sf_up = np.repeat(np.repeat(sf, max(1, sc), axis=0), max(1, sc), axis=1)
+                osz = self.drizzle_res.out_size
+                # Center-crop/pad sf_up to osz
+                if sf_up.shape[0] > osz:
+                    d0 = (sf_up.shape[0] - osz) // 2
+                    sf_up = sf_up[d0 : d0 + osz, d0 : d0 + osz]
+                elif sf_up.shape[0] < osz:
+                    pad_a = (osz - sf_up.shape[0]) // 2
+                    pad_b = osz - sf_up.shape[0] - pad_a
+                    pw = ((pad_a, pad_b), (pad_a, pad_b), (0, 0)) if sf_up.ndim == 3 else ((pad_a, pad_b), (pad_a, pad_b))
+                    sf_up = np.pad(sf_up, pw)
+                u8_s = apply_display_stretch(sf_up, self.drizzle_res.is_color, stretch_mode=stretch, wb_rgb=wb)
+                u8_d = apply_display_stretch(self.drizzle_res.image_0to1, self.drizzle_res.is_color, stretch_mode=stretch, wb_rgb=wb)
+                if u8_s.ndim == 2:
+                    u8_s = np.repeat(u8_s[:, :, None], 3, axis=2)
+                if u8_d.ndim == 2:
+                    u8_d = np.repeat(u8_d[:, :, None], 3, axis=2)
+                border = np.full((osz, 4, 3), 70, dtype=np.uint8)
+                comb = np.hstack([u8_s, border, u8_d])
+                self.viewer.canvas.set_image(comb, None, reset_view=reset_view, show_crosshair=False)
+                return
+        else:
+            sf = self._get_single_frame_0to1()
+            if sf is not None:
+                u8 = apply_display_stretch(sf, is_color, stretch_mode=stretch, wb_rgb=wb)
+                self.viewer.canvas.set_image(u8, sf, reset_view=reset_view, show_crosshair=False)
+
+    # ---- Export ----
+    def _on_export(self) -> None:
+        if self.drizzle_res is None or self.dataset is None:
+            return
+        default_dir = os.path.dirname(self.dataset.source_path) if os.path.isfile(self.dataset.source_path) else self.dataset.source_path
+        out_dir = QFileDialog.getExistingDirectory(self, "选择导出文件夹", default_dir)
+        if not out_dir:
+            return
+
+        res = self.drizzle_res
+        mode_tag = "BayerDrizzle" if res.is_color else "MonoDrizzle"
+        kern_tag = f"gauss{int(round(res.param * 100)):03d}" if res.kernel == "gaussian" else f"sq{int(round(res.param * 100)):03d}"
+        base_name = f"AstroDrizzle_{res.scale:.1f}x_{mode_tag}_{kern_tag}_N{res.used_frames}"
+        exported = []
+
+        cards = [
+            ("SWCREATE", "AstroDrizzle Studio", "Bayer/Mono Drizzle + Alt-Az Derotation"),
+            ("NFRAMES", int(res.used_frames), "Number of stacked frames"),
+            ("DRZSCALE", float(res.scale), "Drizzle scale factor"),
+            ("DRZKERN", res.kernel.upper(), "Drop kernel"),
+            ("DRZPARAM", float(res.param), "Gaussian sigma or square pixfrac"),
+        ]
+        if res.is_color:
+            cards.append(("BAYERIN", self.dataset.bayer_pattern, "Input Bayer pattern (TOP-DOWN display)"))
+
+        if self.chk_exp_fits.isChecked():
+            p_fit = os.path.join(out_dir, base_name + "_linear.fit")
+            write_fits_float32(p_fit, res.image_0to1, res.is_color, cards)
+            exported.append(p_fit)
+        if self.chk_exp_tiff.isChecked():
+            p_tif = os.path.join(out_dir, base_name + "_linear.tif")
+            write_tiff_uint16(p_tif, res.image_0to1, res.is_color)
+            exported.append(p_tif)
+        if self.chk_exp_png.isChecked():
+            p_png = os.path.join(out_dir, base_name + "_preview.png")
+            wb = self._auto_wb if (self.chk_wb.isChecked() and res.is_color) else None
+            save_preview_png(p_png, res.image_0to1, res.is_color, stretch_mode=self.cb_stretch.currentData(), wb_rgb=wb)
+            exported.append(p_png)
+
+        if exported:
+            msg = "已导出:\n" + "\n".join(exported)
+            self._log(msg)
+            QMessageBox.information(self, "导出成功", msg)
