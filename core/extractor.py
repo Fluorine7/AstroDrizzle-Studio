@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 import warnings
@@ -25,7 +26,7 @@ class ExtractedDataset:
     crop_size: int
     raw_max: float
     frame_names: list[str]
-    crops: np.ndarray            # (N, H, W) raw pixel dtype (uint8 / uint16 / float32), TOP-DOWN, even origin
+    crops: np.ndarray            # (N, H, W) raw pixels or the green plane of RGB crops, top-down
     origins: np.ndarray          # (N, 2) even global (x0, y0)
     centroids: np.ndarray        # (N, 2) global initial (cx, cy)
     timestamps_sec: np.ndarray   # (N,) relative seconds from frame 0
@@ -44,6 +45,8 @@ class ExtractedDataset:
     crop_h: int = 0
     crop_w: int = 0
     _memmap_path: Optional[str] = None
+    rgb_crops: Optional[np.ndarray] = None  # (N, 3, H, W), shares storage with crops
+    rgb_bg_vals: Optional[np.ndarray] = None
 
     def __post_init__(self) -> None:
         if self.crop_h <= 0:
@@ -111,6 +114,21 @@ def _phase_corr_2d(ref: np.ndarray, mov: np.ndarray) -> Tuple[float, float]:
     return float(sx), float(sy)
 
 
+def _outer_sky_mask(shape: tuple[int, int], static_mask: Optional[np.ndarray]) -> np.ndarray:
+    ch, cw = shape
+    border = np.zeros(shape, dtype=bool)
+    mb_y, mb_x = min(12, ch // 6), min(12, cw // 6)
+    border[:mb_y, :] = True
+    border[-mb_y:, :] = True
+    border[:, :mb_x] = True
+    border[:, -mb_x:] = True
+    if static_mask is not None:
+        valid = border & static_mask
+        if np.count_nonzero(valid) >= 40:
+            return valid
+    return border
+
+
 def _compute_sharpness_and_bg(
     crop: np.ndarray,
     lcy: int,
@@ -142,19 +160,7 @@ def _compute_sharpness_and_bg(
         s = np.maximum(f_crop[by0:by1, bx0:bx1], 0.0)
     else:
         # Outer 12-px border sky background per channel
-        border = np.zeros((ch, cw), dtype=bool)
-        mb_y = min(12, ch // 6)
-        mb_x = min(12, cw // 6)
-        border[:mb_y, :] = True
-        border[-mb_y:, :] = True
-        border[:, :mb_x] = True
-        border[:, -mb_x:] = True
-        if static_mask is not None:
-            b_valid = border & static_mask
-            if np.sum(b_valid) < 40:
-                b_valid = border
-        else:
-            b_valid = border
+        b_valid = _outer_sky_mask((ch, cw), static_mask)
 
         if is_color:
             slices = bayer_channel_slices(bayer_pattern)
@@ -235,6 +241,9 @@ def extract_sequence(
     """
     n_frames = len(seq)
     h, w = seq.height, seq.width
+    rgb_input = seq.is_rgb
+    if rgb_input:
+        is_color = False  # RGB already has a complete sample at every pixel in each channel.
     h_even = (h // 2) * 2
     w_even = (w // 2) * 2
     max_sq = min(h_even, w_even)
@@ -255,6 +264,9 @@ def extract_sequence(
         if progress_cb is not None:
             progress_cb(pct, msg)
 
+    def tracking_plane(frame: np.ndarray) -> np.ndarray:
+        return frame[..., 1] if rgb_input else frame
+
     report(2, f"准备提取 {n_frames} 帧 ({w}×{h} -> {crop_w}×{crop_h})...")
 
     # Pre-scan for transit mode (temporal median) or planet mode (Y-band optimization)
@@ -272,7 +284,7 @@ def extract_sequence(
             if cancel_flag and cancel_flag():
                 raise InterruptedError("已取消")
             arr, _ = seq.read_frame(int(idx))
-            sample_stack[j] = arr
+            sample_stack[j] = tracking_plane(arr)
         med_bg = np.median(sample_stack, axis=0)
         sky_med = float(np.median(med_bg))
         sky_mad = float(np.median(np.abs(med_bg - sky_med)))
@@ -285,7 +297,7 @@ def extract_sequence(
             report(12, f"检测到静态天体（例如背景行星）于 ({static_centers[0][0]:.1f}, {static_centers[0][1]:.1f})，已建立自动掩膜")
         else:
             static_dilated = None
-    elif mode == "planet" and not is_native_full:
+    elif mode == "planet" and not is_native_full and seq.kind != "avi":
         # Planet mode: sample 15 frames to bound Y-band when sensor is tall and not extracting native full frame
         if h > crop_h * 2 + 120:
             s_idx = np.linspace(0, n_frames - 1, min(n_frames, 15), dtype=int)
@@ -308,15 +320,27 @@ def extract_sequence(
     arr0, _ = seq.read_frame(0)
     crop_dtype = arr0.dtype
 
-    n_bytes = int(n_frames) * int(crop_h) * int(crop_w) * int(crop_dtype.itemsize)
+    storage_shape = (n_frames, 3, crop_h, crop_w) if rgb_input else (n_frames, crop_h, crop_w)
+    n_bytes = math.prod(storage_shape) * crop_dtype.itemsize
     memmap_path: Optional[str] = None
     if n_bytes > 1_200_000_000:
         tmp_f = tempfile.NamedTemporaryFile(prefix="astrodrizzle_", suffix=".mmap", delete=False)
         memmap_path = tmp_f.name
         tmp_f.close()
-        crops: np.ndarray = np.memmap(memmap_path, dtype=crop_dtype, mode="w+", shape=(n_frames, crop_h, crop_w))
+        storage = np.memmap(memmap_path, dtype=crop_dtype, mode="w+", shape=storage_shape)
     else:
-        crops = np.empty((n_frames, crop_h, crop_w), dtype=crop_dtype)
+        storage = np.empty(storage_shape, dtype=crop_dtype)
+    rgb_crops = storage if rgb_input else None
+    crops = storage[:, 1] if rgb_input else storage
+    rgb_bg_vals = np.zeros((n_frames, 3), dtype=np.float64) if rgb_input else None
+
+    def save_crop(k: int, frame: np.ndarray, top: int, left: int) -> np.ndarray:
+        pixels = frame[top : top + crop_h, left : left + crop_w]
+        if rgb_crops is not None:
+            rgb_crops[k] = np.moveaxis(pixels, -1, 0)
+            return crops[k]
+        crops[k] = pixels
+        return pixels
 
     origins = np.empty((n_frames, 2), dtype=np.int32)
     centroids = np.empty((n_frames, 2), dtype=np.float64)
@@ -335,18 +359,18 @@ def extract_sequence(
         if cancel_flag and cancel_flag():
             return
         if y_band is not None:
-            band, ts = seq.read_frame(k, y_band_td=y_band)
+            frame, ts = seq.read_frame(k, y_band_td=y_band)
             y_off = y_band[0]
-            bh = band.shape[0]
+            bh = frame.shape[0]
         else:
-            band, ts = seq.read_frame(k, y_band_td=None)
+            frame, ts = seq.read_frame(k)
             y_off = 0
             bh = h
 
         if ts is not None:
             timestamps[k] = ts
 
-        arr_f = band.astype(np.float64)
+        arr_f = tracking_plane(frame).astype(np.float64)
         if mode == "transit" and med_bg is not None:
             det = arr_f - med_bg
         else:
@@ -368,10 +392,10 @@ def extract_sequence(
 
         # Fallback to full frame if planet drifted near y_band border
         if y_band is not None and (ly < half_crop_y + 12 or ly > bh - half_crop_y - 12):
-            band, ts = seq.read_frame(k, y_band_td=None)
+            frame, ts = seq.read_frame(k)
             y_off = 0
             bh = h
-            arr_f = band.astype(np.float64)
+            arr_f = tracking_plane(frame).astype(np.float64)
             det = arr_f
             b2 = (
                 det[0:h_even:2, 0:ew:2]
@@ -392,8 +416,7 @@ def extract_sequence(
             x0 = (x0 // 2) * 2
             y0 = (y0 // 2) * 2
 
-        crop = band[y0 - y_off : y0 - y_off + crop_h, x0 : x0 + crop_w]
-        crops[k] = crop
+        crop = save_crop(k, frame, y0 - y_off, x0)
         origins[k, 0] = x0
         origins[k, 1] = y0
 
@@ -413,6 +436,8 @@ def extract_sequence(
         sharp_norm[k] = sn
         lap_norm[k] = ln
         bg_vals[k] = bg
+        if rgb_bg_vals is not None:
+            rgb_bg_vals[k] = np.median(rgb_crops[k][:, _outer_sky_mask(crop.shape, sm_crop)], axis=1)
 
         mean_bg = float(np.mean(bg))
         if mode == "transit":
@@ -493,10 +518,10 @@ def extract_sequence(
         for k in range(n_frames):
             if cancel_flag and cancel_flag():
                 raise InterruptedError("已取消")
-            band, ts = seq.read_frame(k, y_band_td=None)
+            frame, ts = seq.read_frame(k)
             if ts is not None:
                 timestamps[k] = ts
-            arr_f = band.astype(np.float64)
+            arr_f = tracking_plane(frame).astype(np.float64)
             cur_bin = _bin_lum(arr_f)
             if anc_img is None:
                 anc_img = cur_bin
@@ -533,8 +558,7 @@ def extract_sequence(
                     included[k] = False
                     exclude_reasons[k] = "目标漂出画面"
 
-            crop = band[y0 : y0 + crop_h, x0 : x0 + crop_w]
-            crops[k] = crop
+            crop = save_crop(k, frame, y0, x0)
             origins[k, 0] = x0
             origins[k, 1] = y0
 
@@ -552,7 +576,8 @@ def extract_sequence(
                 report(12 + int(80 * (k + 1) / n_frames), f"月面提取与追踪 {k + 1} / {n_frames} 帧...")
     else:
         # Parallel extraction using ThreadPool (NumPy releases GIL + fast parallel disk read)
-        n_workers = min(8, os.cpu_count() or 4)
+        # AVI frames share a decoder and are fastest when requested in order.
+        n_workers = 1 if seq.kind == "avi" else min(8, os.cpu_count() or 4)
         batch = max(1, min(100, n_frames // 20 or 1))
         with ThreadPoolExecutor(max_workers=n_workers) as ex:
             done = 0
@@ -621,4 +646,6 @@ def extract_sequence(
         crop_h=crop_h,
         crop_w=crop_w,
         _memmap_path=memmap_path,
+        rgb_crops=rgb_crops,
+        rgb_bg_vals=rgb_bg_vals,
     )

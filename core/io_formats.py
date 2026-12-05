@@ -1,4 +1,4 @@
-"""I/O support for FITS sequences, SER videos, Bayer utilities, and FITS/TIFF/PNG export."""
+"""I/O for FITS, SER, AVI, Bayer utilities, and FITS/TIFF/PNG export."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image
+
+from .avi import AviReader
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
@@ -221,22 +223,26 @@ class SERInfo:
 def parse_ser_header(path: str) -> SERInfo:
     with open(path, "rb") as f:
         hdr = f.read(178)
-        if len(hdr) < 178:
-            raise ValueError(f"Invalid SER file (too small): {path}")
-        # Header offsets per SER v3 specification
-        color_id = struct.unpack_from("<i", hdr, 18)[0]
-        little_endian = struct.unpack_from("<i", hdr, 22)[0] != 0
-        width = struct.unpack_from("<i", hdr, 26)[0]
-        height = struct.unpack_from("<i", hdr, 30)[0]
-        pixel_depth = struct.unpack_from("<i", hdr, 34)[0]
-        frame_count = struct.unpack_from("<i", hdr, 38)[0]
+    if len(hdr) != 178 or hdr[:14] != b"LUCAM-RECORDER":
+        raise ValueError("SER 文件头无效或已截断")
+    color_id, endian_flag, width, height, pixel_depth, frame_count = struct.unpack_from("<6I", hdr, 18)
+    if endian_flag not in (0, 1) or not width or not height or not frame_count or not 1 <= pixel_depth <= 16:
+        raise ValueError("SER 文件头的字节序、尺寸、位深或帧数无效")
+    if color_id not in _SER_COLOR_IDS:
+        raise ValueError(f"不支持 SER ColorID {color_id}")
+
+    # Npoint, BJPTrack and other readers use the wire convention: 0 little, 1 big.
+    # The flag applies to pixel samples. Header fields and trailer ticks are always little-endian.
+    little_endian = endian_flag == 0
 
     file_size = os.path.getsize(path)
     planes = 3 if color_id in (100, 101) else 1
     bps = 1 if pixel_depth <= 8 else 2
     expected_data = 178 + frame_count * width * height * planes * bps
+    if file_size < expected_data:
+        raise ValueError("SER 像元数据已截断")
     has_ts = file_size >= expected_data + frame_count * 8
-    det_bayer = _SER_COLOR_IDS.get(color_id, (None, None, None))[2]
+    det_bayer = _SER_COLOR_IDS[color_id][2]
     return SERInfo(
         path=path,
         width=width,
@@ -251,13 +257,15 @@ def parse_ser_header(path: str) -> SERInfo:
 
 
 class FrameSequence:
-    """Unified random-access sequence reader for a FITS folder or a single SER file (always TOP-DOWN)."""
+    """Unified sequence reader for FITS folders and SER/AVI videos, always top-down."""
 
     def __init__(self, source_path: str):
         self.source_path = source_path
         self.kind: str = ""
         self.files: List[str] = []
         self.ser_info: Optional[SERInfo] = None
+        self.avi_reader: Optional[AviReader] = None
+        self.is_rgb: bool = False
         self.width: int = 0
         self.height: int = 0
         self.raw_max: float = 255.0
@@ -310,14 +318,25 @@ class FrameSequence:
             self.raw_max = float((1 << self.ser_info.pixel_depth) - 1)
             self.detected_bayer = self.ser_info.detected_bayer
             self.frame_names = [f"f{i + 1:05d}" for i in range(self.ser_info.frame_count)]
+        elif os.path.isfile(source_path) and source_path.lower().endswith(".avi"):
+            self.kind = "avi"
+            reader = AviReader(source_path)
+            self.avi_reader = reader
+            self.width, self.height = reader.width, reader.height
+            self.bitpix = 8 if reader.pixel_depth <= 8 else 16
+            self.raw_max = float((1 << reader.pixel_depth) - 1)
+            self.detected_bayer = reader.detected_bayer
+            self.is_rgb = reader.is_rgb
+            self.frame_names = [f"f{i + 1:05d}" for i in range(reader.frame_count)]
         else:
             raise ValueError(f"不支持的输入源: {source_path}")
 
     def __len__(self) -> int:
-        if self.kind == "fits_dir":
-            return len(self.files)
-        assert self.ser_info is not None
-        return self.ser_info.frame_count
+        return len(self.frame_names)
+
+    def close(self) -> None:
+        if self.avi_reader is not None:
+            self.avi_reader.close()
 
     def read_frame(self, idx: int, y_band_td: Optional[Tuple[int, int]] = None) -> Tuple[np.ndarray, Optional[float]]:
         """Read frame `idx` in TOP-DOWN coordinates, returning (array, timestamp_sec_or_None)."""
@@ -325,6 +344,8 @@ class FrameSequence:
             hdr, arr = read_fits_frame_topdown(self.files[idx], y_band_td=y_band_td)
             ts = parse_date_obs_seconds(hdr.get("DATE-OBS"))
             return arr, ts
+        if self.avi_reader is not None:
+            return self.avi_reader.read_frame(idx, y_band_td)
 
         assert self.ser_info is not None
         info = self.ser_info
@@ -332,17 +353,12 @@ class FrameSequence:
         frame_bytes = info.width * info.height * bps
         dt = np.dtype(np.uint8) if bps == 1 else (np.dtype("<u2") if info.little_endian else np.dtype(">u2"))
         offset = 178 + idx * frame_bytes
+        y0, y1 = y_band_td if y_band_td is not None else (0, info.height)
         with open(info.path, "rb") as f:
-            if y_band_td is None:
-                f.seek(offset)
-                raw = f.read(frame_bytes)
-                arr = np.frombuffer(raw, dtype=dt).reshape((info.height, info.width)).copy()
-            else:
-                y0, y1 = y_band_td
-                bh = y1 - y0
-                f.seek(offset + y0 * info.width * bps)
-                raw = f.read(bh * info.width * bps)
-                arr = np.frombuffer(raw, dtype=dt).reshape((bh, info.width)).copy()
+            f.seek(offset + y0 * info.width * bps)
+            raw = f.read((y1 - y0) * info.width * bps)
+        arr = np.frombuffer(raw, dtype=dt).reshape((y1 - y0, info.width))
+        arr = arr.astype(np.uint8 if bps == 1 else np.uint16, copy=True)
         ts = None
         if info.has_timestamps:
             ts = float(self.get_ser_timestamps()[idx])

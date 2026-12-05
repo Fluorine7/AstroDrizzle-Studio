@@ -1,6 +1,6 @@
 # AstroDrizzle Studio
 
-当前版本 **v1.2.1**。
+当前版本 **v1.3.0**。
 
 面向**行星、月面/太阳及国际空间站（ISS）高速凌过**的**未 Debayer 原始幸运成像 Drizzle 重建桌面工具**，基于 Python + NumPy + PyQt6 构建，原生支持 **Bayer Drizzle（彩色 OSC）**、**Mono Drizzle（黑白）**、**月面多点 AP 局部对齐** 以及 **经纬仪消场旋（Alt-Az Derotation）**。
 
@@ -9,7 +9,8 @@
 ## 核心特性
 
 ### 1. 原始数据导入与三模式支持（均支持“原分辨率”）
-- 直接读取 **未 Debayer 的 2D FITS 序列文件夹**（`BITPIX = 8 / 16`）与 **SER 视频**（Bayer / Mono，自动识别 `BAYERPAT` 与传感器宽高；导入文件夹时自动跳过已导出的 `AstroDrizzle_*` 成品文件）。
+- 直接读取 **未 Debayer 的 2D FITS 序列**（`BITPIX = 8 / 16`）和 **SER 视频**（Bayer / Mono）。SER 按实际录制约定解释像元字节序，标志 `0` 为小端、`1` 为大端，帧时间戳统一按小端读取。
+- **AVI 视频**由 PyAV 解码，支持单通道灰度、原始 Bayer 和已去马赛克的 RGB。单通道 AVI 如果缺少 Bayer 排列标记，录制自彩色相机时可在界面手动选 Bayer 阵列。RGB AVI 按 G 通道配准，各颜色通道独立重建。
 - 三种独立目标模式，**所有模式下“裁切大小”均保留 `原分辨率 (传感器全画幅)`**（同时支持 `128×128` ~ `1024×1024`、`最大正方形` 与自定义像素）：
   1. **行星 / 缓慢漂移**：适用于土星、木星、火星等紧致盘面目标。
   2. **月面 / 太阳表面（多点地貌对齐 AP）**：专为无赤道仪大范围漂移与多区域视宁度抖动设计（默认选用 `原分辨率`）。
@@ -43,14 +44,14 @@
    > 注意：不要直接下载 GitHub “Download ZIP” 源码包去运行未构建的中间产物；请务必下载 **Releases** 中的 `AstroDrizzle-win64.zip`。
 
 ### 从源码运行（macOS / Windows / Linux）
-需要 **Python 3.11 – 3.13**（Windows 打包推荐 Python 3.12 x64）：
+需要 **Python 3.11 – 3.14**（Windows 打包推荐 Python 3.12 x64）：
 
 ```bash
 pip install -r requirements.txt
 python main.py
 ```
 
-macOS 可直接运行启动脚本：
+macOS 的启动脚本优先使用项目内 `.venv` 的 Python。
 
 ```bash
 ./launch.sh

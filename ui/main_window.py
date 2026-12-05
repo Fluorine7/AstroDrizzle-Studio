@@ -116,7 +116,7 @@ class MainWindow(QMainWindow):
             self.chk_q_weight.toggled, self.chk_auto_kernel.toggled, self.sp_out_custom.valueChanged,
         ):
             signal.connect(self._schedule_lunar_kernel)
-        self._log("AstroDrizzle Studio 已就绪。支持未 Debayer 的 FITS 序列与 SER 视频（彩色 Bayer / 黑白 Mono）。")
+        self._log("AstroDrizzle Studio 已就绪。支持 FITS 序列、SER 和 AVI 视频。")
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -147,11 +147,11 @@ class MainWindow(QMainWindow):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
         self.btn_open_dir = QPushButton("选择 FITS 文件夹")
-        self.btn_open_ser = QPushButton("选择 SER 视频")
+        self.btn_open_video = QPushButton("选择 SER / AVI 视频")
         self.btn_open_dir.clicked.connect(self._on_open_fits_dir)
-        self.btn_open_ser.clicked.connect(self._on_open_ser)
+        self.btn_open_video.clicked.connect(self._on_open_video)
         btn_row.addWidget(self.btn_open_dir)
-        btn_row.addWidget(self.btn_open_ser)
+        btn_row.addWidget(self.btn_open_video)
         g1_l.addLayout(btn_row)
 
         self.lbl_source = QLabel("未加载数据")
@@ -686,6 +686,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._stop_playback()
+        self._lunar_kernel_timer.stop()
+        if self._active_worker is not None and self._active_worker.isRunning():
+            self._active_worker.request_cancel()
+            self._active_worker.wait()
+        if self.seq is not None:
+            self.seq.close()
         if self.dataset is not None:
             self.dataset.close()
         super().closeEvent(event)
@@ -698,7 +704,7 @@ class MainWindow(QMainWindow):
         if busy:
             self._stop_playback()
         for w in (
-            self.btn_open_dir, self.btn_open_ser, self.btn_extract,
+            self.btn_open_dir, self.btn_open_video, self.btn_extract,
             self.btn_align, self.btn_auto_derot, self.btn_auto_kernel, self.btn_drizzle, self.btn_export,
         ):
             w.setEnabled(not busy)
@@ -738,24 +744,33 @@ class MainWindow(QMainWindow):
             self._last_dir = path
             self.load_source(path)
 
-    def _on_open_ser(self) -> None:
+    def _on_open_video(self) -> None:
         start_dir = self._last_dir if os.path.isdir(self._last_dir) else os.path.expanduser("~")
-        path, _ = QFileDialog.getOpenFileName(self, "选择未 Debayer 的 SER 视频文件", start_dir, "SER 视频 (*.ser *.SER)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 SER 或 AVI 视频", start_dir, "天文视频 (*.ser *.SER *.avi *.AVI)",
+        )
         if path:
             self._last_dir = os.path.dirname(path)
             self.load_source(path)
 
     def load_source(self, path: str) -> None:
+        seq = None
         try:
             seq = FrameSequence(path)
+            arr0, _ = seq.read_frame(0)
         except Exception as exc:
+            if seq is not None:
+                seq.close()
             QMessageBox.critical(self, "读取失败", str(exc))
             return
 
         self._stop_playback()
         if self.dataset is not None:
             self.dataset.close()
+        if self.seq is not None:
+            self.seq.close()
         self.seq = seq
+        self._preview_raw_frame = arr0
         self.dataset = None
         self.align_res = None
         self._lunar_sampling_cache = None
@@ -771,19 +786,32 @@ class MainWindow(QMainWindow):
         if idx_native >= 0:
             self.cb_crop_size.setItemText(idx_native, f"原分辨率 ({seq.width}×{seq.height})")
 
-        kind_str = "FITS 序列" if seq.kind == "fits_dir" else "SER 视频"
+        kind_str = {"fits_dir": "FITS 序列", "ser": "SER 视频", "avi": "AVI 视频"}[seq.kind]
         bayer_hint = f" | 头文件 Bayer: {seq.detected_bayer}" if seq.detected_bayer else ""
+        if seq.kind == "avi":
+            if seq.is_rgb:
+                bayer_hint = " | RGB"
+            elif not seq.detected_bayer:
+                bayer_hint = " | 单通道；原始 Bayer 视频可手动选择阵列"
         self.lbl_source.setText(f"{os.path.basename(path)} ({kind_str}, {len(seq)} 帧, {seq.width}×{seq.height}, {seq.bitpix}-bit{bayer_hint})")
         self._log(f"已加载 {kind_str}: {path} ({len(seq)} 帧, {seq.width}×{seq.height}, {seq.bitpix}-bit)")
 
-        # Auto-select Mono vs Color if SER ColorID explicitly says MONO
-        if seq.ser_info is not None and seq.ser_info.color_id == 0:
-            self.cb_cam_mode.setCurrentIndex(1)
+        rgb_index = self.cb_cam_mode.findData("rgb")
+        if seq.is_rgb:
+            if rgb_index < 0:
+                self.cb_cam_mode.addItem("彩色 RGB（已去马赛克）", "rgb")
+                rgb_index = self.cb_cam_mode.findData("rgb")
+            self.cb_cam_mode.setCurrentIndex(rgb_index)
         else:
-            self.cb_cam_mode.setCurrentIndex(0)
+            if rgb_index >= 0:
+                self.cb_cam_mode.removeItem(rgb_index)
+            mono = (seq.ser_info is not None and seq.ser_info.color_id == 0
+                    or seq.kind == "avi" and seq.detected_bayer is None)
+            self.cb_cam_mode.setCurrentIndex(self.cb_cam_mode.findData(not mono))
             if seq.detected_bayer in BAYER_PATTERNS:
                 idx_b = BAYER_PATTERNS.index(seq.detected_bayer)
                 self.cb_bayer.setCurrentIndex(idx_b)
+        self.cb_cam_mode.setEnabled(not seq.is_rgb)
 
         # Heuristic mode hint
         low_p = path.lower()
@@ -801,8 +829,6 @@ class MainWindow(QMainWindow):
                 self.cb_target_mode.setCurrentIndex(idx_m)
 
         # Load frame 0 preview for immediate Bayer verification
-        arr0, _ = seq.read_frame(0)
-        self._preview_raw_frame = arr0
         idx_single = self.cb_view_mode.findData("single")
         if idx_single >= 0:
             self.cb_view_mode.setCurrentIndex(idx_single)  # single frame preview
@@ -830,7 +856,7 @@ class MainWindow(QMainWindow):
         self._on_keep_changed()
 
     def _on_sensor_changed(self) -> None:
-        is_color = bool(self.cb_cam_mode.currentData())
+        is_color = self.cb_cam_mode.currentData() is True
         self.cb_bayer.setEnabled(is_color)
         self.chk_rgb_align.setEnabled(is_color)
         self._refresh_viewer()
@@ -874,7 +900,7 @@ class MainWindow(QMainWindow):
         rate, epoch = self._derotation_settings()
         return (
             self.dataset, self.align_res, np.flatnonzero(self.dataset.included),
-            bool(self.cb_cam_mode.currentData()), self.cb_bayer.currentData(),
+            self.cb_cam_mode.currentData() is True, self.cb_bayer.currentData(),
             float(self.cb_scale.currentData()), self.sl_keep.value() / 100.0,
         ), dict(
             use_quality_weights=self.chk_q_weight.isChecked(), use_rgb_align=self.chk_rgb_align.isChecked(),
@@ -908,7 +934,7 @@ class MainWindow(QMainWindow):
         if self.dataset is None or self.align_res is None:
             return
         self._lunar_kernel_timer.stop()
-        is_color = bool(self.cb_cam_mode.currentData())
+        is_color = self.cb_cam_mode.currentData() is True
         scale = float(self.cb_scale.currentData())
         selected_kernel = self.cb_kernel.currentData()
         pref = None if pick_kernel else selected_kernel
@@ -1036,7 +1062,7 @@ class MainWindow(QMainWindow):
         if self.seq is None:
             return
         mode = self.cb_target_mode.currentData()
-        is_color = bool(self.cb_cam_mode.currentData())
+        is_color = self.cb_cam_mode.currentData() is True
         pat = self.cb_bayer.currentData()
         cs = self._resolve_crop_size()
         self._start_worker(
@@ -1054,6 +1080,8 @@ class MainWindow(QMainWindow):
         if self.dataset is not None and self.dataset is not ds:
             self.dataset.close()
         self.dataset = ds
+        if self.seq is not None:
+            self.seq.close()
         self.align_res = None
         self._lunar_sampling_cache = None
         self._lunar_kernel_timer.stop()
@@ -1080,7 +1108,7 @@ class MainWindow(QMainWindow):
     def run_align(self) -> None:
         if self.dataset is None:
             return
-        is_color = bool(self.cb_cam_mode.currentData())
+        is_color = self.cb_cam_mode.currentData() is True
         pat = self.cb_bayer.currentData()
         ap_sz = int(self.cb_ap_size.currentData() or 0)
         self._start_worker(
@@ -1105,6 +1133,8 @@ class MainWindow(QMainWindow):
             rx, ry = ar.rgb_offsets_2x[0]
             bx, by = ar.rgb_offsets_2x[2]
             self._log(f"亚像素配准完成。测得大气色散(2× px): R=({rx:+.3f}, {ry:+.3f}), B=({bx:+.3f}, {by:+.3f})")
+        elif self.dataset.rgb_crops is not None:
+            self._log("RGB 视频的 G 通道配准完成，重建将保留三个通道。")
         else:
             self._log("黑白 Mono 亚像素配准完成。")
         self.quality_plot.set_data(ar.quality_score, self.dataset.fluxes, self.dataset.included, self.sl_keep.value())
@@ -1131,7 +1161,7 @@ class MainWindow(QMainWindow):
     def run_auto_derot(self) -> None:
         if self.dataset is None or self.align_res is None:
             return
-        is_color = bool(self.cb_cam_mode.currentData())
+        is_color = self.cb_cam_mode.currentData() is True
         pat = self.cb_bayer.currentData()
         self._start_worker(
             self._auto_derot_task,
@@ -1181,7 +1211,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "无法重建", "没有可用帧，请检查保留帧。")
             return
 
-        is_color = bool(self.cb_cam_mode.currentData())
+        is_color = self.cb_cam_mode.currentData() is True
         pat = self.cb_bayer.currentData()
         scale = float(self.cb_scale.currentData())
         out_h, out_w = self._resolve_out_hw(scale)
@@ -1516,27 +1546,35 @@ class MainWindow(QMainWindow):
 
     # ---- Viewer Refresh ----
     def _get_single_frame_0to1(self) -> Optional[np.ndarray]:
-        is_color = bool(self.cb_cam_mode.currentData())
+        is_color = self.cb_cam_mode.currentData() is True
         pat = self.cb_bayer.currentData()
         if self.dataset is not None:
             k = int(np.clip(self._current_frame_idx, 0, len(self.dataset.crops) - 1))
+            if self.dataset.rgb_crops is not None:
+                rgb = np.moveaxis(self.dataset.rgb_crops[k], 0, -1).astype(np.float32)
+                if self.dataset.rgb_bg_vals is not None:
+                    rgb -= self.dataset.rgb_bg_vals[k]
+                return np.maximum(rgb, 0.0) / max(self.dataset.raw_max, 1.0)
             raw = self.dataset.crops[k].astype(np.float64)
             bg = float(np.mean(self.dataset.bg_vals[k]))
             raw = np.maximum(raw - bg, 0.0) / max(self.dataset.raw_max, 1.0)
-            if is_color:
+            if is_color and raw.ndim == 2:
                 return quick_debayer(raw, pat)
             return raw
         if self._preview_raw_frame is not None and self.seq is not None:
             raw = self._preview_raw_frame.astype(np.float64)
             is_lunar = self.cb_target_mode.currentData() == "lunar"
             if not is_lunar:
-                raw = np.maximum(raw - float(np.median(raw)), 0.0)
+                background = np.median(raw, axis=(0, 1))
+                raw = np.maximum(raw - background, 0.0)
             raw = raw / max(self.seq.raw_max, 1.0)
             # Crop around brightest 2x2 peak for large frames in planet/transit mode so preview is centered on target
-            h, w = raw.shape
+            h, w = raw.shape[:2]
             if (not is_lunar) and (h > 320 or w > 320):
                 eh, ew = (h // 2) * 2, (w // 2) * 2
-                b2 = raw[0:eh:2, 0:ew:2] + raw[0:eh:2, 1:ew:2] + raw[1:eh:2, 0:ew:2] + raw[1:eh:2, 1:ew:2]
+                tracking = raw[..., 1] if raw.ndim == 3 else raw
+                b2 = (tracking[0:eh:2, 0:ew:2] + tracking[0:eh:2, 1:ew:2]
+                      + tracking[1:eh:2, 0:ew:2] + tracking[1:eh:2, 1:ew:2])
                 by, bx = np.unravel_index(np.argmax(b2), b2.shape)
                 py, px = by * 2, bx * 2
                 y0 = max(0, min(((h - 192) // 2) * 2, ((py - 96) // 2) * 2))
@@ -1682,19 +1720,19 @@ class MainWindow(QMainWindow):
             return
 
         res = self.drizzle_res
-        mode_tag = "BayerDrizzle" if res.is_color else "MonoDrizzle"
+        mode_tag = "RGBDrizzle" if self.dataset.rgb_crops is not None else "BayerDrizzle" if res.is_color else "MonoDrizzle"
         kern_tag = f"gauss{int(round(res.param * 100)):03d}" if res.kernel == "gaussian" else f"sq{int(round(res.param * 100)):03d}"
         base_name = f"AstroDrizzle_{res.scale:.1f}x_{mode_tag}_{kern_tag}_N{res.used_frames}"
         exported = []
 
         cards = [
-            ("SWCREATE", "AstroDrizzle Studio", "Bayer/Mono Drizzle + Alt-Az Derotation"),
+            ("SWCREATE", "AstroDrizzle Studio", "Drizzle + Alt-Az Derotation"),
             ("NFRAMES", int(res.used_frames), "Number of stacked frames"),
             ("DRZSCALE", float(res.scale), "Drizzle scale factor"),
             ("DRZKERN", res.kernel.upper(), "Drop kernel"),
             ("DRZPARAM", float(res.param), "Gaussian sigma or square pixfrac"),
         ]
-        if res.is_color:
+        if res.is_color and self.dataset.rgb_crops is None:
             cards.append(("BAYERIN", self.dataset.bayer_pattern, "Input Bayer pattern (TOP-DOWN display)"))
 
         if self.chk_exp_fits.isChecked():

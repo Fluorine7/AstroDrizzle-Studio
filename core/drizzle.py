@@ -1273,13 +1273,15 @@ def _run_lunar_multi_ap_drizzle(
     report: Callable[[int, str], None],
     cancel_flag: Optional[Callable[[], bool]],
 ) -> DrizzleResult:
-    """Multi-AP seamless Hann-blended Bayer/Mono Drizzle for lunar/solar surfaces."""
-    n_ch = 3 if is_color else 1
+    """Multi-AP Hann-blended Drizzle for lunar and solar surfaces."""
+    rgb_input = dataset.rgb_crops is not None
+    color_output = is_color or rgb_input
+    n_ch = 3 if color_output else 1
     ch, cw = dataset.crop_h, dataset.crop_w
     out_cy, out_cx = out_h / 2.0, out_w / 2.0
 
     eff_keep_frac = 1.0 if keep_frac is None else float(np.clip(keep_frac, 0.01, 1.0))
-    rgb_shifts = plan.rgb_offsets_raw * scale
+    rgb_shifts = np.zeros((3, 2)) if rgb_input else plan.rgb_offsets_raw * scale
     has_rotation = plan.has_rotation
 
     ap_sz = plan.ap_size
@@ -1305,7 +1307,7 @@ def _run_lunar_multi_ap_drizzle(
             [(b_sy, b_sx, np.ascontiguousarray(W_ap[b_sy::2, b_sx::2]))],
         )
     else:
-        ch_slices = ([(0, 0, W_ap)],)
+        ch_slices = (((0, 0, W_ap),),) * n_ch
 
     ap_offs = np.arange(ap_sz, dtype=np.float64)
     stride = 2 if is_color else 1
@@ -1358,7 +1360,8 @@ def _run_lunar_multi_ap_drizzle(
             frame_used = False
             x_in = ax + (px0 + ap_offs[lx0:lx1] - kx_k)
             y_in = ay + (py0 + ap_offs[ly0:ly1] - ky_k)
-            source = dataset.crops[k, y0:y1, x0:x1]
+            source = (dataset.rgb_crops[k, :, y0:y1, x0:x1] if rgb_input
+                      else dataset.crops[k, y0:y1, x0:x1])
             if has_rotation:
                 patch_ap = source.astype(np.float64) / fs
                 theta = math.radians(float(plan.angles_deg[k]))
@@ -1368,6 +1371,7 @@ def _run_lunar_multi_ap_drizzle(
 
             for c in range(n_ch):
                 dx_c, dy_c = rgb_shifts[c]
+                plane = patch_ap[c] if rgb_input else patch_ap
                 if has_rotation:
                     yc = y_in * scale - dy_c
                     xc = x_in * scale - dx_c
@@ -1379,7 +1383,7 @@ def _run_lunar_multi_ap_drizzle(
                 for sy_c, sx_c, w_sub in ch_slices[c]:
                     y_win = slice(ly0 // stride, (ly1 + stride - 1 - sy_c) // stride)
                     x_win = slice(lx0 // stride, (lx1 + stride - 1 - sx_c) // stride)
-                    values = patch_ap[sy_c::stride, sx_c::stride]
+                    values = plane[sy_c::stride, sx_c::stride]
                     weights = w_sub[y_win, x_win]
                     if has_rotation:
                         frame_used |= _splat_rotated_2d(
@@ -1407,7 +1411,7 @@ def _run_lunar_multi_ap_drizzle(
     my = max(4, out_h // 8)
     mx = max(4, out_w // 8)
     c_den = den[:, my : out_h - my, mx : out_w - mx]
-    ch_names = ("R", "G", "B") if is_color else ("Mono",)
+    ch_names = ("R", "G", "B") if color_output else ("Mono",)
     stats: Dict[str, dict] = {}
     for c, cname in enumerate(ch_names):
         w_c = c_den[c]
@@ -1418,10 +1422,10 @@ def _run_lunar_multi_ap_drizzle(
             "zeros": int(np.sum(w_c <= 1e-12)),
         }
 
-    img_out = np.ascontiguousarray(num[0]) if not is_color else np.ascontiguousarray(np.transpose(num, (1, 2, 0)))
-    den_out = np.ascontiguousarray(den[0]) if not is_color else np.ascontiguousarray(np.transpose(den, (1, 2, 0)))
+    img_out = np.ascontiguousarray(num[0]) if not color_output else np.ascontiguousarray(np.transpose(num, (1, 2, 0)))
+    den_out = np.ascontiguousarray(den[0]) if not color_output else np.ascontiguousarray(np.transpose(den, (1, 2, 0)))
     est_fwhm, est_method, est_detail = _measure_empirical_fwhm(
-        img_out, is_color, scale, kernel, param, den_out, prefer_limb=True
+        img_out, color_output, scale, kernel, param, den_out, prefer_limb=True
     )
     n_used = len(used_frame_set)
     report(100, f"月面多点 AP Drizzle 完成 ({M} 区块)，{est_detail}")
@@ -1435,7 +1439,7 @@ def _run_lunar_multi_ap_drizzle(
         out_size=int(max(out_h, out_w)),
         kernel=kernel,
         param=float(param),
-        is_color=is_color,
+        is_color=color_output,
         est_fwhm_method=est_method,
         est_fwhm_detail=est_detail,
         out_h=int(out_h),
@@ -1478,6 +1482,9 @@ def run_drizzle(
     Lunar calls may supply the same sampling plan used for kernel estimation.
     Without a plan, the eligible frames and keep fraction determine the local selection.
     """
+    rgb_input = dataset.rgb_crops is not None
+    is_color = is_color and not rgb_input
+    color_output = is_color or rgb_input
     idx_arr = np.asarray(selected_indices, dtype=np.int32)
     if idx_arr.size == 0:
         raise ValueError("未选中任何帧进行 Drizzle 重建")
@@ -1522,7 +1529,7 @@ def run_drizzle(
             cancel_flag=cancel_flag,
         )
 
-    n_ch = 3 if is_color else 1
+    n_ch = 3 if color_output else 1
     ch = dataset.crop_h
     cw = dataset.crop_w
     out_cy = out_h / 2.0
@@ -1559,7 +1566,8 @@ def run_drizzle(
     thetas_deg = -rate_per_sec * (dataset.timestamps_sec[idx_arr] - t_mid) + epoch_offset_deg
     has_rotation = bool(np.any(np.abs(thetas_deg) > 1e-4))
 
-    report(5, f"开始 {'Bayer' if is_color else 'Mono'} {scale:.1f}× Drizzle ({len(idx_arr)} 帧, {out_w}×{out_h}, {kernel}, param={param:.2f})...")
+    input_type = "RGB" if rgb_input else "Bayer" if is_color else "Mono"
+    report(5, f"开始 {input_type} {scale:.1f}× Drizzle ({len(idx_arr)} 帧, {out_w}×{out_h}, {kernel}, param={param:.2f})...")
 
     num = np.zeros((n_ch, out_h, out_w), dtype=np.float32)
     den = np.zeros((n_ch, out_h, out_w), dtype=np.float32)
@@ -1570,7 +1578,7 @@ def run_drizzle(
         slices = bayer_channel_slices(bayer_pattern)
         ch_slices = ((slices["R"],), (slices["G1"], slices["G2"]), (slices["B"],))
     else:
-        ch_slices = (((0, 0),),)
+        ch_slices = (((0, 0),),) * n_ch
 
     progress_text = "消场旋 Drizzle 投影" if has_rotation else "Drizzle 投影进度"
     step_rep = max(1, len(idx_arr) // 20)
@@ -1579,7 +1587,12 @@ def run_drizzle(
             raise InterruptedError("已取消")
         fw = float(q_norm[j])
         cx_l, cy_l = align_res.shifts_xy[k] - dataset.origins[k]
-        patch = subtract_bg_crop(dataset.crops[k], dataset.bg_vals[k], is_color, bayer_pattern)
+        if rgb_input:
+            patch = dataset.rgb_crops[k].astype(np.float64)
+            if dataset.rgb_bg_vals is not None:
+                patch -= dataset.rgb_bg_vals[k, :, None, None]
+        else:
+            patch = subtract_bg_crop(dataset.crops[k], dataset.bg_vals[k], is_color, bayer_pattern)
         if has_rotation:
             patch /= float(flux_scales[j])
             theta = math.radians(float(thetas_deg[j]))
@@ -1590,6 +1603,7 @@ def run_drizzle(
 
         for c in range(n_ch):
             dx_c, dy_c = rgb_shifts[c]
+            plane = patch[c] if rgb_input else patch
             if has_rotation:
                 yc = (ys_loc - cy_l) * scale - dy_c
                 xc = (xs_loc - cx_l) * scale - dx_c
@@ -1597,7 +1611,7 @@ def run_drizzle(
                 yc = (ys_loc - cy_l) * scale + out_cy - dy_c
                 xc = (xs_loc - cx_l) * scale + out_cx - dx_c
             for sy_c, sx_c in ch_slices[c]:
-                values = patch[sy_c::stride, sx_c::stride]
+                values = plane[sy_c::stride, sx_c::stride]
                 weights = sm[sy_c::stride, sx_c::stride] if sm is not None else None
                 if has_rotation:
                     _splat_rotated_2d(
@@ -1622,7 +1636,7 @@ def run_drizzle(
     my = max(4, out_h // 8)
     mx = max(4, out_w // 8)
     c_den = den[:, my : out_h - my, mx : out_w - mx]
-    ch_names = ("R", "G", "B") if is_color else ("Mono",)
+    ch_names = ("R", "G", "B") if color_output else ("Mono",)
     stats: Dict[str, dict] = {}
     for c, cname in enumerate(ch_names):
         w_c = c_den[c]
@@ -1633,14 +1647,14 @@ def run_drizzle(
             "zeros": int(np.sum(w_c <= 1e-12)),
         }
 
-    if not is_color:
+    if not color_output:
         img_out = np.ascontiguousarray(num[0])
         den_out = np.ascontiguousarray(den[0])
     else:
         img_out = np.ascontiguousarray(np.transpose(num, (1, 2, 0)))
         den_out = np.ascontiguousarray(np.transpose(den, (1, 2, 0)))
 
-    est_fwhm, est_method, est_detail = _measure_empirical_fwhm(img_out, is_color, scale, kernel, param, den_out)
+    est_fwhm, est_method, est_detail = _measure_empirical_fwhm(img_out, color_output, scale, kernel, param, den_out)
     report(100, f"Drizzle 完成！有效叠加 {len(idx_arr)} 帧，{est_detail}")
     return DrizzleResult(
         image_0to1=img_out,
@@ -1652,7 +1666,7 @@ def run_drizzle(
         out_size=int(max(out_h, out_w)),
         kernel=kernel,
         param=float(param),
-        is_color=is_color,
+        is_color=color_output,
         est_fwhm_method=est_method,
         est_fwhm_detail=est_detail,
         out_h=int(out_h),

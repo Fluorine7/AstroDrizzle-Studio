@@ -43,7 +43,7 @@ def main() -> int:
     win = MainWindow()
     win.show()
 
-    # Optional CLI argument: open FITS dir or SER file on startup
+    # Optional CLI argument: open a FITS directory, SER video, or AVI video on startup.
     if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
         win.load_source(sys.argv[1])
 
