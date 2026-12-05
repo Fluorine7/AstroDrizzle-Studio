@@ -170,6 +170,39 @@ class TestReconstruction(unittest.TestCase):
         measured = alignment.shifts_xy - alignment.shifts_xy[1]
         np.testing.assert_allclose(measured, motion, atol=0.5)
 
+    def test_transit_alignment_preserves_subpixel_motion_with_variable_glow(self):
+        yy, xx = np.mgrid[:128, :128]
+        motion = np.array([[-2.2, 1.7], [0.45, -0.2], [3.3, 1.18], [-0.7, -2.4],
+                           [2.03, 2.75], [1.7, -0.3], [-0.63, 0.96], [-1.2, -0.18]])
+        glow_centers = [(-14, 11), (7, -4), (14, -2), (-6, -12), (13, 11), (0, -16), (-5, 10), (1, 8)]
+        exposures = np.linspace(0.65, 1.35, len(motion))
+        rng = np.random.default_rng(64)
+        images = []
+        for (dx, dy), (gx, gy), exposure in zip(motion, glow_centers, exposures):
+            x, y = xx - 64 - dx, yy - 64 - dy
+            body = 1.2 * np.exp(-(x / 2.3)**2 - (y / 21)**2)
+            top = 0.60 * np.exp(-((x - 6) / 14)**2 - ((y + 21) / 2.7)**2)
+            middle = 0.44 * np.exp(-((x + 4) / 12)**2 - ((y - 4) / 3.5)**2)
+            bottom = 0.31 * np.exp(-((x - 7) / 12)**2 - ((y - 22) / 2.4)**2)
+            glow = 0.20 * np.exp(-((x - gx) / 18)**2 - ((y - gy) / 21)**2)
+            noise = rng.normal(0, 0.008, x.shape)
+            images.append(np.clip(exposure * (body + top + middle + bottom) + glow + 0.08 + noise, 0, 1))
+        frames = np.rint(255 * np.array(images)).astype(np.uint8)
+        frames[:, ::2, ::2] = np.rint(0.84 * frames[:, ::2, ::2])
+        frames[:, 1::2, 1::2] = np.rint(0.67 * frames[:, 1::2, 1::2])
+        dataset = make_dataset(frames, "transit")
+        dataset.raw_max = 255.0
+        dataset.is_color = True
+        dataset.bg_vals = np.tile([17, 20, 20, 13], (len(frames), 1))
+        dataset.fluxes = np.maximum(frames.astype(float) - 17, 0).sum(axis=(1, 2))
+        dataset.centroids += motion
+
+        alignment = align_and_score(dataset, True, "RGGB")
+
+        offsets = alignment.shifts_xy - motion
+        error = offsets - np.median(offsets, axis=0)
+        self.assertLess(float(np.linalg.norm(error, axis=1).max()), 0.12)
+
     def test_lunar_cfa_alignment_estimates_translation_and_magnification(self):
         dataset, scales, offsets = synthetic_chromatic_bayer()
         alignment = align_and_score(dataset, True, dataset.bayer_pattern)
