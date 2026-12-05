@@ -118,6 +118,12 @@ class MainWindow(QMainWindow):
             self.chk_q_weight.toggled, self.chk_auto_kernel.toggled, self.sp_out_custom.valueChanged,
         ):
             signal.connect(self._schedule_lunar_kernel)
+        for signal in (
+            self.cb_cam_mode.currentIndexChanged, self.cb_derot_mode.currentIndexChanged,
+            self.sp_derot_rate.valueChanged, self.sp_epoch_offset.valueChanged,
+            self.chk_q_weight.toggled, self.chk_auto_kernel.toggled,
+        ):
+            signal.connect(self._refresh_transit_kernel)
         self._log("AstroDrizzle Studio 已就绪。支持 FITS 序列、SER 和 AVI 视频。")
 
     def _build_ui(self) -> None:
@@ -929,6 +935,10 @@ class MainWindow(QMainWindow):
         if self.align_res is not None and self.align_res.lunar_ap is not None and self.chk_auto_kernel.isChecked():
             self._apply_auto_kernel_recommendation(pick_kernel=False)
 
+    def _refresh_transit_kernel(self, *_args) -> None:
+        if self.dataset is not None and self.dataset.mode == "transit" and self.chk_auto_kernel.isChecked():
+            self._apply_auto_kernel_recommendation(pick_kernel=False)
+
     def _derotation_settings(self) -> tuple[float, float]:
         rate = 0.0 if self.cb_derot_mode.currentData() == "off" else float(self.sp_derot_rate.value())
         return rate, float(self.sp_epoch_offset.value())
@@ -1004,7 +1014,14 @@ class MainWindow(QMainWindow):
             sel_idx = self._get_selected_indices()
             if sel_idx.size == 0:
                 return
-            rec = recommend_drizzle_params(self.align_res.shifts_xy, sel_idx, is_color, scale, pref)
+            prefer_transit_sharpness = (
+                self.dataset.mode == "transit" and not self.chk_q_weight.isChecked()
+                and self._derotation_settings() == (0.0, 0.0)
+            )
+            rec = recommend_drizzle_params(
+                self.align_res.shifts_xy, sel_idx, is_color, scale, pref,
+                prefer_transit_sharpness=prefer_transit_sharpness,
+            )
         self._show_kernel_recommendation(rec, log_it)
 
     def _show_kernel_recommendation(self, rec: KernelRecommendation, log_it: bool = False) -> None:

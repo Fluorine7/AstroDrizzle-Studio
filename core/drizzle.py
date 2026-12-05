@@ -76,12 +76,14 @@ def recommend_drizzle_params(
     preferred_kernel: Optional[str] = None,
     *,
     prefer_sharpness: bool = False,
+    prefer_transit_sharpness: bool = False,
 ) -> KernelRecommendation:
     """
     Simulate periodic unit-cell subpixel phase coverage across the selected frames' actual
     shifts (period P=2.0 raw px for Bayer R/B sub-grid, P=1.0 for Mono) and recommend the
     tightest kernel parameter that avoids holes and keeps weight-map CV well-behaved.
     For an unrotated lunar stack, prefer a tighter Gaussian while requiring substantial minimum coverage.
+    For equal-weight, unrotated transits, also consider the weakest phase's effective frame count.
     """
     idx_arr = np.asarray(selected_indices, dtype=np.int32)
     if idx_arr.size == 0:
@@ -106,7 +108,7 @@ def recommend_drizzle_params(
     dx0 = ((u[:, None] - px[None, :] + 0.5 * period) % period) - 0.5 * period
     dy0 = ((v[:, None] - py[None, :] + 0.5 * period) % period) - 0.5 * period
 
-    def eval_gaussian(sigma: float) -> Tuple[float, float]:
+    def eval_gaussian(sigma: float) -> Tuple[float, float, float]:
         limit = _GAUSSIAN_TRUNCATION * sigma
         inv_2s2 = 0.5 / (sigma * sigma)
         wrap_r = int(math.ceil((limit + 0.5 * period) / period))
@@ -118,8 +120,16 @@ def recommend_drizzle_params(
         w_acc = oy @ ox.T
         mean_w = float(w_acc.mean())
         if mean_w <= 1e-12:
-            return 9.99, 0.0
-        return float(w_acc.std() / mean_w), float(w_acc.min() / mean_w)
+            return 9.99, 0.0, 0.0
+        cv = float(w_acc.std() / mean_w)
+        min_rel = float(w_acc.min() / mean_w)
+        min_effective_frames = 0.0
+        if prefer_transit_sharpness and len(sub_idx) >= 12 and cv <= 0.20 and min_rel >= 0.60:
+            # Each frame contributes a separable weight. (Sum w)^2 / sum(w^2)
+            # counts equally weighted frames with the same noise variance at each phase.
+            sum_squared_weights = np.square(oy) @ np.square(ox).T
+            min_effective_frames = float(np.min(np.square(w_acc) / sum_squared_weights))
+        return cv, min_rel, min_effective_frames
 
     def eval_square(pixfrac: float) -> Tuple[float, float]:
         half_drop = 0.5 * pixfrac
@@ -145,19 +155,23 @@ def recommend_drizzle_params(
 
     if kernel == "gaussian":
         max_cv, min_weight = (0.30, 0.50) if prefer_sharpness else (0.13, 0.25)
-        chosen_p = candidates[-1]
-        chosen_cv, chosen_min = eval_gaussian(chosen_p)
+        transit_coverage = 0.0
         low_dither = True
-        for s in candidates:
-            cv, min_rel = eval_gaussian(s)
-            if min_rel >= min_weight and cv <= max_cv:
-                chosen_p, chosen_cv, chosen_min = s, cv, min_rel
+        for chosen_p in candidates:
+            chosen_cv, chosen_min, effective_frames = eval_gaussian(chosen_p)
+            if chosen_min >= min_weight and chosen_cv <= max_cv:
+                low_dither = False
+                break
+            if effective_frames >= 12.0:
+                transit_coverage = effective_frames
                 low_dither = False
                 break
         if chosen_min <= 1e-12:
             note = "相位覆盖不足 · 预计有空洞"
         elif prefer_sharpness and not low_dither:
             note = f"月面锐度优先 · 预计最低权重为平均值的 {chosen_min:.0%}"
+        elif transit_coverage:
+            note = f"凌过锐度优先 · 最低等效覆盖约 {transit_coverage:.1f} 帧"
         elif low_dither and chosen_min < 0.05:
             note = "亚像素抖动较少，已加大 σ 防空洞"
         else:

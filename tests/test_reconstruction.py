@@ -453,6 +453,17 @@ class TestReconstruction(unittest.TestCase):
         self.assertGreaterEqual(lunar.min_rel_weight, 0.50)
         self.assertLessEqual(lunar.est_cv, 0.30)
 
+    def test_transit_gaussian_narrows_only_with_sufficient_effective_coverage(self):
+        shifts = np.random.default_rng(5).uniform(0, 2, size=(26, 2))
+        regular = recommend_drizzle_params(shifts, np.arange(26), True)
+        transit = recommend_drizzle_params(shifts, np.arange(26), True, prefer_transit_sharpness=True)
+        fewer_frames = recommend_drizzle_params(shifts, np.arange(15), True, prefer_transit_sharpness=True)
+
+        self.assertEqual(regular.param, 0.50)
+        self.assertEqual(transit.param, 0.45)
+        self.assertIn("最低等效覆盖", transit.reason)
+        self.assertEqual(fewer_frames.param, 0.60)
+
     def test_lunar_ap_selection_uses_complementary_phases_at_the_same_keep_count(self):
         dataset, alignment = two_ap_phase_fixture()
         indices = np.arange(len(dataset.crops))
