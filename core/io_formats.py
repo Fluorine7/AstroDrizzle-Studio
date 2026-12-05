@@ -256,6 +256,10 @@ def parse_ser_header(path: str) -> SERInfo:
     )
 
 
+class NoFitsFramesError(ValueError):
+    """The selected directory contains no FITS sequence."""
+
+
 class FrameSequence:
     """Unified sequence reader for FITS folders and SER/AVI videos, always top-down."""
 
@@ -286,7 +290,7 @@ class FrameSequence:
             raw_fits = [p for p in all_fits if not os.path.basename(p).startswith("AstroDrizzle_")]
             self.files = raw_fits if raw_fits else all_fits
             if not self.files:
-                raise ValueError(f"文件夹中未找到 .fit / .fits 文件: {source_path}")
+                raise NoFitsFramesError(f"文件夹中未找到 .fit / .fits 文件: {source_path}")
             self.frame_names = [os.path.basename(p) for p in self.files]
 
             with open(self.files[0], "rb") as f:

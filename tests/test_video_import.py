@@ -3,13 +3,17 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
+from PyQt6.QtCore import QStandardPaths
+from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from core.drizzle import run_drizzle
 from core.extractor import extract_sequence
-from core.io_formats import FrameSequence
+from core.io_formats import FrameSequence, write_fits_float32
 from core.registration import align_and_score
+from ui.main_window import MainWindow
 
 
 def write_ser(path, frames, depth, flag, color_id=0, timestamps=None):
@@ -124,6 +128,52 @@ class TestAviImport(unittest.TestCase):
                         np.testing.assert_allclose(result.image_0to1[..., 2], 3 * result.image_0to1[..., 0], atol=1e-6)
                     finally:
                         sequence.close()
+
+
+@unittest.skipUnless(importlib.util.find_spec("av"), "PyAV is required for AVI fixtures")
+class TestVideoPicker(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication(["astrodrizzle-tests", "-platform", "offscreen"])
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.downloads = root / "Downloads"
+        self.downloads.mkdir()
+        self.video = self.downloads / "月亮.Avi"
+        frames = np.full((2, 24, 32), 100, dtype=np.uint8)
+        write_avi(self.video, frames, "rawvideo", "gray", "gray", "Y800")
+        with patch.object(QStandardPaths, "writableLocation", return_value=str(self.downloads)):
+            self.window = MainWindow()
+        self.addCleanup(self.window.close)
+        self.error_dialog = self.enterContext(patch.object(QMessageBox, "critical"))
+
+    def test_video_picker_keeps_its_own_start_directory(self):
+        fits = self.downloads.parent / "fits"
+        fits.mkdir()
+        write_fits_float32(str(fits / "frame.fit"), np.full((24, 32), 0.5), False)
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(fits)):
+            self.window.btn_open_dir.click()
+        self.assertEqual(self.window.seq.kind, "fits_dir")
+
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(self.video), "")) as picker:
+            self.window.btn_open_video.click()
+        self.assertEqual(picker.call_args.args[2], str(self.downloads))
+        self.assertEqual(self.window.seq.kind, "avi")
+        self.assertEqual(len(self.window.seq), 2)
+        self.error_dialog.assert_not_called()
+
+    def test_video_only_folder_opens_picker_in_that_folder(self):
+        with (
+            patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.downloads)),
+            patch.object(QFileDialog, "getOpenFileName", return_value=(str(self.video), "")) as picker,
+        ):
+            self.window.btn_open_dir.click()
+
+        picker.assert_called_once()
+        self.assertEqual(picker.call_args.args[2], str(self.downloads))
+        self.assertEqual(self.window.seq.kind, "avi")
+        self.error_dialog.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import warnings
 from typing import Optional, Tuple
 
 import numpy as np
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QStandardPaths, Qt, QTimer
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -57,6 +57,7 @@ from core.extractor import ExtractedDataset, extract_sequence
 from core.io_formats import (
     BAYER_PATTERNS,
     FrameSequence,
+    NoFitsFramesError,
     apply_display_stretch,
     quick_debayer,
     save_preview_png,
@@ -89,7 +90,8 @@ class MainWindow(QMainWindow):
                 self.resize(1440, 900)
         else:
             self.resize(1440, 900)
-        self._last_dir: str = os.path.expanduser("~")
+        self._last_fits_dir = os.path.expanduser("~")
+        self._last_video_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
 
         self.seq: Optional[FrameSequence] = None
         self.dataset: Optional[ExtractedDataset] = None
@@ -146,12 +148,12 @@ class MainWindow(QMainWindow):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
-        self.btn_open_dir = QPushButton("选择 FITS 文件夹")
-        self.btn_open_video = QPushButton("选择 SER / AVI 视频")
+        self.btn_open_dir = QPushButton("打开 FITS 文件夹")
+        self.btn_open_video = QPushButton("打开 AVI / SER 文件")
         self.btn_open_dir.clicked.connect(self._on_open_fits_dir)
         self.btn_open_video.clicked.connect(self._on_open_video)
-        btn_row.addWidget(self.btn_open_dir)
         btn_row.addWidget(self.btn_open_video)
+        btn_row.addWidget(self.btn_open_dir)
         g1_l.addLayout(btn_row)
 
         self.lbl_source = QLabel("未加载数据")
@@ -738,19 +740,22 @@ class MainWindow(QMainWindow):
         self.btn_restore_all.setEnabled(has_ds)
 
     def _on_open_fits_dir(self) -> None:
-        start_dir = self._last_dir if os.path.isdir(self._last_dir) else os.path.expanduser("~")
+        start_dir = self._last_fits_dir if os.path.isdir(self._last_fits_dir) else os.path.expanduser("~")
         path = QFileDialog.getExistingDirectory(self, "选择包含未 Debayer FITS 帧的文件夹", start_dir)
         if path:
-            self._last_dir = path
+            self._last_fits_dir = path
             self.load_source(path)
 
     def _on_open_video(self) -> None:
-        start_dir = self._last_dir if os.path.isdir(self._last_dir) else os.path.expanduser("~")
+        start_dir = self._last_video_dir if os.path.isdir(self._last_video_dir) else os.path.expanduser("~")
+        self._choose_video(start_dir)
+
+    def _choose_video(self, directory: str) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择 SER 或 AVI 视频", start_dir, "天文视频 (*.ser *.SER *.avi *.AVI)",
+            self, "打开 AVI 或 SER 视频", directory, "AVI / SER 视频 (*.avi *.AVI *.ser *.SER);;所有文件 (*)",
         )
         if path:
-            self._last_dir = os.path.dirname(path)
+            self._last_video_dir = os.path.dirname(path)
             self.load_source(path)
 
     def load_source(self, path: str) -> None:
@@ -758,6 +763,20 @@ class MainWindow(QMainWindow):
         try:
             seq = FrameSequence(path)
             arr0, _ = seq.read_frame(0)
+        except NoFitsFramesError as exc:
+            try:
+                with os.scandir(path) as entries:
+                    has_video = any(
+                        entry.name.lower().endswith((".avi", ".ser")) and entry.is_file()
+                        for entry in entries
+                    )
+            except OSError:
+                has_video = False
+            if has_video:
+                self._choose_video(path)
+            else:
+                QMessageBox.critical(self, "读取失败", str(exc))
+            return
         except Exception as exc:
             if seq is not None:
                 seq.close()
