@@ -19,6 +19,9 @@ class LunarAPSelection:
     weights: np.ndarray
     phases_xy: np.ndarray  # (R/B or Mono, selected frames, xy), in raw pixels
     is_sky: bool
+    offset_xy: np.ndarray  # reference AP center relative to the crop center
+    centers_xy: np.ndarray  # mapped raw center of each selected AP window
+    origins_xy: np.ndarray  # even raw origin before sensor clipping
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,35 @@ class LunarSamplingPlan:
     is_color: bool
     bayer_pattern: str
     rgb_offsets_raw: np.ndarray
+    crop_hw: tuple[int, int]
+    ap_size: int
+    key: tuple
+
+
+def lunar_sampling_key(
+    dataset: ExtractedDataset,
+    alignment: AlignmentResult,
+    eligible_indices: np.ndarray,
+    is_color: bool,
+    bayer_pattern: str,
+    scale: float,
+    keep_frac: Optional[float],
+    *,
+    use_quality_weights: bool,
+    use_rgb_align: bool,
+    derot_rate_deg_per_min: float,
+    epoch_offset_deg: float,
+) -> tuple:
+    """Identify the inputs that affect the shared AP selection and projection geometry."""
+    included = dataset.included.tobytes()
+    eligible = np.intersect1d(eligible_indices, np.flatnonzero(dataset.included)).tobytes()
+    fraction = 1.0 if keep_frac is None else float(np.clip(keep_frac, 0.01, 1.0))
+    timestamps = dataset.timestamps_sec.tobytes() if derot_rate_deg_per_min else b""
+    return (
+        id(dataset), id(alignment), dataset.crop_h, dataset.crop_w, included, eligible, timestamps,
+        is_color, bayer_pattern.upper(), scale, fraction, use_quality_weights, use_rgb_align,
+        derot_rate_deg_per_min, epoch_offset_deg,
+    )
 
 
 def _local_phases(
@@ -138,15 +170,27 @@ def build_lunar_sampling_plan(
         upper_left = 2 * np.rint((centers - lunar.ap_size // 2) / 2)
         visible = np.all((upper_left < sensor_size) & (upper_left + lunar.ap_size > 0), axis=1)
         cand, centers = cand[visible], centers[visible]
+        origins = upper_left[visible].astype(np.intp)
         is_sky = bool(lunar.is_sky is not None and lunar.is_sky[m])
         phases = _local_phases(
             centers, center - sensor_size / 2, channel_sites, dispersion, period, cosine[cand], sine[cand],
         )
         scores = np.where(np.isfinite(lunar.ap_quality[m, cand]), lunar.ap_quality[m, cand], -np.inf)
         n_keep = min(len(cand), max(1, int(round(len(cand) * fraction))))
-        if is_sky and n_keep:
+        # A clipped Bayer window needs the full frame budget at the sensor edge:
+        # some output-border pixels can only be reached by a few CFA samples.
+        touches_edge = is_color and np.any((origins <= 0) | (origins + lunar.ap_size >= sensor_size))
+        if is_sky and n_keep and not touches_edge:
             n_sky = min(n_keep, max(4, int(round(3.0 * scale))))
             positions = np.linspace(0, len(cand) - 1, n_sky, dtype=int)
+            if is_color and n_sky < n_keep:
+                # Sky does not set the lunar kernel width. Keep complementary
+                # Bayer phases in this smaller selection for the chosen width.
+                rank = np.arange(len(cand))
+                diverse = _diverse_order(rank, np.ones(len(cand)), phases, n_sky, bins)
+                choices = np.r_[positions, centers.argmin(axis=0), centers.argmax(axis=0), diverse]
+                _, first = np.unique(choices, return_index=True)
+                positions = np.sort(choices[np.sort(first)[:n_keep]])
         elif n_keep < len(cand):
             rank = np.argsort(-scores, kind="stable")
             if is_color and n_keep > 1:
@@ -162,5 +206,16 @@ def build_lunar_sampling_plan(
         if use_quality_weights and len(weights) and np.isfinite(kept_scores).all():
             q25, median, q75 = np.percentile(kept_scores, [25, 50, 75])
             weights = np.clip(1.0 + 0.35 * (kept_scores - median) / max(float(q75 - q25), 1e-6), 0.4, 1.8)
-        aps.append(LunarAPSelection(cand[positions], weights, phases[:, positions], is_sky))
-    return LunarSamplingPlan(tuple(aps), angles, has_rotation, scale, is_color, bayer_pattern, rgb_offsets)
+        aps.append(LunarAPSelection(
+            cand[positions], weights, phases[:, positions], is_sky, center - sensor_size / 2,
+            centers[positions], origins[positions],
+        ))
+    key = lunar_sampling_key(
+        dataset, alignment, eligible, is_color, bayer_pattern, scale, keep_frac,
+        use_quality_weights=use_quality_weights, use_rgb_align=use_rgb_align,
+        derot_rate_deg_per_min=derot_rate_deg_per_min, epoch_offset_deg=epoch_offset_deg,
+    )
+    return LunarSamplingPlan(
+        tuple(aps), angles, has_rotation, scale, is_color, bayer_pattern.upper(), rgb_offsets,
+        (dataset.crop_h, dataset.crop_w), lunar.ap_size, key,
+    )

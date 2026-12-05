@@ -15,6 +15,8 @@ from .registration import AlignmentResult
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
+MAX_AUTOMATIC_RATE_DEG_PER_MIN = 15.0
+
 
 @dataclass
 class DerotationEstimate:
@@ -23,6 +25,7 @@ class DerotationEstimate:
     duration_sec: float
     correlation: float
     method: str
+    usable: bool = True
 
 
 def calc_altaz_rate_deg_per_min(lat_deg: float, alt_deg: float, az_deg: float) -> float:
@@ -113,12 +116,12 @@ def estimate_field_rotation(
     """
     inc_idx = np.where(dataset.included)[0]
     if inc_idx.size < 16:
-        return DerotationEstimate(0.0, 0.0, 0.0, 1.0, "帧数不足，跳过场旋测算")
+        return DerotationEstimate(0.0, 0.0, 0.0, 1.0, "帧数不足，跳过场旋测算", usable=False)
 
     ts = dataset.timestamps_sec[inc_idx]
     duration = float(ts.max() - ts.min())
     if duration < 2.0:
-        return DerotationEstimate(0.0, 0.0, duration, 1.0, "拍摄时长 < 2s，无需消场旋")
+        return DerotationEstimate(0.0, 0.0, duration, 1.0, "拍摄时长 < 2s，无需消场旋", usable=False)
 
     if progress_cb:
         progress_cb(15, "分段重建首/尾子堆栈以测算实际场旋...")
@@ -145,6 +148,13 @@ def estimate_field_rotation(
         ).image_0to1 for indices in (early_idx, late_idx)]
         le, ll = [image.mean(axis=-1) if image.ndim == 3 else image for image in stacks]
         valid_e = valid_l = np.ones(le.shape, dtype=bool)
+
+    t_early = float(np.mean(dataset.timestamps_sec[early_idx]))
+    t_late = float(np.mean(dataset.timestamps_sec[late_idx]))
+    dt_min = (t_late - t_early) / 60.0
+    if dt_min <= 0:
+        return DerotationEstimate(0.0, 0.0, duration, 0.0, "首尾堆栈时间跨度不足，跳过场旋测算", usable=False)
+    maximum_angle = min(180.0, MAX_AUTOMATIC_RATE_DEG_PER_MIN * dt_min)
 
     if progress_cb:
         progress_cb(65, "拟合首尾帧旋转角度...")
@@ -187,13 +197,19 @@ def estimate_field_rotation(
         return float(np.sum(a * b)) / norm if norm > 1e-12 else -math.inf
 
     best_ang, best_corr = 0.0, -math.inf
-    for ang in np.linspace(-5.0, 5.0, 201):
-        corr = angle_score(float(ang))
-        if corr > best_corr:
-            best_ang, best_corr = float(ang), corr
+    search_angle = min(5.0, maximum_angle)
+    while True:
+        intervals = max(20, math.ceil(2 * search_angle / (0.05 if search_angle <= 5 else 0.2)))
+        for ang in np.linspace(-search_angle, search_angle, intervals + 1):
+            corr = angle_score(float(ang))
+            if corr > best_corr:
+                best_ang, best_corr = float(ang), corr
+        if search_angle >= maximum_angle or search_angle - abs(best_ang) > 2 * search_angle / intervals:
+            break
+        search_angle = min(2 * search_angle, maximum_angle)
     if not math.isfinite(best_corr):
-        return DerotationEstimate(0.0, 0.0, duration, 0.0, "首尾堆栈的共同纹理不足，跳过场旋测算")
-    for ang in np.linspace(best_ang - 0.25, best_ang + 0.25, 51):
+        return DerotationEstimate(0.0, 0.0, duration, 0.0, "首尾堆栈的共同纹理不足，跳过场旋测算", usable=False)
+    for ang in np.linspace(max(-maximum_angle, best_ang - 0.25), min(maximum_angle, best_ang + 0.25), 51):
         corr = angle_score(float(ang))
         if corr > best_corr:
             best_ang, best_corr = float(ang), corr
@@ -222,7 +238,7 @@ def estimate_field_rotation(
             tx, ty = np.clip(update[1:], -2.0, 2.0)
             improved = False
             for step in (1.0, 0.5, 0.25):
-                trial_ang = float(np.clip(best_ang + step * da, -5.25, 5.25))
+                trial_ang = float(np.clip(best_ang + step * da, -maximum_angle, maximum_angle))
                 trial_dx, trial_dy = float(dx + step * tx), float(dy + step * ty)
                 corr = angle_score(trial_ang, trial_dx, trial_dy)
                 if corr > best_corr + 1e-10:
@@ -232,10 +248,10 @@ def estimate_field_rotation(
             if not improved or max(abs(da), abs(tx), abs(ty)) < 1e-3:
                 break
 
+    if abs(best_ang) >= maximum_angle - 1e-6:
+        return DerotationEstimate(0.0, 0.0, duration, best_corr, "场旋估值到达自动搜索上限，请使用手动速率", usable=False)
+
     # The angle maps early coordinates into the late stack. Drizzle applies the opposite forward rotation.
-    t_early = float(np.mean(dataset.timestamps_sec[early_idx]))
-    t_late = float(np.mean(dataset.timestamps_sec[late_idx]))
-    dt_min = max((t_late - t_early) / 60.0, 1e-6)
     rate_deg_per_min = best_ang / dt_min
     total_deg = rate_deg_per_min * (duration / 60.0)
 

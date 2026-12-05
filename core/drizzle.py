@@ -11,8 +11,9 @@ import numpy as np
 
 from .extractor import ExtractedDataset
 from .io_formats import bayer_channel_slices
-from .lunar_sampling import LunarSamplingPlan, build_lunar_sampling_plan
+from .lunar_sampling import LunarAPSelection, LunarSamplingPlan, build_lunar_sampling_plan, lunar_sampling_key
 from .registration import AlignmentResult, subtract_bg_crop
+from .sky import border_connected
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
@@ -182,13 +183,131 @@ def recommend_drizzle_params(
         return KernelRecommendation("square", float(chosen_p), chosen_cv, chosen_min, reason)
 
 
+def _ap_projection_geometry(
+    plan: LunarSamplingPlan, ap: LunarAPSelection,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Get sensor bounds and the projected center bounds before channel offsets."""
+    sensor = np.array(plan.crop_hw[::-1])
+    first = np.maximum(ap.origins_xy, 0)
+    last = np.minimum(ap.origins_xy + plan.ap_size, sensor) - 1
+    angles = np.deg2rad(plan.angles_deg[ap.indices]) if plan.has_rotation else np.zeros(len(ap.indices))
+    c, s = np.cos(angles), np.sin(angles)
+    sx, sy = ((first + last) / 2 - ap.centers_xy + ap.offset_xy).T
+    hx, hy = ((last - first) / 2).T
+    center = np.column_stack((c * sx - s * sy, s * sx + c * sy))
+    extent = np.column_stack((np.abs(c) * hx + np.abs(s) * hy, np.abs(s) * hx + np.abs(c) * hy))
+    return first, last, c, s, center - extent, center + extent
+
+
+def _rotated_ap_has_holes(
+    plan: LunarSamplingPlan, ap: LunarAPSelection, out_hw: tuple[int, int], kernel: str, param: float,
+    cancel_flag: Optional[Callable[[], bool]],
+) -> bool:
+    """Check real output-pixel centers inside the observed AP, using the rotated CFA sites."""
+    first, last, cs, sn, lower, upper = _ap_projection_geometry(plan, ap)
+    out_wh = np.array(out_hw[::-1])
+    out_center = out_wh / 2
+    scale = plan.scale
+    if plan.is_color:
+        bayer = bayer_channel_slices(plan.bayer_pattern)
+        sites = np.array([bayer[name][::-1] for name in ("R", "B")])
+        dispersion = plan.rgb_offsets_raw[[0, 2]]
+        pitch = 2
+    else:
+        sites = np.zeros((1, 2), dtype=int)
+        dispersion = plan.rgb_offsets_raw
+        pitch = 1
+
+    # Only test pixels reached by an observed AP interior. The margin guarantees that
+    # each checked color has neighboring samples on its own lattice in at least one frame.
+    interior_first = first + pitch / 2 - dispersion.min(axis=0)
+    interior_last = last - pitch / 2 - dispersion.max(axis=0)
+    padding = float(np.max(np.linalg.norm(dispersion, axis=1)))
+    x0, y0 = np.maximum(0, np.floor((lower.min(axis=0) - padding) * scale + out_center)).astype(int)
+    x1, y1 = np.minimum(out_wh, np.ceil((upper.max(axis=0) + padding) * scale + out_center) + 1).astype(int)
+    if x1 <= x0 or y1 <= y0:
+        return False
+
+    first_site = first[:, None, :] + (sites - first[:, None, :]) % pitch
+    last_site = last[:, None, :] - (last[:, None, :] - sites) % pitch
+    centers = ap.centers_xy - ap.offset_xy
+    square = kernel == "square"
+    half_out = 0.5 / scale
+    support = _GAUSSIAN_TRUNCATION * param - 1e-10
+    rows_per_tile = max(1, 65536 // (x1 - x0))
+
+    for start in range(y0, y1, rows_per_tile):
+        yy, xx = np.mgrid[start:min(start + rows_per_tile, y1), x0:x1]
+        x, y = (xx.ravel() - out_center[0]) / scale, (yy.ravel() - out_center[1]) / scale
+        remaining = np.ones((len(sites), x.size), dtype=bool)
+        interior = np.zeros(x.size, dtype=bool)
+        for j, (c, s) in enumerate(zip(cs, sn)):
+            if cancel_flag and cancel_flag():
+                raise InterruptedError("已取消")
+            active = np.flatnonzero(remaining.any(axis=0))
+            if not active.size:
+                break
+            xi, yi = x[active], y[active]
+            raw_x = c * xi + s * yi + centers[j, 0]
+            raw_y = -s * xi + c * yi + centers[j, 1]
+            lo, hi = interior_first[j], interior_last[j]
+            inside = (raw_x >= lo[0]) & (raw_x <= hi[0]) & (raw_y >= lo[1]) & (raw_y <= hi[1])
+            interior[active] |= inside
+            axis_extent = abs(c) + abs(s)
+            if not square and support >= pitch / 2 * axis_extent:
+                remaining[:, active[inside]] = False
+            # On a square drop the four separating axes give the same support as
+            # polygon clipping. A near-touching drop is treated conservatively.
+            projected_limit = param / 2 * axis_extent + half_out - 1e-4 if square else support
+            raw_limit = param / 2 + half_out * axis_extent - 1e-4
+            for color, (site, shift) in enumerate(zip(sites, dispersion)):
+                check = remaining[color, active]
+                if not np.any(check) or np.any(first_site[j, color] > last_site[j, color]):
+                    continue
+                px, py = raw_x[check] + shift[0], raw_y[check] + shift[1]
+                lx, ly = first_site[j, color]
+                ux, uy = last_site[j, color]
+                x_left = np.floor((px - site[0]) / pitch) * pitch + site[0]
+                y_top = np.floor((py - site[1]) / pitch) * pitch + site[1]
+                found = np.zeros(px.size, dtype=bool)
+                for x_site in (x_left, x_left + pitch):
+                    dx = np.clip(x_site, lx, ux) - px
+                    for y_site in (y_top, y_top + pitch):
+                        dy = np.clip(y_site, ly, uy) - py
+                        overlap = (np.abs(c * dx - s * dy) <= projected_limit) & (np.abs(s * dx + c * dy) <= projected_limit)
+                        if square:
+                            overlap &= (np.abs(dx) <= raw_limit) & (np.abs(dy) <= raw_limit)
+                        found |= overlap
+                remaining[color, active[check][found]] = False
+        if np.any(interior & remaining.any(axis=0)):
+            return True
+    return False
+
+
 def recommend_lunar_drizzle_params(
-    plan: LunarSamplingPlan, preferred_kernel: Optional[str] = None,
+    plan: LunarSamplingPlan, preferred_kernel: Optional[str] = None, *, out_hw: Optional[tuple[int, int]] = None,
+    cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> KernelRecommendation:
-    """Estimate one kernel width across the local R/B lattices of the selected AP frames."""
+    """Recommend a width for selected APs that can reach the actual output canvas."""
     kernel = "square" if preferred_kernel == "square" else "gaussian"
-    illuminated = [ap for ap in plan.aps if ap.indices.size and not ap.is_sky]
-    aps = illuminated or [ap for ap in plan.aps if ap.indices.size]
+    if out_hw is None:
+        out_hw = tuple(max(64, int(round(length * plan.scale)) // 2 * 2) for length in plan.crop_hw)
+    candidates = _kernel_candidates(kernel, plan.is_color, plan.scale)
+    if kernel == "square" and plan.has_rotation:
+        candidates += [1.30, 1.50]
+    out_half = np.array(out_hw[::-1]) / (2 * plan.scale)
+    max_param = candidates[-1]
+    footprint = (_GAUSSIAN_TRUNCATION * max_param if kernel == "gaussian"
+                 else math.sqrt(2) * max_param / 2 + .5 / plan.scale)
+    padding = footprint + float(np.max(np.linalg.norm(plan.rgb_offsets_raw, axis=1)))
+    contributing = []
+    for ap in plan.aps:
+        if not ap.indices.size:
+            continue
+        _, _, _, _, lower, upper = _ap_projection_geometry(plan, ap)
+        if np.any(np.all((lower <= out_half + padding) & (upper >= -out_half - padding), axis=1)):
+            contributing.append(ap)
+    aps = [ap for ap in contributing if not ap.is_sky] or contributing
     if not aps:
         return KernelRecommendation(kernel, 0.45 if kernel == "gaussian" else 0.90, 0.0, 0.0, "没有可用的 AP 帧")
 
@@ -212,8 +331,9 @@ def recommend_lunar_drizzle_params(
     else:
         max_cv, min_weight = 0.21, 0.20
 
-    best = None
-    for param in _kernel_candidates(kernel, plan.is_color, plan.scale):
+    def evaluate(param: float) -> tuple[int, float, float, float]:
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
         limit = _GAUSSIAN_TRUNCATION * param if kernel == "gaussian" else 0.5 * (param + 1 / plan.scale)
         wraps = math.ceil((limit + period / 2) / period)
         axis_kernel = np.zeros(grid, dtype=np.float32)
@@ -236,9 +356,13 @@ def recommend_lunar_drizzle_params(
             cvs[start:end] = (weights.std(axis=(-2, -1)) / mean).max(axis=1)
         holes = int(np.count_nonzero(minima < 1e-6))
         weak, cv90 = float(np.percentile(minima, 10)), float(np.percentile(cvs, 90))
-        # Require coverage in all tested APs. Use the central 90% of the
-        # nonzero-weight statistics so one weak patch does not blur the full image.
         worst = float(minima.min())
+        return holes, weak, cv90, worst
+
+    best = None
+    for param in candidates:
+        holes, weak, cv90, worst = evaluate(param)
+        # Weight uniformity is estimated on the periodized phase grid.
         score = (holes, cv90, -weak, param)
         if best is None or score < best[0]:
             best = (score, param, cv90, worst, holes)
@@ -251,7 +375,31 @@ def recommend_lunar_drizzle_params(
     name = "Gaussian σ" if kernel == "gaussian" else "Square pixfrac"
     channels = "R/B" if plan.is_color else "Mono"
     coverage = f"{holes} 块可能有空洞" if holes else "内部预计无空洞"
-    reason = f"推荐 {name}={param:.2f} · {len(aps)} 个 AP 的 {channels} 相位估算 · {coverage} · CV P90={cv90:.2f}"
+    if plan.has_rotation:
+        # The phase grid proposes a width. Only the actual rotated lattice can
+        # determine whether the proposed footprint covers an AP's interior.
+        def has_holes(width: float) -> bool:
+            return any(_rotated_ap_has_holes(plan, ap, out_hw, kernel, width, cancel_flag) for ap in aps)
+
+        actual_holes = has_holes(param)
+        if actual_holes and param < max_param:
+            lo, hi = candidates.index(param), len(candidates) - 1
+            actual_holes = has_holes(max_param)
+            if not actual_holes:
+                while hi - lo > 1:
+                    mid = (lo + hi) // 2
+                    if has_holes(candidates[mid]):
+                        lo = mid
+                    else:
+                        hi = mid
+            param = candidates[hi]
+            _, _, cv90, minimum = evaluate(param)
+        coverage = "消旋后 AP 内区检出空洞" if actual_holes else "消旋后 AP 内区覆盖通过"
+        if actual_holes and kernel == "square":
+            coverage += "，可尝试 Gaussian"
+        if actual_holes:
+            minimum = 0.0
+    reason = f"推荐 {name}={param:.2f} · {len(aps)} 个 AP 的 {channels} 相位估算 · {coverage} · 相位 CV P90={cv90:.2f}"
     return KernelRecommendation(kernel, param, cv90, minimum, reason)
 
 
@@ -593,10 +741,20 @@ def _measure_edge_normal_fwhm(
     span = max(float(high - sky), 0.1 * float(coarse.max() - sky))
     if span <= 1e-9:
         return None
+    background = border_connected(coarse <= sky + 0.15 * span)
+    if not np.any(background):
+        return None
     gy = coarse[2:, 1:-1] - coarse[:-2, 1:-1]
     gx = coarse[1:-1, 2:] - coarse[1:-1, :-2]
     strength = np.hypot(gy, gx)
     cy, cx = np.where(strength > 0.12 * strength.max())
+    # Filter before ranking so high-contrast shadows cannot exhaust the candidate limit.
+    direction_length = strength[cy, cx]
+    reach = max(1.0, half_len / step)
+    dark_y = np.clip(np.rint(cy + 1 - reach * gy[cy, cx] / direction_length).astype(int), 0, coarse.shape[0] - 1)
+    dark_x = np.clip(np.rint(cx + 1 - reach * gx[cy, cx] / direction_length).astype(int), 0, coarse.shape[1] - 1)
+    from_background = background[dark_y, dark_x]
+    cy, cx = cy[from_background], cx[from_background]
     order = np.argsort(strength[cy, cx])[::-1]
     ds = 0.25
     grid = np.arange(-int(half_len / ds), int(half_len / ds) + 1) * ds
@@ -639,6 +797,9 @@ def _measure_edge_normal_fwhm(
         if abs(center - edge) > 2.0:
             continue
         sy, sx = ey + (center + grid) * ny, ex + (center + grid) * nx
+        by, bx = (sy[:tail_count] / step).astype(int), (sx[:tail_count] / step).astype(int)
+        if not np.any(background[by, bx]):
+            continue
         if weight is not None:
             iy, ix = np.floor(sy).astype(np.intp), np.floor(sx).astype(np.intp)
             # A missing sample in the bicubic footprint would create or sharpen a false edge.
@@ -1113,9 +1274,6 @@ def _run_lunar_multi_ap_drizzle(
     cancel_flag: Optional[Callable[[], bool]],
 ) -> DrizzleResult:
     """Multi-AP seamless Hann-blended Bayer/Mono Drizzle for lunar/solar surfaces."""
-    lunar = align_res.lunar_ap
-    assert lunar is not None
-
     n_ch = 3 if is_color else 1
     ch, cw = dataset.crop_h, dataset.crop_w
     out_cy, out_cx = out_h / 2.0, out_w / 2.0
@@ -1124,9 +1282,9 @@ def _run_lunar_multi_ap_drizzle(
     rgb_shifts = plan.rgb_offsets_raw * scale
     has_rotation = plan.has_rotation
 
-    ap_sz = lunar.ap_size
+    ap_sz = plan.ap_size
     half = ap_sz // 2
-    M = len(lunar.ap_centers)
+    M = len(plan.aps)
 
     # 2D sin^2 Hann blending weight so 50%-overlapping APs sum cleanly without seams
     h1d = np.sin(math.pi * (np.arange(ap_sz, dtype=np.float64) + 0.5) / ap_sz) ** 2
@@ -1149,8 +1307,6 @@ def _run_lunar_multi_ap_drizzle(
     else:
         ch_slices = ([(0, 0, W_ap)],)
 
-    dx_frame = (align_res.shifts_xy[:, 0] - dataset.origins[:, 0]) - (cw / 2.0)
-    dy_frame = (align_res.shifts_xy[:, 1] - dataset.origins[:, 1]) - (ch / 2.0)
     ap_offs = np.arange(ap_sz, dtype=np.float64)
     stride = 2 if is_color else 1
 
@@ -1171,14 +1327,14 @@ def _run_lunar_multi_ap_drizzle(
         if not top_cand.size:
             continue
 
-        ax, ay = float(lunar.ap_centers[m, 0]), float(lunar.ap_centers[m, 1])
+        ax, ay = ap.offset_xy
 
         fs_arr = align_res.alphas[top_cand] if use_flux_norm else np.ones(len(top_cand), dtype=np.float64)
         fs_arr = np.maximum(fs_arr, 1e-3)
 
         if not has_rotation:
-            out_ap_x = (ax - cw / 2.0) * scale + out_cx
-            out_ap_y = (ay - ch / 2.0) * scale + out_cy
+            out_ap_x = ax * scale + out_cx
+            out_ap_y = ay * scale + out_cy
             ox0 = max(0, int(math.floor(out_ap_x)) - pad_out)
             ox1 = min(out_w, int(math.ceil(out_ap_x)) + pad_out + 1)
             oy0 = max(0, int(math.floor(out_ap_y)) - pad_out)
@@ -1189,12 +1345,10 @@ def _run_lunar_multi_ap_drizzle(
         for j, k in enumerate(top_cand):
             fw = float(ap.weights[j])
             fs = float(fs_arr[j])
-            kx_k = ax + float(dx_frame[k]) + float(lunar.ap_shifts[m, k, 0])
-            ky_k = ay + float(dy_frame[k]) + float(lunar.ap_shifts[m, k, 1])
+            kx_k, ky_k = ap.centers_xy[j]
             # Keep the reference window at its mapped origin and clip only its observed part.
             # The even origin and the matching Hann slice preserve the Bayer phase at the sensor edge.
-            px0 = int(round((kx_k - half) / 2.0)) * 2
-            py0 = int(round((ky_k - half) / 2.0)) * 2
+            px0, py0 = ap.origins_xy[j]
             x0, x1 = max(0, px0), min(cw, px0 + ap_sz)
             y0, y1 = max(0, py0), min(ch, py0 + ap_sz)
             if x1 <= x0 or y1 <= y0:
@@ -1202,8 +1356,8 @@ def _run_lunar_multi_ap_drizzle(
             lx0, lx1 = x0 - px0, x1 - px0
             ly0, ly1 = y0 - py0, y1 - py0
             frame_used = False
-            x_in = (ax - cw / 2.0) + (px0 + ap_offs[lx0:lx1] - kx_k)
-            y_in = (ay - ch / 2.0) + (py0 + ap_offs[ly0:ly1] - ky_k)
+            x_in = ax + (px0 + ap_offs[lx0:lx1] - kx_k)
+            y_in = ay + (py0 + ap_offs[ly0:ly1] - ky_k)
             source = dataset.crops[k, y0:y1, x0:x1]
             if has_rotation:
                 patch_ap = source.astype(np.float64) / fs
@@ -1345,13 +1499,12 @@ def run_drizzle(
                 derot_rate_deg_per_min=derot_rate_deg_per_min, epoch_offset_deg=epoch_offset_deg,
                 cancel_flag=cancel_flag,
             )
-        if (
-            lunar_plan.scale != scale or lunar_plan.is_color != is_color
-            or lunar_plan.bayer_pattern != bayer_pattern
-            or len(lunar_plan.aps) != len(align_res.lunar_ap.ap_centers)
-            or len(lunar_plan.angles_deg) != len(dataset.crops)
+        elif lunar_plan.key != lunar_sampling_key(
+            dataset, align_res, idx_arr, is_color, bayer_pattern, scale, keep_frac,
+            use_quality_weights=use_quality_weights, use_rgb_align=use_rgb_align,
+            derot_rate_deg_per_min=derot_rate_deg_per_min, epoch_offset_deg=epoch_offset_deg,
         ):
-            raise ValueError("月面选帧方案与当前重建参数不匹配")
+            raise ValueError("月面选帧方案已失效，请按当前帧和设置重新生成")
         return _run_lunar_multi_ap_drizzle(
             dataset,
             align_res,

@@ -11,6 +11,7 @@ import numpy as np
 
 from .extractor import ExtractedDataset, _phase_corr_2d
 from .io_formats import bayer_channel_slices, bayer_masks, quick_debayer
+from .sky import border_connected
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
@@ -573,15 +574,20 @@ def _align_lunar_surface(
     sky_sigma = 1.4826 * float(np.median(np.abs(border - sky_level)))
     bright = float(np.percentile(surface_sample, 98))
     contrast = bright - sky_level
-    sky_in_view = sky_level < 0.45 * bright and contrast > max(12 * sky_sigma, 1e-9)
     sky_upper = sky_level + max(5 * sky_sigma, 0.025 * contrast)
+    sky_regions = None
+    if contrast > max(12 * sky_sigma, 1e-9):
+        sky_regions = border_connected(surface_sample <= sky_upper)
     for ay in ys_ap:
         for ax in xs_ap:
             patch_t = ref_1x[ay - half : ay + half, ax - half : ax + half]
             g_sub = gmag_sm[ay - half + 2 : ay + half - 2, ax - half + 2 : ax + half - 2]
             ap_coords.append((float(ax), float(ay)))
             tex_scores.append(float(np.sqrt(np.mean(g_sub * g_sub))) if g_sub.size else 0.0)
-            sky_patches.append(bool(sky_in_view and np.max(patch_t) <= sky_upper))
+            sky_patches.append(bool(
+                sky_regions is not None and sky_regions[ay // stat_stride, ax // stat_stride]
+                and np.max(patch_t) <= sky_upper
+            ))
 
     ap_centers = np.array(ap_coords, dtype=np.float64)  # (M, 2)
     tex_arr = np.array(tex_scores, dtype=np.float64)

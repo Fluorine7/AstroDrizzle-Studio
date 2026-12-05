@@ -40,7 +40,12 @@ from PyQt6.QtWidgets import (
 )
 
 from core import __version__
-from core.derotation import DerotationEstimate, calc_altaz_rate_deg_per_min, estimate_field_rotation
+from core.derotation import (
+    MAX_AUTOMATIC_RATE_DEG_PER_MIN,
+    DerotationEstimate,
+    calc_altaz_rate_deg_per_min,
+    estimate_field_rotation,
+)
 from core.drizzle import (
     DrizzleResult,
     KernelRecommendation,
@@ -58,13 +63,15 @@ from core.io_formats import (
     write_fits_float32,
     write_tiff_uint16,
 )
-from core.lunar_sampling import LunarSamplingPlan, build_lunar_sampling_plan
+from core.lunar_sampling import LunarSamplingPlan, build_lunar_sampling_plan, lunar_sampling_key
 from core.registration import AlignmentResult, align_and_score
 from .image_viewer import ImageViewerWidget
 from .quality_plot import QualityPlotWidget
 from .worker import PipelineWorker
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
+
+LunarKernelCache = dict[tuple[str, tuple[int, int]], KernelRecommendation]
 
 
 class MainWindow(QMainWindow):
@@ -95,7 +102,7 @@ class MainWindow(QMainWindow):
         self._current_frame_idx: int = 0
         self._play_timer = QTimer(self)
         self._play_timer.timeout.connect(self._on_play_tick)
-        self._lunar_sampling_cache: Optional[tuple[tuple, LunarSamplingPlan, dict[str, KernelRecommendation]]] = None
+        self._lunar_sampling_cache: Optional[tuple[tuple, LunarSamplingPlan, LunarKernelCache]] = None
         self._lunar_kernel_timer = QTimer(self)
         self._lunar_kernel_timer.setSingleShot(True)
         self._lunar_kernel_timer.setInterval(180)
@@ -106,7 +113,7 @@ class MainWindow(QMainWindow):
             self.cb_cam_mode.currentIndexChanged, self.cb_bayer.currentIndexChanged,
             self.cb_derot_mode.currentIndexChanged, self.sp_derot_rate.valueChanged,
             self.sp_epoch_offset.valueChanged, self.chk_rgb_align.toggled,
-            self.chk_q_weight.toggled, self.chk_auto_kernel.toggled,
+            self.chk_q_weight.toggled, self.chk_auto_kernel.toggled, self.sp_out_custom.valueChanged,
         ):
             signal.connect(self._schedule_lunar_kernel)
         self._log("AstroDrizzle Studio 已就绪。支持未 Debayer 的 FITS 序列与 SER 视频（彩色 Bayer / 黑白 Mono）。")
@@ -280,7 +287,7 @@ class MainWindow(QMainWindow):
         form3 = QFormLayout()
         self._style_form(form3)
         self.sp_derot_rate = QDoubleSpinBox()
-        self.sp_derot_rate.setRange(-15.0, 15.0)
+        self.sp_derot_rate.setRange(-MAX_AUTOMATIC_RATE_DEG_PER_MIN, MAX_AUTOMATIC_RATE_DEG_PER_MIN)
         self.sp_derot_rate.setDecimals(3)
         self.sp_derot_rate.setSingleStep(0.05)
         self.sp_derot_rate.setSuffix(" °/min")
@@ -692,7 +699,7 @@ class MainWindow(QMainWindow):
             self._stop_playback()
         for w in (
             self.btn_open_dir, self.btn_open_ser, self.btn_extract,
-            self.btn_align, self.btn_auto_derot, self.btn_drizzle, self.btn_export,
+            self.btn_align, self.btn_auto_derot, self.btn_auto_kernel, self.btn_drizzle, self.btn_export,
         ):
             w.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
@@ -702,6 +709,8 @@ class MainWindow(QMainWindow):
             self.lbl_status.setText(status_text)
 
     def _update_button_states(self) -> None:
+        if self.btn_cancel.isEnabled():
+            return
         has_seq = self.seq is not None
         has_ds = self.dataset is not None
         has_ar = self.align_res is not None
@@ -860,26 +869,40 @@ class MainWindow(QMainWindow):
         rate = 0.0 if self.cb_derot_mode.currentData() == "off" else float(self.sp_derot_rate.value())
         return rate, float(self.sp_epoch_offset.value())
 
-    def _local_sampling(
-        self, eligible: np.ndarray, is_color: bool, pattern: str, scale: float, rate: float, epoch: float,
-    ) -> tuple[LunarSamplingPlan, dict[str, KernelRecommendation]]:
+    def _lunar_sampling_inputs(self) -> tuple[tuple, dict]:
         assert self.dataset is not None and self.align_res is not None
-        fraction = self.sl_keep.value() / 100.0
-        quality, rgb = self.chk_q_weight.isChecked(), self.chk_rgb_align.isChecked()
-        key = (
-            id(self.dataset), id(self.align_res), eligible.tobytes(), fraction, is_color, pattern, scale,
-            rate, epoch, quality, rgb,
+        rate, epoch = self._derotation_settings()
+        return (
+            self.dataset, self.align_res, np.flatnonzero(self.dataset.included),
+            bool(self.cb_cam_mode.currentData()), self.cb_bayer.currentData(),
+            float(self.cb_scale.currentData()), self.sl_keep.value() / 100.0,
+        ), dict(
+            use_quality_weights=self.chk_q_weight.isChecked(), use_rgb_align=self.chk_rgb_align.isChecked(),
+            derot_rate_deg_per_min=rate, epoch_offset_deg=epoch,
         )
+
+    def _local_sampling(self) -> tuple[LunarSamplingPlan, LunarKernelCache]:
+        args, kwargs = self._lunar_sampling_inputs()
+        key = lunar_sampling_key(*args, **kwargs)
         cached = self._lunar_sampling_cache
         if cached is not None and cached[0] == key:
             return cached[1], cached[2]
-        plan = build_lunar_sampling_plan(
-            self.dataset, self.align_res, eligible, is_color, pattern, scale, fraction,
-            use_quality_weights=quality, use_rgb_align=rgb, derot_rate_deg_per_min=rate, epoch_offset_deg=epoch,
-        )
-        results: dict[str, KernelRecommendation] = {}
+        plan = build_lunar_sampling_plan(*args, **kwargs)
+        results: LunarKernelCache = {}
         self._lunar_sampling_cache = (key, plan, results)
         return plan, results
+
+    @staticmethod
+    def _verify_lunar_kernel(plan, kernel, out_hw, progress_cb=None, cancel_flag=None):
+        if progress_cb is not None:
+            progress_cb(0, "正在核验消旋后的 AP 像素覆盖...")
+        return recommend_lunar_drizzle_params(plan, kernel, out_hw=out_hw, cancel_flag=cancel_flag)
+
+    def _lunar_kernel_is_current(self, plan, out_hw, selected_kernel) -> bool:
+        if self.dataset is None or self.align_res is None or self.cb_kernel.currentData() != selected_kernel:
+            return False
+        args, kwargs = self._lunar_sampling_inputs()
+        return plan.key == lunar_sampling_key(*args, **kwargs) and out_hw == self._resolve_out_hw(plan.scale)
 
     def _apply_auto_kernel_recommendation(self, pick_kernel: bool = True, log_it: bool = False) -> None:
         if self.dataset is None or self.align_res is None:
@@ -887,22 +910,40 @@ class MainWindow(QMainWindow):
         self._lunar_kernel_timer.stop()
         is_color = bool(self.cb_cam_mode.currentData())
         scale = float(self.cb_scale.currentData())
-        pref = None if pick_kernel else self.cb_kernel.currentData()
+        selected_kernel = self.cb_kernel.currentData()
+        pref = None if pick_kernel else selected_kernel
         if self.align_res.lunar_ap is not None:
-            eligible = np.flatnonzero(self.dataset.included)
-            rate, epoch = self._derotation_settings()
-            plan, recommendations = self._local_sampling(
-                eligible, is_color, self.cb_bayer.currentData(), scale, rate, epoch,
-            )
+            plan, recommendations = self._local_sampling()
             kernel = pref or "gaussian"
-            if kernel not in recommendations:
-                recommendations[kernel] = recommend_lunar_drizzle_params(plan, kernel)
-            rec = recommendations[kernel]
+            out_hw = self._resolve_out_hw(scale)
+            request = (kernel, out_hw)
+            if request not in recommendations:
+                if plan.has_rotation:
+                    if self._active_worker is not None and self._active_worker.isRunning():
+                        self._schedule_lunar_kernel()
+                        return
+
+                    def on_ready(rec):
+                        recommendations[request] = rec
+                        if self._lunar_kernel_is_current(plan, out_hw, selected_kernel):
+                            if log_it or self.chk_auto_kernel.isChecked():
+                                self._show_kernel_recommendation(rec, log_it)
+
+                    self._start_worker(
+                        self._verify_lunar_kernel, on_ready, "正在核验消旋后的 AP 像素覆盖...",
+                        plan, kernel, out_hw,
+                    )
+                    return
+                recommendations[request] = recommend_lunar_drizzle_params(plan, kernel, out_hw=out_hw)
+            rec = recommendations[request]
         else:
             sel_idx = self._get_selected_indices()
             if sel_idx.size == 0:
                 return
             rec = recommend_drizzle_params(self.align_res.shifts_xy, sel_idx, is_color, scale, pref)
+        self._show_kernel_recommendation(rec, log_it)
+
+    def _show_kernel_recommendation(self, rec: KernelRecommendation, log_it: bool = False) -> None:
         self.cb_kernel.blockSignals(True)
         self.sp_param.blockSignals(True)
         k_idx = self.cb_kernel.findData(rec.kernel)
@@ -966,6 +1007,7 @@ class MainWindow(QMainWindow):
 
     def _on_out_size_changed(self) -> None:
         self.sp_out_custom.setVisible(self.cb_out_size.currentData() == -1)
+        self._schedule_lunar_kernel()
 
     def _resolve_crop_size(self) -> int:
         val = int(self.cb_crop_size.currentData())
@@ -1068,9 +1110,8 @@ class MainWindow(QMainWindow):
         self.quality_plot.set_data(ar.quality_score, self.dataset.fluxes, self.dataset.included, self.sl_keep.value())
         self._populate_frame_table()
         self._on_keep_changed()
-        if self.chk_auto_kernel.isChecked():
-            self._apply_auto_kernel_recommendation(pick_kernel=True, log_it=True)
-
+        inc_ts = self.dataset.timestamps_sec[self.dataset.included]
+        auto_derot = self.cb_derot_mode.currentData() == "auto" and inc_ts.size >= 16 and np.ptp(inc_ts) >= 2.0
         # Rebuild playlist skipping excluded frames, then switch to centered aligned preview
         self._rebuild_play_list(keep_current=True)
         self._update_button_states()
@@ -1079,11 +1120,12 @@ class MainWindow(QMainWindow):
             self.cb_view_mode.setCurrentIndex(idx_aligned)
         self._refresh_viewer(reset_view=True)
 
+        if self.chk_auto_kernel.isChecked() and (ar.lunar_ap is None or not auto_derot):
+            self._apply_auto_kernel_recommendation(pick_kernel=True, log_it=True)
+
         # If auto derotation is selected and duration >= 2s, suggest / run automatically!
-        if self.cb_derot_mode.currentData() == "auto":
-            inc_ts = self.dataset.timestamps_sec[self.dataset.included]
-            if inc_ts.size >= 16 and (inc_ts.max() - inc_ts.min()) >= 2.0:
-                self.run_auto_derot()
+        if auto_derot:
+            self.run_auto_derot()
 
     # ---- Step 3: Auto Derot ----
     def run_auto_derot(self) -> None:
@@ -1106,6 +1148,11 @@ class MainWindow(QMainWindow):
         return estimate_field_rotation(ds, ar, is_color, pat, progress_cb=progress_cb, cancel_flag=cancel_flag)
 
     def _after_auto_derot(self, est: DerotationEstimate) -> None:
+        if not est.usable:
+            if self.cb_derot_mode.currentData() == "auto":
+                self.sp_derot_rate.setValue(0.0)
+            self._log(est.method)
+            return
         self.sp_derot_rate.setValue(est.rate_deg_per_min)
         self._log(f"{est.method}: {est.rate_deg_per_min:+.3f} °/min (总时长 {est.duration_sec:.1f}s, 全程 {est.total_deg:+.3f}°, 相关系数={est.correlation:.4f})")
 
@@ -1141,23 +1188,21 @@ class MainWindow(QMainWindow):
         kernel = self.cb_kernel.currentData()
         rate, epoch_off = self._derotation_settings()
         lunar_plan = None
+        verify_before_projection = False
+        out_hw = (out_h, out_w)
+        request = (kernel, out_hw)
         if self.align_res.lunar_ap is not None:
             pending = self._lunar_kernel_timer.isActive()
             self._lunar_kernel_timer.stop()
-            lunar_plan, recommendations = self._local_sampling(sel_idx, is_color, pat, scale, rate, epoch_off)
-            if self.chk_auto_kernel.isChecked() and (pending or kernel not in recommendations):
-                self._apply_auto_kernel_recommendation(pick_kernel=False)
+            lunar_plan, recommendations = self._local_sampling()
+            if self.chk_auto_kernel.isChecked() and (pending or request not in recommendations):
+                verify_before_projection = lunar_plan.has_rotation and request not in recommendations
+                if not verify_before_projection:
+                    self._apply_auto_kernel_recommendation(pick_kernel=False)
         param = float(self.sp_param.value())
 
-        self._start_worker(
-            run_drizzle,
-            self._after_drizzle,
-            "正在执行 Drizzle 投影重建...",
-            self.dataset,
-            self.align_res,
-            sel_idx,
-            is_color,
-            pat,
+        args = (self.dataset, self.align_res, sel_idx, is_color, pat)
+        options = dict(
             scale=scale,
             out_size=max(out_h, out_w),
             kernel=kernel,
@@ -1167,10 +1212,27 @@ class MainWindow(QMainWindow):
             use_rgb_align=self.chk_rgb_align.isChecked(),
             derot_rate_deg_per_min=rate,
             epoch_offset_deg=epoch_off,
-            out_hw=(out_h, out_w),
+            out_hw=out_hw,
             keep_frac=self.sl_keep.value() / 100.0,
             lunar_plan=lunar_plan,
         )
+        if verify_before_projection:
+            def verify_and_project(progress_cb=None, cancel_flag=None):
+                rec = self._verify_lunar_kernel(lunar_plan, kernel, out_hw, progress_cb, cancel_flag)
+                result = run_drizzle(*args, **(options | {"param": rec.param}),
+                                     progress_cb=progress_cb, cancel_flag=cancel_flag)
+                return result, rec
+
+            def on_ready(output):
+                result, rec = output
+                recommendations[request] = rec
+                if self.chk_auto_kernel.isChecked() and self._lunar_kernel_is_current(lunar_plan, out_hw, kernel):
+                    self._show_kernel_recommendation(rec)
+                self._after_drizzle(result)
+
+            self._start_worker(verify_and_project, on_ready, "正在核验消旋后的 AP 像素覆盖...")
+        else:
+            self._start_worker(run_drizzle, self._after_drizzle, "正在执行 Drizzle 投影重建...", *args, **options)
 
     def _after_drizzle(self, res: DrizzleResult) -> None:
         self.drizzle_res = res
