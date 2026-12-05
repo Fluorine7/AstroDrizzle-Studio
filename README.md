@@ -38,7 +38,7 @@
 ## 快速使用
 
 ### Windows x64（免安装绿色版 — 推荐直接下载）
-1. 前往仓库右侧 **[Releases](../../releases)**（或 **Actions** 构建产物）直接下载最新 **`AstroDrizzle-win64.zip`**（已内置 Python、Qt6、NumPy、Pillow 与 MSVC 运行库）。
+1. 前往仓库右侧 **[Releases](../../releases)**（或 **Actions** 构建产物）下载已发布的 **`AstroDrizzle-win64.zip`**（已内置 Python、Qt6、NumPy、Pillow 与 MSVC 运行库）。
 2. 完整解压后双击 **`AstroDrizzle\AstroDrizzle.exe`** 即可运行，无需额外安装 Python。
    > 注意：不要直接下载 GitHub “Download ZIP” 源码包去运行未构建的中间产物；请务必下载 **Releases** 中的 `AstroDrizzle-win64.zip`。
 
@@ -61,7 +61,7 @@ macOS 可直接运行启动脚本：
 ## 自行打包 Windows x64 版本
 
 - **在 Windows x64 本机打包**（推荐安装 Python 3.12 x64）：双击运行 [`build_windows.bat`](build_windows.bat)，构建临时文件将放入 `%TEMP%\AstroDrizzle_pyi_build`，只保留干净成品于 **`dist\AstroDrizzle\AstroDrizzle.exe`** 与 **`dist\AstroDrizzle-win64.zip`**（切勿运行任何临时目录中的中间文件）。
-- **云端自动打包（GitHub Actions）**：仓库内置 [`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml)，推送至 `main` 或打 `v*` 版本标签时会自动在微软官方 `windows-latest`（x64 + Python 3.12）环境打包、执行启动冒烟测试并发布到 Releases。
+- **云端手动打包（GitHub Actions）**：在 Actions 中选择 **Build Windows x64 Standalone**，点击 **Run workflow** 启动打包和启动测试。以 `v*` 标签为目标手动运行时，ZIP 会上传至对应的 Release。
 
 ---
 
