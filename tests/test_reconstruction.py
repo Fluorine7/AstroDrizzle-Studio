@@ -5,10 +5,13 @@ import numpy as np
 
 from core.derotation import estimate_field_rotation
 from core.drizzle import (
-    _blend_transit_detail, _measure_empirical_fwhm, recommend_drizzle_params, recommend_lunar_drizzle_params, run_drizzle,
+    KernelRecommendation, _blend_transit_detail, _measure_empirical_fwhm, recommend_drizzle_params,
+    recommend_keep_pct, recommend_lunar_drizzle_params, run_drizzle,
 )
 from core.extractor import ExtractedDataset
-from core.io_formats import bayer_channel_slices
+from core.io_formats import (
+    EXPORT_FILTERS, apply_display_stretch, bayer_channel_slices, export_source_stem, resolve_export_target,
+)
 from core.lunar_sampling import build_lunar_sampling_plan
 from core.registration import AlignmentResult, LunarAPData, align_and_score
 
@@ -239,6 +242,7 @@ class TestReconstruction(unittest.TestCase):
                 detail = run_drizzle(*args, **options, preserve_transit_detail=True)
                 self.assertEqual(detail.transit_detail_frames, 6)
                 self.assertEqual(detail.used_frames, len(frames))
+                self.assertEqual(detail.keep_pct, 100)
                 np.testing.assert_array_equal(detail.weight_map, baseline.weight_map)
                 reference = baseline.image_0to1[64:192, 64:192, 1]
                 result = detail.image_0to1[64:192, 64:192, 1]
@@ -299,7 +303,9 @@ class TestReconstruction(unittest.TestCase):
         args = (dataset, fixed_alignment(dataset), np.arange(len(frames)), True, "RGGB")
         options = dict(scale=2.0, out_hw=(144, 192), param=0.45)
         raw = run_drizzle(*args, **options, use_rgb_align=False)
-        corrected = run_drizzle(*args, **options, use_rgb_align=True)
+        default_linear = run_drizzle(*args, **options, use_rgb_align=True)
+        np.testing.assert_array_equal(default_linear.image_0to1, raw.image_0to1)
+        corrected = run_drizzle(*args, **options, use_rgb_align=True, smooth_transit_chroma=True)
 
         np.testing.assert_array_equal(corrected.weight_map, raw.weight_map)
         np.testing.assert_array_equal(corrected.image_0to1[..., 1], raw.image_0to1[..., 1])
@@ -500,6 +506,22 @@ class TestReconstruction(unittest.TestCase):
         self.assertIn("最低等效覆盖", transit.reason)
         self.assertEqual(fewer_frames.param, 0.60)
 
+    def test_small_n_well_spread_bayer_guards_against_single_frame_grid(self):
+        phases = np.array([0.25, 0.75, 1.25, 1.75])
+        shifts = np.column_stack((np.repeat(phases, 4), np.tile(phases, 4)))[:15]
+        indices = np.arange(15)
+
+        bayer_rec = recommend_drizzle_params(
+            shifts, indices, is_color=True, scale=2.0, prefer_transit_sharpness=True
+        )
+        self.assertEqual(bayer_rec.param, 0.55)
+        self.assertIn("单帧权重占比", bayer_rec.reason)
+
+        mono_rec = recommend_drizzle_params(
+            shifts * 0.5, indices, is_color=False, scale=2.0, prefer_transit_sharpness=True
+        )
+        self.assertEqual(mono_rec.param, 0.30)
+
     def test_lunar_ap_selection_uses_complementary_phases_at_the_same_keep_count(self):
         dataset, alignment = two_ap_phase_fixture()
         indices = np.arange(len(dataset.crops))
@@ -516,6 +538,7 @@ class TestReconstruction(unittest.TestCase):
             dataset, alignment, indices, True, "RGGB", scale=2.0, out_hw=(256, 448),
             kernel=rec.kernel, param=rec.param, keep_frac=0.5, lunar_plan=plan,
         )
+        self.assertEqual(result.keep_pct, 50)
         self.assertTrue(np.all(result.weight_map[104:152, 328:376, :] > 0))
 
     def test_lunar_phase_gain_preserves_sharpness_cutoff_and_exclusion(self):
@@ -636,3 +659,167 @@ class TestReconstruction(unittest.TestCase):
         fresh = rebuild(dataset, alignment, current)
         self.assertEqual(fresh.used_frames, 1)
         self.assertAlmostEqual(float(fresh.image_0to1[32, 32]), .2)
+
+    def test_planet_alignment_keeps_bayer_exact_precision_with_off_axis_moon(self):
+        from unittest.mock import patch
+        yy, xx = np.mgrid[:128, :128].astype(float)
+        sites = bayer_channel_slices("RGGB")
+        rng = np.random.default_rng(77)
+        motion = rng.uniform(-1.6, 1.6, size=(32, 2))
+        frames = []
+        for k, (dx, dy) in enumerate(motion):
+            x, y = xx - 64 - dx, yy - 64 - dy
+            r = np.hypot(x / 12.0, y / 11.0)
+            disc = 0.72 * 0.5 * (1.0 - np.tanh((r - 1.0) * 6.0)) * (1.0 + 0.16 * np.cos(0.55 * y))
+            ring = 0.52 * np.exp(-((np.hypot(x / 1.35, y / 0.5) - 17.0) / 1.8)**2)
+            # Off-axis moon shifting differently to ensure planet mode isn't pulled by shared FFT bandpass
+            mx, my = x - 44.0 + 0.25 * k, y + 36.0
+            moon = 0.28 * np.exp(-(mx**2 + my**2) / 5.0)
+            rgb = (0.95 * (disc + ring + moon), disc + ring + moon, 0.80 * (disc + ring + moon))
+            raw = np.zeros_like(disc, dtype=np.float32)
+            for name, ch in (("R", 0), ("G1", 1), ("G2", 1), ("B", 2)):
+                ry, rx = sites[name]
+                raw[ry::2, rx::2] = rgb[ch][ry::2, rx::2]
+            raw = np.clip(raw + 0.02 + rng.normal(0, 0.002, raw.shape), 0, 1)
+            frames.append(np.rint(65535 * raw).astype(np.uint16))
+        dataset = make_dataset(frames, "planet")
+        dataset.is_color = True
+        dataset.raw_max = 65535.0
+        dataset.bg_vals = np.full((len(frames), 4), 0.02 * 65535.0)
+        dataset.fluxes = np.maximum(dataset.crops.astype(float) - 0.02 * 65535.0, 0).sum(axis=(1, 2))
+        dataset.centroids += motion
+        with patch("core.registration._refine_shared_target_structure") as mock_shared:
+            alignment = align_and_score(dataset, True, "RGGB")
+        mock_shared.assert_not_called()
+        offsets = alignment.shifts_xy - motion
+        err = offsets - np.median(offsets, axis=0)
+        norms = np.linalg.norm(err, axis=1)
+        self.assertLess(float(np.sqrt(np.mean(norms ** 2))), 0.06)
+        self.assertLess(float(norms.max()), 0.16)
+
+    def test_recommend_keep_pct_balances_sharpness_and_kernel_width(self):
+        rng = np.random.default_rng(11)
+        # 1. Small transit with one severe blurry outlier
+        n_tr = 16
+        ds_tr = make_dataset(np.zeros((n_tr, 64, 64), dtype=np.float32), "transit")
+        q_tr = np.linspace(1.0, -0.4, n_tr)
+        q_tr[-1] = -3.0
+        al_tr = fixed_alignment(ds_tr, single_ap(n_tr))
+        al_tr.lunar_ap = None
+        al_tr.shifts_xy = rng.uniform(0, 2, size=(n_tr, 2))
+        al_tr.quality_score = q_tr
+        rec_tr = recommend_keep_pct(ds_tr, al_tr, is_color=True, bayer_pattern="RGGB", scale=2.0)
+        self.assertEqual(rec_tr.est_frames, 15)
+        self.assertEqual(rec_tr.keep_pct, 94)
+
+        # 2. Larger planetary stack: drops blurry tail without forcing wide sigma
+        n_pl = 200
+        ds_pl = make_dataset(np.zeros((n_pl, 64, 64), dtype=np.float32), "planet")
+        al_pl = fixed_alignment(ds_pl, single_ap(n_pl))
+        al_pl.lunar_ap = None
+        al_pl.shifts_xy = rng.uniform(0, 2, size=(n_pl, 2))
+        al_pl.quality_score = np.linspace(1.8, -2.5, n_pl)
+        rec_pl = recommend_keep_pct(ds_pl, al_pl, is_color=True, bayer_pattern="RGGB", scale=2.0)
+        self.assertTrue(20 <= rec_pl.keep_pct <= 70)
+        self.assertLessEqual(rec_pl.est_param, 0.40)
+
+        # 3. Lunar multi-AP fixture
+        ds_lu, al_lu = two_ap_phase_fixture()
+        rec_lu = recommend_keep_pct(ds_lu, al_lu, is_color=True, bayer_pattern="RGGB", scale=2.0)
+        self.assertTrue(5 <= rec_lu.keep_pct <= 100)
+        self.assertIn("推荐保留", rec_lu.reason)
+
+    def test_export_source_stem_and_resolve_target(self):
+        self.assertEqual(export_source_stem("/Users/test/月亮.avi"), "月亮")
+        self.assertEqual(export_source_stem("/Users/test/2026-12-02-1051_8-Saturn/"), "2026-12-02-1051_8-Saturn")
+        self.assertEqual(export_source_stem(""), "AstroDrizzle")
+
+        self.assertEqual(
+            resolve_export_target("/tmp/out/moon_2.0x_linear.fit", EXPORT_FILTERS[2]),
+            ("/tmp/out/moon_2.0x_linear.fit", "fits"),
+        )
+        self.assertEqual(
+            resolve_export_target("/tmp/out/moon_custom", EXPORT_FILTERS[1]),
+            ("/tmp/out/moon_custom.tif", "tiff"),
+        )
+        self.assertEqual(
+            resolve_export_target("/tmp/out/moon_custom", EXPORT_FILTERS[2]),
+            ("/tmp/out/moon_custom.png", "png"),
+        )
+
+    def test_recommend_keep_pct_lunar_flat_vs_steep_and_fast_without_coverage_stall(self):
+        from unittest.mock import patch
+        n = 150
+        rng = np.random.default_rng(19)
+        shifts = rng.uniform(0.0, 2.0, size=(n, 2))
+        dataset = make_dataset(np.zeros((n, 64, 64), dtype=np.uint8), "lunar")
+        dataset.is_color = True
+        dataset.raw_max = 255.0
+        dataset.sensor_width = 728
+        dataset.sensor_height = 512
+
+        lunar_flat = LunarAPData(
+            ap_centers=np.array([[32.0, 32.0]]),
+            ap_size=48,
+            ap_shifts=np.zeros((1, n, 2)),
+            ap_quality=np.linspace(1.3, -0.9, n)[None, :],
+            ap_valid=np.ones((1, n), dtype=bool),
+            ref_frame_idx=0,
+            has_texture=np.array([True]),
+        )
+        al_flat = AlignmentResult(
+            shifts_xy=shifts, alphas=np.ones(n), q_sharp=np.linspace(1.3, -0.9, n),
+            nrmse=np.zeros(n), quality_score=np.linspace(1.3, -0.9, n),
+            rgb_offsets_2x={0: (0.0, 0.0), 1: (0.0, 0.0), 2: (0.0, 0.0)},
+            reference_model=np.zeros((32, 32, 3)), lunar_ap=lunar_flat,
+            rgb_scales=(1.004, 1.0, 0.996),
+        )
+        with patch("core.drizzle._transformed_ap_has_holes") as mock_holes:
+            flat_rec1 = recommend_keep_pct(dataset, al_flat, True, "GRBG", scale=2.0)
+            flat_rec2 = recommend_keep_pct(dataset, al_flat, True, "GRBG", scale=2.0)
+        mock_holes.assert_not_called()
+        self.assertEqual(flat_rec1, flat_rec2)
+        self.assertTrue(40 <= flat_rec1.keep_pct <= 60, msg=str(flat_rec1))
+
+        # Steep seeing-collapse curve: top 25% sharp, rest significantly softer
+        q_steep = np.concatenate([np.linspace(2.2, 0.8, 36), np.linspace(0.3, -1.0, n - 36)])
+        lunar_steep = LunarAPData(
+            ap_centers=np.array([[32.0, 32.0]]),
+            ap_size=48,
+            ap_shifts=np.zeros((1, n, 2)),
+            ap_quality=q_steep[None, :],
+            ap_valid=np.ones((1, n), dtype=bool),
+            ref_frame_idx=0,
+            has_texture=np.array([True]),
+        )
+        al_steep = AlignmentResult(
+            shifts_xy=shifts, alphas=np.ones(n), q_sharp=q_steep,
+            nrmse=np.zeros(n), quality_score=q_steep,
+            rgb_offsets_2x={0: (0.0, 0.0), 1: (0.0, 0.0), 2: (0.0, 0.0)},
+            reference_model=np.zeros((32, 32, 3)), lunar_ap=lunar_steep,
+            rgb_scales=(1.004, 1.0, 0.996),
+        )
+        steep_rec = recommend_keep_pct(dataset, al_steep, True, "GRBG", scale=2.0)
+        self.assertLess(steep_rec.keep_pct, flat_rec1.keep_pct)
+        self.assertLessEqual(steep_rec.keep_pct, 35, msg=str(steep_rec))
+
+        def stub_lunar_rec(plan, preferred_kernel=None, **_kwargs):
+            n_ap_keep = len(plan.aps[0].indices)
+            return KernelRecommendation(
+                "gaussian",
+                0.35 if n_ap_keep <= 25 else 0.40,
+                0.28 if n_ap_keep <= 25 else 0.25,
+                0.04 if n_ap_keep <= 25 else 0.35,
+                "stub",
+            )
+
+        with patch("core.drizzle.recommend_lunar_drizzle_params", side_effect=stub_lunar_rec):
+            hijack_guarded = recommend_keep_pct(dataset, al_flat, True, "GRBG", scale=2.0)
+        self.assertTrue(40 <= hijack_guarded.keep_pct <= 60, msg=str(hijack_guarded))
+
+    def test_display_stretch_none_preserves_raw_linear_level(self):
+        img = np.full((32, 32, 3), 0.25, dtype=np.float32)
+        raw_u8 = apply_display_stretch(img, is_color=True, stretch_mode="none")
+        lin_u8 = apply_display_stretch(img, is_color=True, stretch_mode="linear")
+        self.assertLessEqual(abs(int(raw_u8[16, 16, 1]) - 64), 1)
+        self.assertEqual(int(lin_u8[16, 16, 1]), 255)

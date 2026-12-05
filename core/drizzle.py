@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Dict, Optional, Tuple
 
 import numpy as np
@@ -12,7 +12,7 @@ import numpy as np
 from .extractor import ExtractedDataset
 from .io_formats import bayer_channel_slices
 from .lunar_sampling import LunarAPSelection, LunarSamplingPlan, build_lunar_sampling_plan, lunar_sampling_key
-from .registration import AlignmentResult, _gaussian_blur_3d, subtract_bg_crop
+from .registration import AlignmentResult, LunarAPData, _gaussian_blur_3d, subtract_bg_crop
 from .sky import border_connected
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
@@ -37,6 +37,7 @@ class DrizzleResult:
     out_h: int = 0
     out_w: int = 0
     transit_detail_frames: int = 0
+    keep_pct: int = 0
 
     def __post_init__(self) -> None:
         if self.out_h <= 0:
@@ -52,6 +53,14 @@ class KernelRecommendation:
     est_cv: float
     min_rel_weight: float
     reason: str
+
+
+@dataclass
+class KeepRecommendation:
+    keep_pct: int          # recommended integer keep percentage (5..100)
+    est_frames: int        # kept frame count (global or per-AP in lunar mode)
+    est_param: float       # predicted Drizzle kernel parameter at this keep_pct
+    reason: str            # concise Chinese explanation
 
 
 def _kernel_candidates(kernel: str, is_color: bool, scale: float) -> list[float]:
@@ -108,7 +117,7 @@ def recommend_drizzle_params(
     dx0 = ((u[:, None] - px[None, :] + 0.5 * period) % period) - 0.5 * period
     dy0 = ((v[:, None] - py[None, :] + 0.5 * period) % period) - 0.5 * period
 
-    def eval_gaussian(sigma: float) -> Tuple[float, float, float]:
+    def eval_gaussian(sigma: float) -> Tuple[float, float, float, float]:
         limit = _GAUSSIAN_TRUNCATION * sigma
         inv_2s2 = 0.5 / (sigma * sigma)
         wrap_r = int(math.ceil((limit + 0.5 * period) / period))
@@ -120,7 +129,7 @@ def recommend_drizzle_params(
         w_acc = oy @ ox.T
         mean_w = float(w_acc.mean())
         if mean_w <= 1e-12:
-            return 9.99, 0.0, 0.0
+            return 9.99, 0.0, 0.0, 1.0
         cv = float(w_acc.std() / mean_w)
         min_rel = float(w_acc.min() / mean_w)
         min_effective_frames = 0.0
@@ -129,7 +138,12 @@ def recommend_drizzle_params(
             # counts equally weighted frames with the same noise variance at each phase.
             sum_squared_weights = np.square(oy) @ np.square(ox).T
             min_effective_frames = float(np.min(np.square(w_acc) / sum_squared_weights))
-        return cv, min_rel, min_effective_frames
+        max_frame_share = (
+            float(np.max((oy[:, None, :] * ox[None, :, :]) / np.maximum(w_acc[:, :, None], 1e-18)))
+            if (is_color and not prefer_sharpness)
+            else 0.0
+        )
+        return cv, min_rel, min_effective_frames, max_frame_share
 
     def eval_square(pixfrac: float) -> Tuple[float, float]:
         half_drop = 0.5 * pixfrac
@@ -155,14 +169,19 @@ def recommend_drizzle_params(
 
     if kernel == "gaussian":
         max_cv, min_weight = (0.30, 0.50) if prefer_sharpness else (0.13, 0.25)
+        max_share_limit = max(0.17, 1.35 / max(1, len(sub_idx))) if (is_color and not prefer_sharpness) else 1.0
         transit_coverage = 0.0
         low_dither = True
+        single_frame_guarded = False
+        chosen_max_share = 1.0
         for chosen_p in candidates:
-            chosen_cv, chosen_min, effective_frames = eval_gaussian(chosen_p)
+            chosen_cv, chosen_min, effective_frames, chosen_max_share = eval_gaussian(chosen_p)
             if chosen_min >= min_weight and chosen_cv <= max_cv:
-                low_dither = False
-                break
-            if effective_frames >= 12.0:
+                if chosen_max_share <= max_share_limit:
+                    low_dither = False
+                    break
+                single_frame_guarded = True
+            elif effective_frames >= 12.0 and chosen_max_share <= max_share_limit:
                 transit_coverage = effective_frames
                 low_dither = False
                 break
@@ -172,6 +191,8 @@ def recommend_drizzle_params(
             note = f"月面锐度优先 · 预计最低权重为平均值的 {chosen_min:.0%}"
         elif transit_coverage:
             note = f"凌过锐度优先 · 最低等效覆盖约 {transit_coverage:.1f} 帧"
+        elif single_frame_guarded and not low_dither:
+            note = f"少帧抗网格 · 单帧权重占比≤{chosen_max_share:.0%}"
         elif low_dither and chosen_min < 0.05:
             note = "亚像素抖动较少，已加大 σ 防空洞"
         else:
@@ -309,6 +330,7 @@ def _transformed_ap_has_holes(
 
 def recommend_lunar_drizzle_params(
     plan: LunarSamplingPlan, preferred_kernel: Optional[str] = None, *, out_hw: Optional[tuple[int, int]] = None,
+    verify_coverage: bool = True,
     cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> KernelRecommendation:
     """Recommend a width for selected APs that can reach the actual output canvas."""
@@ -400,7 +422,7 @@ def recommend_lunar_drizzle_params(
     name = "Gaussian σ" if kernel == "gaussian" else "Square pixfrac"
     channels = "R/B" if plan.is_color else "Mono"
     coverage = f"{holes} 块可能有空洞" if holes else "内部预计无空洞"
-    if plan.requires_coverage_check:
+    if verify_coverage and plan.requires_coverage_check:
         # The phase grid proposes a width. Validate it on the actual transformed lattices.
         def has_holes(width: float) -> bool:
             return any(_transformed_ap_has_holes(plan, ap, out_hw, kernel, width, cancel_flag) for ap in aps)
@@ -426,6 +448,186 @@ def recommend_lunar_drizzle_params(
             minimum = 0.0
     reason = f"推荐 {name}={param:.2f} · {len(aps)} 个 AP 的 {channels} 相位估算 · {coverage} · 相位 CV P90={cv90:.2f}"
     return KernelRecommendation(kernel, param, cv90, minimum, reason)
+
+
+def recommend_keep_pct(
+    dataset: ExtractedDataset,
+    align_res: AlignmentResult,
+    is_color: bool,
+    bayer_pattern: str,
+    scale: float = 2.0,
+    preferred_kernel: Optional[str] = None,
+    *,
+    use_quality_weights: bool = False,
+    use_rgb_align: bool = True,
+    derot_rate_deg_per_min: float = 0.0,
+    epoch_offset_deg: float = 0.0,
+) -> KeepRecommendation:
+    """
+    Recommend an optimal stacking keep percentage coupling the quality curve and
+    predicted Drizzle kernel tightness (so low keep% won't silently force an overly wide sigma).
+    """
+    kernel = preferred_kernel if preferred_kernel in ("gaussian", "square") else "gaussian"
+    p_lbl = "σ" if kernel == "gaussian" else "pixfrac"
+    valid_idx = np.flatnonzero(dataset.included)
+    n_valid = int(valid_idx.size)
+    if n_valid == 0:
+        return KeepRecommendation(50, 0, 0.45 if kernel == "gaussian" else 0.90, "无有效帧，使用默认 50%")
+
+    def _clean_cutoff(q_desc: np.ndarray) -> tuple[int, int]:
+        clean_n = int(np.count_nonzero(q_desc >= -1.25))
+        max_clean_n = max(min(n_valid, int(math.ceil(0.50 * n_valid))), clean_n)
+        max_clean_pct = max(5, min(100, int(round(100.0 * max_clean_n / n_valid))))
+        return max_clean_n, max_clean_pct
+
+    def _select_balanced_candidate(
+        cands: list[tuple[int, int, float, float, float]],
+        q_desc: np.ndarray,
+        n_target: int,
+        pref_min: int,
+    ) -> tuple[int, int, float, float, float]:
+        q_hi = float(np.percentile(q_desc, 95))
+        q_lo = float(np.percentile(q_desc, 5))
+        span = max(q_hi - q_lo, 1e-9)
+        q_norm = np.clip((q_desc - q_lo) / span, 0.0, 1.1)
+
+        sharp_cands = [c for c in cands if c[4] >= -0.35] or cands
+        eligible = [c for c in sharp_cands if c[1] >= pref_min] or sharp_cands
+        best_param = min(c[2] for c in eligible)
+
+        best_key: tuple[float, int] | None = None
+        best_cand = eligible[0]
+        for cand in eligible:
+            pct, n_keep, param, cv, _cut_q = cand
+            mean_qn = float(q_norm[:n_keep].mean())
+            cut_qn = float(q_norm[min(n_keep - 1, len(q_norm) - 1)])
+            snr_f = math.sqrt(min(n_keep, n_target) / max(n_target, 1))
+            cv_f = 1.0 / (1.0 + 0.55 * max(0.0, cv - 0.12))
+            sharp_f = 0.25 + 0.75 * mean_qn
+            knee_f = 1.0 if cut_qn >= 0.45 else max(0.45, 0.45 + (0.55 / 0.45) * cut_qn)
+            kernel_f = 1.0 / (1.0 + 2.5 * max(0.0, param - best_param))
+            score = snr_f * cv_f * sharp_f * knee_f * kernel_f
+            key = (score, -pct)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_cand = cand
+        return best_cand
+
+    is_8bit = dataset.raw_max <= 255.5
+
+    if align_res.lunar_ap is not None:
+        lunar = align_res.lunar_ap
+        ap_mask = lunar.has_texture if np.any(lunar.has_texture) else np.ones(len(lunar.ap_centers), dtype=bool)
+        if lunar.is_sky is not None and np.any(ap_mask & ~lunar.is_sky):
+            ap_mask = ap_mask & ~lunar.is_sky
+        ap_indices = np.flatnonzero(ap_mask)
+        if ap_indices.size > 120:
+            ap_indices = ap_indices[np.linspace(0, ap_indices.size - 1, 120, dtype=int)]
+
+        curves = []
+        for m in ap_indices:
+            vals = lunar.ap_quality[m, valid_idx]
+            fin = vals[np.isfinite(vals)]
+            if fin.size < max(2, n_valid // 3):
+                continue
+            med = float(np.median(fin))
+            mad = float(np.median(np.abs(fin - med)))
+            denom = max(1.4826 * mad, float(fin.std()), 1e-9)
+            z = np.sort((fin - med) / denom)[::-1]
+            if z.size < n_valid:
+                z = np.interp(np.linspace(0.0, float(z.size - 1), n_valid), np.arange(z.size, dtype=np.float64), z)
+            curves.append(z)
+        if curves:
+            q_curve = np.median(np.vstack(curves), axis=0)
+        else:
+            q_curve = np.sort(align_res.quality_score[valid_idx])[::-1]
+
+        max_clean_n, max_clean_pct = _clean_cutoff(q_curve)
+        min_keep = min(max_clean_n, 20 if is_color else 10)
+        raw_pcts = [p for p in (15, 20, 25, 30, 35, 40, 50, 60, 70, 80, 90) if p <= max_clean_pct]
+        if max_clean_pct not in raw_pcts:
+            raw_pcts.append(max_clean_pct)
+        pcts = [p for p in sorted(set(raw_pcts)) if max(1, min(n_valid, int(round(n_valid * p / 100.0)))) >= min_keep]
+        if not pcts:
+            pcts = [max_clean_pct]
+
+        sub_lunar = replace(
+            lunar,
+            ap_centers=lunar.ap_centers[ap_indices],
+            ap_shifts=lunar.ap_shifts[ap_indices],
+            ap_quality=lunar.ap_quality[ap_indices],
+            ap_valid=lunar.ap_valid[ap_indices],
+            has_texture=lunar.has_texture[ap_indices],
+            is_sky=lunar.is_sky[ap_indices] if lunar.is_sky is not None else None,
+        )
+        sub_align = replace(align_res, lunar_ap=sub_lunar)
+
+        cands: list[tuple[int, int, float, float, float]] = []
+        for pct in pcts:
+            n_keep = max(1, min(n_valid, int(round(n_valid * pct / 100.0))))
+            plan = build_lunar_sampling_plan(
+                dataset, sub_align, valid_idx, is_color, bayer_pattern, scale, pct / 100.0,
+                use_quality_weights=use_quality_weights,
+                use_rgb_align=use_rgb_align,
+                derot_rate_deg_per_min=derot_rate_deg_per_min,
+                epoch_offset_deg=epoch_offset_deg,
+            )
+            rec = recommend_lunar_drizzle_params(plan, kernel, out_hw=None, verify_coverage=False)
+            cands.append((pct, n_keep, float(rec.param), float(rec.est_cv), float(q_curve[min(n_keep - 1, len(q_curve) - 1)])))
+
+        n_target = 75 if (is_color and is_8bit) else (55 if is_color else (50 if is_8bit else 35))
+        pref_min = min(max_clean_n, 36 if (is_color and is_8bit) else (28 if is_color else 16))
+        chosen_pct, chosen_n, chosen_param, _, _ = _select_balanced_candidate(cands, q_curve, n_target, pref_min)
+        reason = f"推荐保留 {chosen_pct}% (每 AP 约 {chosen_n} 帧 · 兼顾锐度、信噪比与局部核 {p_lbl}={chosen_param:.2f})"
+        return KeepRecommendation(int(chosen_pct), int(chosen_n), float(chosen_param), reason)
+
+    order = valid_idx[np.argsort(align_res.quality_score[valid_idx])[::-1]]
+    q_sorted = align_res.quality_score[order]
+    max_clean_n, max_clean_pct = _clean_cutoff(q_sorted)
+    is_small_or_transit = (n_valid <= 40) or (dataset.mode == "transit")
+
+    if n_valid <= 40:
+        start_k = max(min(max_clean_n, 8), int(round(0.50 * n_valid)))
+        pcts = sorted({
+            max(5, min(100, int(round(100.0 * k / n_valid))))
+            for k in range(start_k, max_clean_n + 1)
+        })
+    else:
+        min_keep = min(max_clean_n, 24 if is_color else 12)
+        raw_pcts = [p for p in (10, 15, 20, 25, 30, 35, 40, 50, 60, 70, 80, 90) if p <= max_clean_pct]
+        if max_clean_pct not in raw_pcts:
+            raw_pcts.append(max_clean_pct)
+        pcts = [p for p in sorted(set(raw_pcts)) if max(1, min(n_valid, int(round(n_valid * p / 100.0)))) >= min_keep]
+        if not pcts:
+            pcts = [max_clean_pct]
+
+    prefer_transit_sharpness = (
+        dataset.mode == "transit"
+        and not use_quality_weights
+        and derot_rate_deg_per_min == 0.0
+        and epoch_offset_deg == 0.0
+    )
+    cands = []
+    for pct in pcts:
+        n_keep = max(1, min(n_valid, int(round(n_valid * pct / 100.0))))
+        rec = recommend_drizzle_params(
+            align_res.shifts_xy, order[:n_keep], is_color, scale, kernel,
+            prefer_transit_sharpness=prefer_transit_sharpness,
+        )
+        cands.append((pct, n_keep, float(rec.param), float(rec.est_cv), float(q_sorted[n_keep - 1])))
+
+    if is_small_or_transit:
+        best_param = min(c[2] for c in cands)
+        pool = [c for c in cands if c[2] <= best_param + 1e-6]
+        good_pool = [c for c in pool if c[4] >= -1.0] or pool
+        chosen_pct, chosen_n, chosen_param, _, _ = good_pool[-1]
+        reason = f"推荐保留 {chosen_pct}% ({chosen_n}/{n_valid} 帧 · 剔除明显模糊帧并保持核 {p_lbl}={chosen_param:.2f})"
+    else:
+        n_target = 150 if (is_color and is_8bit) else (90 if is_color else 60)
+        pref_min = min(max_clean_n, 48 if (is_color and is_8bit) else (40 if is_color else 20))
+        chosen_pct, chosen_n, chosen_param, _, _ = _select_balanced_candidate(cands, q_sorted, n_target, pref_min)
+        reason = f"推荐保留 {chosen_pct}% ({chosen_n}/{n_valid} 帧 · 兼顾锐度、信噪比与最紧核 {p_lbl}={chosen_param:.2f})"
+    return KeepRecommendation(int(chosen_pct), int(chosen_n), float(chosen_param), reason)
 
 
 def _fit_2d_gaussian_lm(patch: np.ndarray) -> Optional[dict]:
@@ -1481,6 +1683,7 @@ def _run_lunar_multi_ap_drizzle(
         est_fwhm_detail=est_detail,
         out_h=int(out_h),
         out_w=int(out_w),
+        keep_pct=int(round(eff_keep_frac * 100)),
     )
 
 
@@ -1598,6 +1801,7 @@ def run_drizzle(
     *,
     lunar_plan: Optional[LunarSamplingPlan] = None,
     preserve_transit_detail: bool = False,
+    smooth_transit_chroma: bool = False,
 ) -> DrizzleResult:
     """
     Execute exact single-pass Bayer or Mono Drizzle reconstruction (supporting rectangular frames & Lunar Multi-AP).
@@ -1792,7 +1996,7 @@ def run_drizzle(
     num[nz] /= den[nz]
     num[~nz] = 0.0
     num /= np.float32(max(dataset.raw_max, 1e-6))
-    if dataset.mode == "transit" and is_color and use_rgb_align:
+    if smooth_transit_chroma and dataset.mode == "transit" and is_color and use_rgb_align:
         if cancel_flag and cancel_flag():
             raise InterruptedError("已取消")
         report(93, "正在修正空间站 Bayer 重建的局部色块…")
@@ -1828,6 +2032,12 @@ def run_drizzle(
         img_out = np.ascontiguousarray(np.transpose(num, (1, 2, 0)))
         den_out = np.ascontiguousarray(np.transpose(den, (1, 2, 0)))
 
+    if keep_frac is not None:
+        keep_pct = int(round(float(np.clip(keep_frac, 0.01, 1.0)) * 100))
+    else:
+        n_inc = max(1, int(np.count_nonzero(dataset.included)))
+        keep_pct = int(round(100.0 * min(len(idx_arr), n_inc) / n_inc))
+
     est_fwhm, est_method, est_detail = _measure_empirical_fwhm(img_out, color_output, scale, kernel, param, den_out)
     report(100, f"Drizzle 完成！有效叠加 {len(idx_arr)} 帧，{est_detail}")
     return DrizzleResult(
@@ -1846,4 +2056,5 @@ def run_drizzle(
         out_h=int(out_h),
         out_w=int(out_w),
         transit_detail_frames=detail_frames,
+        keep_pct=keep_pct,
     )

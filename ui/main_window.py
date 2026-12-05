@@ -48,18 +48,23 @@ from core.derotation import (
 )
 from core.drizzle import (
     DrizzleResult,
+    KeepRecommendation,
     KernelRecommendation,
     recommend_drizzle_params,
+    recommend_keep_pct,
     recommend_lunar_drizzle_params,
     run_drizzle,
 )
 from core.extractor import ExtractedDataset, brightest_binned_pixel, extract_sequence, find_timestamp_regions
 from core.io_formats import (
     BAYER_PATTERNS,
+    EXPORT_FILTERS,
     FrameSequence,
     NoFitsFramesError,
     apply_display_stretch,
+    export_source_stem,
     quick_debayer,
+    resolve_export_target,
     save_preview_png,
     write_fits_float32,
     write_tiff_uint16,
@@ -92,6 +97,7 @@ class MainWindow(QMainWindow):
             self.resize(1440, 900)
         self._last_fits_dir = os.path.expanduser("~")
         self._last_video_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        self._last_export_dir = ""
 
         self.seq: Optional[FrameSequence] = None
         self.dataset: Optional[ExtractedDataset] = None
@@ -250,6 +256,25 @@ class MainWindow(QMainWindow):
         keep_row.addWidget(self.lbl_keep)
         keep_row.addWidget(self.btn_restore_all)
         g2_l.addLayout(keep_row)
+
+        keep_auto_row = QHBoxLayout()
+        keep_auto_row.setContentsMargins(0, 0, 0, 0)
+        keep_auto_row.setSpacing(6)
+        self.chk_auto_keep = QCheckBox("配准后自动推荐保留比例")
+        self.chk_auto_keep.setChecked(True)
+        self.btn_auto_keep = QPushButton("推荐比例")
+        self.btn_auto_keep.setToolTip("根据质量分布曲线与预期 Drizzle 核宽度自动推荐最佳保留比例")
+        self.btn_auto_keep.setFixedWidth(72)
+        self.btn_auto_keep.setEnabled(False)
+        self.btn_auto_keep.clicked.connect(lambda: self._apply_auto_keep_recommendation(log_it=True, trigger_kernel=True))
+        keep_auto_row.addWidget(self.chk_auto_keep, stretch=1)
+        keep_auto_row.addWidget(self.btn_auto_keep)
+        g2_l.addLayout(keep_auto_row)
+
+        self.lbl_keep_hint = QLabel("提示：完成配准后将综合质量曲线与核大小推荐保留比例。")
+        self.lbl_keep_hint.setWordWrap(True)
+        self.lbl_keep_hint.setProperty("role", "hint")
+        g2_l.addWidget(self.lbl_keep_hint)
 
         self.lunar_ap_box = QWidget()
         ap_l = QHBoxLayout(self.lunar_ap_box)
@@ -432,11 +457,11 @@ class MainWindow(QMainWindow):
         self.chk_q_weight = QCheckBox("质量加权叠加")
         self.chk_q_weight.setChecked(False)
         self.chk_rgb_align = QCheckBox("自动校正 RGB 色差")
-        self.chk_rgb_align.setToolTip("以 G 为基准校正 R/B 位移。月面 Bayer 模式也校正可测得的倍率差。空间站 Bayer 模式还会抑制小尺度洋红和绿色斑块。")
+        self.chk_rgb_align.setToolTip("以 G 为基准校正 R/B 位移。月面 Bayer 模式也校正可测得的倍率差。")
         self.chk_rgb_align.setChecked(True)
         self.chk_transit_detail = QCheckBox("保留凌过细节")
-        self.chk_transit_detail.setToolTip("至少选中 3 帧时，融合多帧确认的边缘细节。平坦亮区使用全帧叠加的信号。")
-        self.chk_transit_detail.setChecked(True)
+        self.chk_transit_detail.setToolTip("可选非线性锐化：至少选中 3 帧且视宁度差异很大时，融合少数清晰帧的边缘亮度细节（默认关闭以保持纯线性 Drizzle）。")
+        self.chk_transit_detail.setChecked(False)
         self.chk_transit_detail.setVisible(self.cb_target_mode.currentData() == "transit")
         g4_l.addWidget(self.chk_flux_norm)
         g4_l.addWidget(self.chk_q_weight)
@@ -448,19 +473,6 @@ class MainWindow(QMainWindow):
         self.btn_drizzle.setEnabled(False)
         self.btn_drizzle.clicked.connect(self.run_drizzle_now)
         g4_l.addWidget(self.btn_drizzle)
-
-        exp_opts = QHBoxLayout()
-        exp_opts.setSpacing(8)
-        self.chk_exp_fits = QCheckBox("32-bit FITS")
-        self.chk_exp_fits.setChecked(True)
-        self.chk_exp_tiff = QCheckBox("16-bit TIFF")
-        self.chk_exp_tiff.setChecked(True)
-        self.chk_exp_png = QCheckBox("预览 PNG")
-        self.chk_exp_png.setChecked(True)
-        exp_opts.addWidget(self.chk_exp_fits)
-        exp_opts.addWidget(self.chk_exp_tiff)
-        exp_opts.addWidget(self.chk_exp_png)
-        g4_l.addLayout(exp_opts)
 
         self.btn_export = QPushButton("导出结果文件...")
         self.btn_export.setEnabled(False)
@@ -499,6 +511,7 @@ class MainWindow(QMainWindow):
         self.cb_stretch.addItem("Gamma (0.55)", "gamma")
         self.cb_stretch.addItem("Arcsinh 保色", "arcsinh")
         self.cb_stretch.addItem("Linear 线性", "linear")
+        self.cb_stretch.addItem("无 (不拉伸)", "none")
         self.cb_stretch.addItem("极暗强拉 (查卫星/接缝)", "extreme")
         self.cb_stretch.currentIndexChanged.connect(self._refresh_viewer)
         tb.addWidget(self.cb_stretch)
@@ -719,7 +732,8 @@ class MainWindow(QMainWindow):
             self._stop_playback()
         for w in (
             self.btn_open_dir, self.btn_open_video, self.btn_extract,
-            self.btn_align, self.btn_auto_derot, self.btn_auto_kernel, self.btn_drizzle, self.btn_export,
+            self.btn_align, self.btn_auto_keep, self.btn_auto_derot,
+            self.btn_auto_kernel, self.btn_drizzle, self.btn_export,
         ):
             w.setEnabled(not busy)
         self.cb_target_mode.setEnabled(not busy)
@@ -739,6 +753,7 @@ class MainWindow(QMainWindow):
         has_play = has_ds and len(self._play_indices) > 0
         self.btn_extract.setEnabled(has_seq)
         self.btn_align.setEnabled(has_ds)
+        self.btn_auto_keep.setEnabled(has_ar)
         self.btn_auto_derot.setEnabled(has_ar)
         self.btn_auto_kernel.setEnabled(has_ar)
         self.btn_drizzle.setEnabled(has_ar)
@@ -868,6 +883,7 @@ class MainWindow(QMainWindow):
         self._rebuild_play_list(keep_current=False)
         self.quality_plot.set_data(None, None, None, self.sl_keep.value())
         self.table_frames.setRowCount(0)
+        self.lbl_keep_hint.setText("提示：完成配准后将综合质量曲线与核大小推荐保留比例。")
         self.lbl_kernel_hint.setText("提示：完成第 2 步亚像素配准后将根据亚像素覆盖密度自动推荐。")
         self._on_keep_changed()
 
@@ -1023,6 +1039,39 @@ class MainWindow(QMainWindow):
                 prefer_transit_sharpness=prefer_transit_sharpness,
             )
         self._show_kernel_recommendation(rec, log_it)
+
+    def _apply_auto_keep_recommendation(self, log_it: bool = False, trigger_kernel: bool = True) -> None:
+        if self.dataset is None or self.align_res is None:
+            return
+        is_color = self.cb_cam_mode.currentData() is True
+        pat = self.cb_bayer.currentData()
+        scale = float(self.cb_scale.currentData())
+        pref = self.cb_kernel.currentData()
+        rate, epoch = self._derotation_settings()
+        rec: KeepRecommendation = recommend_keep_pct(
+            self.dataset,
+            self.align_res,
+            is_color,
+            pat,
+            scale=scale,
+            preferred_kernel=pref,
+            use_quality_weights=self.chk_q_weight.isChecked(),
+            use_rgb_align=self.chk_rgb_align.isChecked(),
+            derot_rate_deg_per_min=rate,
+            epoch_offset_deg=epoch,
+        )
+        self.sl_keep.blockSignals(True)
+        self.sl_keep.setValue(int(rec.keep_pct))
+        self.sl_keep.blockSignals(False)
+        self._update_keep_labels_and_play()
+        self.lbl_keep_hint.setText(rec.reason)
+        if log_it:
+            self._log(rec.reason)
+        if trigger_kernel and self.chk_auto_kernel.isChecked():
+            if self.align_res.lunar_ap is not None:
+                self._schedule_lunar_kernel()
+            else:
+                self._apply_auto_kernel_recommendation(pick_kernel=False, log_it=log_it)
 
     def _show_kernel_recommendation(self, rec: KernelRecommendation, log_it: bool = False) -> None:
         self.cb_kernel.blockSignals(True)
@@ -1195,9 +1244,12 @@ class MainWindow(QMainWindow):
             self._log("RGB 视频的 G 通道配准完成，重建将保留三个通道。")
         else:
             self._log("黑白 Mono 亚像素配准完成。")
+        if self.chk_auto_keep.isChecked():
+            self._apply_auto_keep_recommendation(log_it=True, trigger_kernel=False)
+        else:
+            self._update_keep_labels_and_play()
         self.quality_plot.set_data(ar.quality_score, self.dataset.fluxes, self.dataset.included, self.sl_keep.value())
         self._populate_frame_table()
-        self._on_keep_changed()
         inc_ts = self.dataset.timestamps_sec[self.dataset.included]
         auto_derot = self.cb_derot_mode.currentData() == "auto" and inc_ts.size >= 16 and np.ptp(inc_ts) >= 2.0
         # Rebuild playlist skipping excluded frames, then switch to centered aligned preview
@@ -1341,7 +1393,8 @@ class MainWindow(QMainWindow):
         stats_txt = " | ".join(f"{k}: min={v['min']:.1f}, CV={v['cv']:.3f}, 空洞={v['zeros']}" for k, v in res.weight_stats.items())
         psf_prefix = "≥" if res.est_fwhm_method == "theoretical" else "~"
         detail_sfx = f" | BXT PSF {psf_prefix}{res.est_fwhm_px:.2f} px ({res.est_fwhm_detail})"
-        self._log(f"Drizzle 重建完成 ({res.used_frames} 帧, {res.scale:.1f}×, {res.out_w}×{res.out_h}): {stats_txt}{detail_sfx}")
+        keep_note = f", 保留 {res.keep_pct}%" if res.keep_pct > 0 else ""
+        self._log(f"Drizzle 重建完成 ({res.used_frames} 帧{keep_note}, {res.scale:.1f}×, {res.out_w}×{res.out_h}): {stats_txt}{detail_sfx}")
         if res.transit_detail_frames:
             self._log(f"已融合 {res.transit_detail_frames} 张清晰帧的亮度细节。")
         self._set_psf_badge(res)
@@ -1362,7 +1415,7 @@ class MainWindow(QMainWindow):
         self.lbl_bxt_badge.setToolTip(res.est_fwhm_detail if res and res.est_fwhm_detail else tooltip)
 
     # ---- Frame Scrub & Selection ----
-    def _on_keep_changed(self) -> None:
+    def _update_keep_labels_and_play(self) -> None:
         pct = self.sl_keep.value()
         self.quality_plot.set_keep_pct(pct)
         if self.dataset is None:
@@ -1376,6 +1429,9 @@ class MainWindow(QMainWindow):
             self._update_button_states()
             if self.cb_view_mode.currentData() in ("single", "aligned_single", "compare"):
                 self._refresh_viewer()
+
+    def _on_keep_changed(self) -> None:
+        self._update_keep_labels_and_play()
         if self.align_res is not None and self.chk_auto_kernel.isChecked():
             if self.align_res.lunar_ap is not None:
                 self._schedule_lunar_kernel()
@@ -1777,18 +1833,37 @@ class MainWindow(QMainWindow):
     def _on_export(self) -> None:
         if self.drizzle_res is None or self.dataset is None:
             return
-        default_dir = os.path.dirname(self.dataset.source_path) if os.path.isfile(self.dataset.source_path) else self.dataset.source_path
-        out_dir = QFileDialog.getExistingDirectory(self, "选择导出文件夹", default_dir)
-        if not out_dir:
-            return
-
         res = self.drizzle_res
+        source_dir = (
+            os.path.dirname(self.dataset.source_path)
+            if os.path.isfile(self.dataset.source_path)
+            else self.dataset.source_path
+        )
+        default_dir = self._last_export_dir if os.path.isdir(self._last_export_dir) else source_dir
+        source_stem = export_source_stem(self.dataset.source_path)
         mode_tag = "RGBDrizzle" if self.dataset.rgb_crops is not None else "BayerDrizzle" if res.is_color else "MonoDrizzle"
         kern_tag = f"gauss{int(round(res.param * 100)):03d}" if res.kernel == "gaussian" else f"sq{int(round(res.param * 100)):03d}"
-        base_name = f"AstroDrizzle_{res.scale:.1f}x_{mode_tag}_{kern_tag}_N{res.used_frames}"
+        keep_tag = f"_P{res.keep_pct}" if res.keep_pct > 0 else ""
+        default_base = f"{source_stem}_{res.scale:.1f}x_{mode_tag}_{kern_tag}{keep_tag}_N{res.used_frames}"
         if res.transit_detail_frames:
-            base_name += "_Detail"
-        exported = []
+            default_base += "_Detail"
+        initial_path = os.path.join(default_dir, default_base + "_linear.fit")
+
+        save_path, selected_filter = QFileDialog.getSaveFileName(
+            self, "导出结果文件", initial_path, ";;".join(EXPORT_FILTERS), EXPORT_FILTERS[0],
+        )
+        if not save_path:
+            return
+        final_path, fmt = resolve_export_target(save_path, selected_filter)
+        if final_path != save_path and os.path.exists(final_path):
+            ans = QMessageBox.question(
+                self, "覆盖确认", f"文件已存在，是否覆盖？\n{final_path}",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        self._last_export_dir = os.path.dirname(final_path)
 
         cards = [
             ("SWCREATE", "AstroDrizzle Studio", "Drizzle + Alt-Az Derotation"),
@@ -1797,26 +1872,21 @@ class MainWindow(QMainWindow):
             ("DRZKERN", res.kernel.upper(), "Drop kernel"),
             ("DRZPARAM", float(res.param), "Gaussian sigma or square pixfrac"),
         ]
+        if res.keep_pct > 0:
+            cards.append(("KEEPPCT", int(res.keep_pct), "Keep percentage used for stacking"))
         if res.is_color and self.dataset.rgb_crops is None:
             cards.append(("BAYERIN", self.dataset.bayer_pattern, "Input Bayer pattern (TOP-DOWN display)"))
         if res.transit_detail_frames:
             cards.append(("DRZDET", int(res.transit_detail_frames), "Frames used for luminance detail fusion"))
 
-        if self.chk_exp_fits.isChecked():
-            p_fit = os.path.join(out_dir, base_name + "_linear.fit")
-            write_fits_float32(p_fit, res.image_0to1, res.is_color, cards)
-            exported.append(p_fit)
-        if self.chk_exp_tiff.isChecked():
-            p_tif = os.path.join(out_dir, base_name + "_linear.tif")
-            write_tiff_uint16(p_tif, res.image_0to1, res.is_color)
-            exported.append(p_tif)
-        if self.chk_exp_png.isChecked():
-            p_png = os.path.join(out_dir, base_name + "_preview.png")
+        if fmt == "fits":
+            write_fits_float32(final_path, res.image_0to1, res.is_color, cards)
+        elif fmt == "tiff":
+            write_tiff_uint16(final_path, res.image_0to1, res.is_color)
+        else:
             wb = self._auto_wb if (self.chk_wb.isChecked() and res.is_color) else None
-            save_preview_png(p_png, res.image_0to1, res.is_color, stretch_mode=self.cb_stretch.currentData(), wb_rgb=wb)
-            exported.append(p_png)
+            save_preview_png(final_path, res.image_0to1, res.is_color, stretch_mode=self.cb_stretch.currentData(), wb_rgb=wb)
 
-        if exported:
-            msg = "已导出:\n" + "\n".join(exported)
-            self._log(msg)
-            QMessageBox.information(self, "导出成功", msg)
+        msg = f"已导出:\n{final_path}"
+        self._log(msg)
+        QMessageBox.information(self, "导出成功", msg)

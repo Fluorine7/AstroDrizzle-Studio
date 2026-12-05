@@ -548,7 +548,9 @@ def apply_display_stretch(
     else:
         x_stat = x
 
-    if stretch_mode == "extreme":
+    if stretch_mode == "none":
+        x = np.clip(x, 0.0, 1.0)
+    elif stretch_mode == "extreme":
         # Extreme stretch to inspect faint moons / sky seams
         vmax = max(float(np.percentile(x_stat, 99.98)) * 0.025, 1e-5)
         x = np.clip(x / np.float32(vmax), 0.0, 1.0)
@@ -587,3 +589,40 @@ def save_preview_png(
     if u8.ndim == 3 and u8.shape[2] == 1:
         u8 = u8[:, :, 0]
     Image.fromarray(u8).save(path)
+
+
+EXPORT_FILTERS = (
+    "32-bit 线性 FITS (*.fit *.fits)",
+    "16-bit 线性 TIFF (*.tif *.tiff)",
+    "8-bit 预览 PNG (*.png)",
+)
+
+
+def export_source_stem(source_path: str) -> str:
+    """Derive a clean filename stem from the loaded FITS folder or video file."""
+    norm = os.path.normpath((source_path or "").strip())
+    if not norm or norm in (".", os.sep):
+        return "AstroDrizzle"
+    name = os.path.basename(norm)
+    ext = os.path.splitext(name)[1].lower()
+    if os.path.isfile(norm) or ext in (".avi", ".ser", ".fit", ".fits", ".fts"):
+        name = os.path.splitext(name)[0]
+    cleaned = name.strip()
+    return cleaned or "AstroDrizzle"
+
+
+def resolve_export_target(path: str, selected_filter: str) -> Tuple[str, str]:
+    """Resolve output path and normalized format ('fits', 'tiff', or 'png') from dialog choice."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".fit", ".fits", ".fts"):
+        return path, "fits"
+    if ext in (".tif", ".tiff"):
+        return path, "tiff"
+    if ext == ".png":
+        return path, "png"
+    flt = (selected_filter or "").upper()
+    if "TIFF" in flt:
+        return path + ".tif", "tiff"
+    if "PNG" in flt:
+        return path + ".png", "png"
+    return path + ".fit", "fits"

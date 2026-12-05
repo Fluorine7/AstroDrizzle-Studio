@@ -1137,7 +1137,7 @@ def _refine_shared_target_structure(
             raise InterruptedError("已取消")
         # Keep the previous estimate when a frame does not share the reference's structure.
         if np.sum(reference * moving) >= 0.65:
-            dy, dx = _fft_shift_2d(reference, moving, upsample=24)
+            dy, dx = _fft_shift_2d(reference, moving, upsample=48)
             if math.hypot(dx, dy) <= max_correction:
                 accepted.append(k)
                 corrections.append((dx, dy))
@@ -1145,6 +1145,33 @@ def _refine_shared_target_structure(
         # A common correction changes only the framing, so keep the existing group center.
         offsets = np.asarray(corrections)
         shifts[accepted] += offsets - np.median(offsets, axis=0)
+
+
+def _structural_coherence(
+    dataset: ExtractedDataset, indices: np.ndarray, shifts: np.ndarray, is_color: bool, bayer_pattern: str,
+    cancel_flag: Optional[Callable[[], bool]],
+) -> float:
+    """Measure inter-frame 1x bandpass structural coherence S in [0, 1] without Drizzle hole artifacts."""
+    h, w = dataset.crop_h, dataset.crop_w
+    yy, xx = np.mgrid[:h, :w]
+    yy, xx = yy - h / 2, xx - w / 2
+    freq_sq = np.fft.fftfreq(h)[:, None] ** 2 + np.fft.rfftfreq(w)[None, :] ** 2
+    bandpass = np.exp(-2 * np.pi ** 2 * 1.0 ** 2 * freq_sq) - np.exp(-2 * np.pi ** 2 * 7.0 ** 2 * freq_sq)
+    feats = []
+    for k in indices:
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+        src = _compact_target_signal(dataset, int(k), is_color, bayer_pattern)
+        sig = np.log1p(8.0 * np.maximum(src / dataset.raw_max - 0.015, 0.0))
+        cen = _center_target_signal(sig, shifts[int(k)] - dataset.origins[int(k)], yy, xx)
+        det = np.fft.irfft2(np.fft.rfft2(cen) * bandpass, s=(h, w))
+        nrm = float(np.sqrt(np.sum(det ** 2)))
+        if nrm > 1e-12:
+            feats.append(det / nrm)
+    if not feats:
+        return 0.0
+    mean_f = np.mean(feats, axis=0)
+    return float(np.sqrt(np.sum(mean_f * mean_f)))
 
 
 def _score_transit_detail(
@@ -1243,12 +1270,12 @@ def align_and_score(
     thresh_c = max(0.015 * dataset.raw_max, 4.0)
     yy_o, xx_o = np.mgrid[0:out_size, 0:out_size]
 
-    n_passes = 4
+    n_passes = 6
     for it in range(n_passes):
         if cancel_flag and cancel_flag():
             raise InterruptedError("已取消")
         use_idx = model_sub_early if it < 2 else model_sub_late
-        pf = 0.85 if it < 2 else 0.72
+        pf = 0.85 if it < 2 else (0.72 if it < 4 else 0.65)
         model = _quick_drizzle_model(dataset, shifts_xy, alphas, use_idx, is_color, bayer_pattern, out_size, pixfrac=pf)
         shifts_xy, alphas, max_move = _refine_shifts_batch(
             dataset, shifts_xy, alphas, model, is_color, bayer_pattern, out_size, inc_idx
@@ -1269,15 +1296,21 @@ def align_and_score(
         alphas /= med_al
         pct = 10 + int(65 * (it + 1) / n_passes)
         report(pct, f"亚像素迭代配准第 {it + 1}/{n_passes} 轮：最大更新 {max_move:.4f} px")
-        if max_move < 0.012 and it >= 2:
+        if max_move < 0.008 and it >= 3:
             break
 
     if cancel_flag and cancel_flag():
         raise InterruptedError("已取消")
 
-    if dataset.mode in ("planet", "transit") and inc_idx.size >= 3:
-        report(78, "正在用多帧共有结构精修亚像素位移…")
-        _refine_shared_target_structure(dataset, inc_idx, shifts_xy, is_color, bayer_pattern, cancel_flag)
+    if dataset.mode == "transit" and inc_idx.size >= 3:
+        report(78, "检验凌过共有结构精修是否提升结构一致性…")
+        s_gn = _structural_coherence(dataset, inc_idx, shifts_xy, is_color, bayer_pattern, cancel_flag)
+        cand_shifts = shifts_xy.copy()
+        _refine_shared_target_structure(dataset, inc_idx, cand_shifts, is_color, bayer_pattern, cancel_flag)
+        s_cand = _structural_coherence(dataset, inc_idx, cand_shifts, is_color, bayer_pattern, cancel_flag)
+        var_ratio = (1.0 - s_cand * s_cand) / max(1.0 - s_gn * s_gn, 1e-9)
+        if var_ratio <= 0.85 and (s_cand - s_gn) >= 0.004:
+            shifts_xy = cand_shifts
 
     report(80, "构建高精度参考模型并计算无噪偏锐度评分...")
     ref_model = _quick_drizzle_model(dataset, shifts_xy, alphas, model_sub_late, is_color, bayer_pattern, out_size, pixfrac=0.70)
