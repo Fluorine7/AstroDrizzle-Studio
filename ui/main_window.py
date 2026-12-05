@@ -874,6 +874,8 @@ class MainWindow(QMainWindow):
             self.cb_derot_mode.setCurrentIndex(1)  # auto derotation
             self.sp_param.setValue(0.35 if self.cb_kernel.currentData() == "gaussian" else 0.65)
         self._on_keep_changed()
+        if self._preview_raw_frame is not None and self.dataset is None:
+            self._refresh_viewer(reset_view=True)
 
     def _on_sensor_changed(self) -> None:
         is_color = self.cb_cam_mode.currentData() is True
@@ -1586,14 +1588,14 @@ class MainWindow(QMainWindow):
             return raw
         if self._preview_raw_frame is not None and self.seq is not None:
             raw = self._preview_raw_frame.astype(np.float64)
-            is_lunar = self.cb_target_mode.currentData() == "lunar"
-            if not is_lunar:
+            mode = self.cb_target_mode.currentData()
+            if mode != "lunar":
                 background = np.median(raw, axis=(0, 1))
                 raw = np.maximum(raw - background, 0.0)
             raw = raw / max(self.seq.raw_max, 1.0)
-            # Crop around brightest 2x2 peak for large frames in planet/transit mode so preview is centered on target
+            # A transit needs a sequence to distinguish the target from its background.
             h, w = raw.shape[:2]
-            if (not is_lunar) and (h > 320 or w > 320):
+            if mode == "planet" and (h > 320 or w > 320):
                 eh, ew = (h // 2) * 2, (w // 2) * 2
                 tracking = raw[..., 1] if raw.ndim == 3 else raw
                 b2 = (tracking[0:eh:2, 0:ew:2] + tracking[0:eh:2, 1:ew:2]

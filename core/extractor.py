@@ -86,6 +86,39 @@ def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
     return out
 
 
+def _timestamp_regions(image: np.ndarray, raw_max: float) -> list[tuple[slice, slice]]:
+    """Locate opaque black timestamp strips with bright glyphs at a horizontal sensor edge."""
+    h = image.shape[0]
+    depth = min(96, h // 6)
+    regions = []
+    if depth < 12:
+        return regions
+
+    for bottom in (False, True):
+        strip = image[-depth:][::-1] if bottom else image[:depth]
+        black = strip <= 0.002 * raw_max
+        edge_columns = black[:4].sum(axis=0) >= 3
+        runs = np.flatnonzero(np.diff(np.r_[False, edge_columns, False])).reshape(-1, 2)
+        for x0, x1 in runs:
+            if x1 - x0 < 32:
+                continue
+            # The box has a straight boundary with ordinary sky on its interior side.
+            sky = black[:, x0:x1].mean(axis=1) < 0.25
+            ends = np.flatnonzero(sky[:-2] & sky[1:-1] & sky[2:])
+            if not ends.size:
+                continue
+            height = ends[0]
+            if height < 8 or x1 - x0 < 4 * height:
+                continue
+            glyphs = strip[:height, x0:x1] > 0.55 * raw_max
+            glyph_runs = np.count_nonzero(np.diff(np.r_[False, glyphs.any(axis=0), False])) // 2
+            if glyph_runs < 4 or np.count_nonzero(glyphs.any(axis=1)) < 5:
+                continue
+            rows = slice(h - height, h) if bottom else slice(0, height)
+            regions.append((rows, slice(x0, x1)))
+    return regions
+
+
 def _phase_corr_2d(ref: np.ndarray, mov: np.ndarray) -> Tuple[float, float]:
     """Subpixel FFT phase correlation returning (dx, dy) displacement of `mov` relative to `ref`."""
     h, w = ref.shape
@@ -186,6 +219,8 @@ def _compute_sharpness_and_bg(
         by1 = min(ch, by0 + 2 * half_by)
         bx1 = min(cw, bx0 + 2 * half_bx)
         s = np.maximum(f_crop[by0:by1, bx0:bx1] - mean_bg, 0.0)
+        if static_mask is not None:
+            s[~static_mask[by0:by1, bx0:bx1]] = 0.0
 
     if is_color:
         slices = bayer_channel_slices(bayer_pattern)
@@ -273,6 +308,7 @@ def extract_sequence(
     med_bg: Optional[np.ndarray] = None
     static_dilated: Optional[np.ndarray] = None
     static_centers: list[Tuple[float, float]] = []
+    timestamp_regions: list[tuple[slice, slice]] = []
     y_band: Optional[Tuple[int, int]] = None
 
     if mode == "transit":
@@ -286,17 +322,26 @@ def extract_sequence(
             arr, _ = seq.read_frame(int(idx))
             sample_stack[j] = tracking_plane(arr)
         med_bg = np.median(sample_stack, axis=0)
+        del sample_stack
+        timestamp_regions = _timestamp_regions(med_bg, raw_max)
+        if timestamp_regions:
+            report(10, f"已识别 {len(timestamp_regions)} 处画面时间码，并排除叠字区域")
         sky_med = float(np.median(med_bg))
         sky_mad = float(np.median(np.abs(med_bg - sky_med)))
         thresh_static = max(10.0 * sky_mad, 0.004 * raw_max)
         raw_static = (med_bg - sky_med) > thresh_static
+        for region in timestamp_regions:
+            raw_static[region] = False
         if np.any(raw_static):
             sy, sx = np.where(raw_static)
             static_centers.append((float(np.mean(sx)), float(np.mean(sy))))
             static_dilated = _dilate_mask(raw_static, radius=14)
             report(12, f"检测到静态天体（例如背景行星）于 ({static_centers[0][0]:.1f}, {static_centers[0][1]:.1f})，已建立自动掩膜")
-        else:
-            static_dilated = None
+        if timestamp_regions:
+            if static_dilated is None:
+                static_dilated = np.zeros((h, w), dtype=bool)
+            for region in timestamp_regions:
+                static_dilated[region] = True
     elif mode == "planet" and not is_native_full and seq.kind != "avi":
         # Planet mode: sample 15 frames to bound Y-band when sensor is tall and not extracting native full frame
         if h > crop_h * 2 + 120:
@@ -373,6 +418,8 @@ def extract_sequence(
         arr_f = tracking_plane(frame).astype(np.float64)
         if mode == "transit" and med_bg is not None:
             det = arr_f - med_bg
+            for region in timestamp_regions:
+                det[region] = 0.0
         else:
             det = arr_f
 
@@ -385,6 +432,8 @@ def extract_sequence(
             + det[1:eh:2, 0:ew:2]
             + det[1:eh:2, 1:ew:2]
         )
+        for rows, cols in timestamp_regions:
+            b2[rows.start // 2 : (rows.stop + 1) // 2, cols.start // 2 : (cols.stop + 1) // 2] = -np.inf
         by, bx = np.unravel_index(np.argmax(b2), b2.shape)
         ly, lx = by * 2, bx * 2
         gy_p = y_off + ly
@@ -464,7 +513,10 @@ def extract_sequence(
             centroids[k, 1] = float(gy_p)
 
         # Edge-clipping detection in transit mode (skip outer clamp false-positives when native full frame edges are empty)
-        if mode == "transit" and not is_native_full:
+        if mode == "transit" and fl <= 0.0:
+            included[k] = False
+            exclude_reasons[k] = "无目标/过暗"
+        elif mode == "transit" and not is_native_full:
             edge_thresh = max(0.05 * pk, 0.01 * raw_max)
             clipped = False
             if y0 == 0 and np.max(det_crop[:2, :]) > edge_thresh:
