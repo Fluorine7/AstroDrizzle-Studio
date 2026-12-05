@@ -1,0 +1,166 @@
+"""Shared frame selection and local CFA sampling for lunar Drizzle."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+import numpy as np
+
+from .extractor import ExtractedDataset
+from .io_formats import bayer_channel_slices
+from .registration import AlignmentResult
+
+
+@dataclass(frozen=True)
+class LunarAPSelection:
+    indices: np.ndarray
+    weights: np.ndarray
+    phases_xy: np.ndarray  # (R/B or Mono, selected frames, xy), in raw pixels
+    is_sky: bool
+
+
+@dataclass(frozen=True)
+class LunarSamplingPlan:
+    aps: tuple[LunarAPSelection, ...]
+    angles_deg: np.ndarray
+    has_rotation: bool
+    scale: float
+    is_color: bool
+    bayer_pattern: str
+    rgb_offsets_raw: np.ndarray
+
+
+def _local_phases(
+    centers_xy: np.ndarray,
+    ap_offset: np.ndarray,
+    channel_sites: np.ndarray,
+    dispersion: np.ndarray,
+    period: float,
+    cosine: np.ndarray,
+    sine: np.ndarray,
+) -> np.ndarray:
+    """Locate the nearest CFA sample to the AP center after its actual transform."""
+    ox, oy = ap_offset
+    inverse_offset = np.column_stack((cosine * ox + sine * oy - ox, -sine * ox + cosine * oy - oy))
+    local_center = centers_xy[None, :, :] + inverse_offset[None, :, :] + dispersion[:, None, :]
+    # A whole period is an equivalent phase on the sensor. Rotate the nearest residue
+    # about this AP's center, rather than rotating a distant pixel at the sensor origin.
+    displacement = (channel_sites[:, None, :] - local_center + period / 2) % period - period / 2
+    x, y = displacement[:, :, 0], displacement[:, :, 1]
+    return np.stack((cosine * x - sine * y, sine * x + cosine * y), axis=-1) % period
+
+
+def _diverse_order(
+    rank: np.ndarray, scores: np.ndarray, phases: np.ndarray, n_keep: int, bins: int
+) -> np.ndarray:
+    """Fill unrepresented R/B phase cells with the sharpest comparable frames."""
+    cutoff = scores[rank[n_keep - 1]]
+    # The keep slider still sets the count. A phase gain can trade at most 10% of
+    # the original cutoff score, so severely blurred frames cannot fill a gap.
+    minimum = cutoff - 0.10 * abs(cutoff) if math.isfinite(cutoff) else cutoff
+    pool = rank[scores[rank] >= minimum]
+    cells_xy = np.floor(phases[:, pool] * (bins / 2.0) + 0.5).astype(np.intp) % bins
+    cells = cells_xy[:, :, 0] + bins * cells_xy[:, :, 1]
+    # Frames with the same pair of cells offer the same coverage gain.
+    _, first = np.unique(cells[0] * bins**2 + cells[1], return_index=True)
+    reps = np.sort(first)
+    red, blue = cells[:, reps]
+    seen_r = np.zeros(bins**2, dtype=bool)
+    seen_b = np.zeros_like(seen_r)
+    chosen = []
+    for _ in range(min(n_keep, len(reps))):
+        gain = (~seen_r[red]).astype(np.int8) + (~seen_b[blue])
+        best = int(np.argmax(gain))
+        if gain[best] == 0:
+            break
+        # Representatives are still in local-sharpness order for equal gains.
+        chosen.append(pool[reps[best]])
+        seen_r[red[best]] = True
+        seen_b[blue[best]] = True
+    selected = np.asarray(chosen, dtype=np.intp)
+    used = np.zeros(len(rank), dtype=bool)
+    used[selected] = True
+    return np.concatenate((selected, rank[~used[rank]][:n_keep - len(selected)]))
+
+
+def build_lunar_sampling_plan(
+    dataset: ExtractedDataset,
+    alignment: AlignmentResult,
+    eligible_indices: np.ndarray,
+    is_color: bool,
+    bayer_pattern: str,
+    scale: float,
+    keep_frac: Optional[float] = None,
+    *,
+    use_quality_weights: bool = False,
+    use_rgb_align: bool = True,
+    derot_rate_deg_per_min: float = 0.0,
+    epoch_offset_deg: float = 0.0,
+    cancel_flag: Optional[Callable[[], bool]] = None,
+) -> LunarSamplingPlan:
+    """Pick the actual per-AP frames once for both projection and kernel estimation."""
+    lunar = alignment.lunar_ap
+    if lunar is None:
+        raise ValueError("需要月面 AP 配准结果")
+
+    eligible = np.intersect1d(eligible_indices, np.flatnonzero(dataset.included))
+    fraction = 1.0 if keep_frac is None else float(np.clip(keep_frac, 0.01, 1.0))
+    timestamps = dataset.timestamps_sec[dataset.included]
+    t_mid = (float(timestamps.min()) + float(timestamps.max())) / 2 if timestamps.size else 0.0
+    angles = epoch_offset_deg - (derot_rate_deg_per_min / 60.0) * (dataset.timestamps_sec - t_mid)
+    has_rotation = bool(np.any(np.abs(angles[eligible]) > 1e-4))
+    radians = np.deg2rad(angles) if has_rotation else np.zeros_like(angles)
+    cosine, sine = np.cos(radians), np.sin(radians)
+
+    sensor_size = np.array([dataset.crop_w, dataset.crop_h])
+    global_shift = alignment.shifts_xy - dataset.origins - sensor_size / 2
+    if is_color:
+        sites = bayer_channel_slices(bayer_pattern)
+        channel_sites = np.array([sites["R"][::-1], sites["B"][::-1]])
+    else:
+        channel_sites = np.zeros((1, 2))
+    rgb_offsets = np.zeros((3 if is_color else 1, 2))
+    if is_color and use_rgb_align:
+        rgb_offsets[[0, 2]] = np.array([alignment.rgb_offsets_2x[0], alignment.rgb_offsets_2x[2]]) / 2
+    dispersion = rgb_offsets[[0, 2]] if is_color else rgb_offsets
+    period = 2.0 if is_color else 1.0
+    bins = max(2, min(8, 2 * math.ceil(scale)))
+
+    aps = []
+    for m, center in enumerate(lunar.ap_centers):
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+        cand = eligible[lunar.ap_valid[m, eligible]]
+        centers = center + global_shift[cand] + lunar.ap_shifts[m, cand]
+        # Use the same even window and bounds as reconstruction, including partial APs.
+        upper_left = 2 * np.rint((centers - lunar.ap_size // 2) / 2)
+        visible = np.all((upper_left < sensor_size) & (upper_left + lunar.ap_size > 0), axis=1)
+        cand, centers = cand[visible], centers[visible]
+        is_sky = bool(lunar.is_sky is not None and lunar.is_sky[m])
+        phases = _local_phases(
+            centers, center - sensor_size / 2, channel_sites, dispersion, period, cosine[cand], sine[cand],
+        )
+        scores = np.where(np.isfinite(lunar.ap_quality[m, cand]), lunar.ap_quality[m, cand], -np.inf)
+        n_keep = min(len(cand), max(1, int(round(len(cand) * fraction))))
+        if is_sky and n_keep:
+            n_sky = min(n_keep, max(4, int(round(3.0 * scale))))
+            positions = np.linspace(0, len(cand) - 1, n_sky, dtype=int)
+        elif n_keep < len(cand):
+            rank = np.argsort(-scores, kind="stable")
+            if is_color and n_keep > 1:
+                positions = _diverse_order(rank, scores, phases, n_keep, bins)
+            else:
+                positions = rank[:n_keep]
+            positions.sort()
+        else:
+            positions = np.arange(len(cand))
+
+        weights = np.ones(len(positions))
+        kept_scores = scores[positions]
+        if use_quality_weights and len(weights) and np.isfinite(kept_scores).all():
+            q25, median, q75 = np.percentile(kept_scores, [25, 50, 75])
+            weights = np.clip(1.0 + 0.35 * (kept_scores - median) / max(float(q75 - q25), 1e-6), 0.4, 1.8)
+        aps.append(LunarAPSelection(cand[positions], weights, phases[:, positions], is_sky))
+    return LunarSamplingPlan(tuple(aps), angles, has_rotation, scale, is_color, bayer_pattern, rgb_offsets)

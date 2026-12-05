@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
@@ -20,9 +21,10 @@ class LunarAPData:
     ap_size: int                 # even raw AP patch size
     ap_shifts: np.ndarray        # (M, N, 2) local subpixel warp (dx, dy) in raw px relative to global shift
     ap_quality: np.ndarray       # (M, N) per-AP Bayer-safe local sharpness
-    ap_valid: np.ndarray         # (M, N) bool AP visibility mask
+    ap_valid: np.ndarray         # (M, N) bool AP has sensor overlap, including partial edge patches
     ref_frame_idx: int
     has_texture: np.ndarray      # (M,) bool
+    is_sky: Optional[np.ndarray] = None  # (M,) dark patches consistent with the sky around the sensor border
 
 
 @dataclass
@@ -380,18 +382,34 @@ def _fft_shift_2d(ref: np.ndarray, mov: np.ndarray, upsample: int = 50) -> Tuple
 
 
 def _extract_green_1x(raw: np.ndarray, is_color: bool, bayer_pattern: str) -> np.ndarray:
-    """Return 1x full-resolution Bayer-neutral Green (or Mono) plane without R/B gain bias."""
-    f = raw.astype(np.float64)
+    """Return 1x full-resolution Bayer-neutral Green (or Mono) plane in float32 without R/B gain bias."""
+    f = np.asarray(raw, dtype=np.float32)
     if not is_color:
         return f
     slices = bayer_channel_slices(bayer_pattern)
     r_yx = slices["R"]
     b_yx = slices["B"]
     pad = np.pad(f, ((1, 1), (1, 1)), mode="edge")
-    g_interp = 0.25 * (pad[:-2, 1:-1] + pad[2:, 1:-1] + pad[1:-1, :-2] + pad[1:-1, 2:])
+    g_interp = np.float32(0.25) * (pad[:-2, 1:-1] + pad[2:, 1:-1] + pad[1:-1, :-2] + pad[1:-1, 2:])
     out = f.copy()
     out[r_yx[0] :: 2, r_yx[1] :: 2] = g_interp[r_yx[0] :: 2, r_yx[1] :: 2]
     out[b_yx[0] :: 2, b_yx[1] :: 2] = g_interp[b_yx[0] :: 2, b_yx[1] :: 2]
+    return out
+
+
+def _extract_green_1x_batch(raw_batch: np.ndarray, is_color: bool, bayer_pattern: str) -> np.ndarray:
+    """Return batch of 1x Bayer-neutral Green (or Mono) patches in float32."""
+    f = np.asarray(raw_batch, dtype=np.float32)
+    if not is_color:
+        return f
+    slices = bayer_channel_slices(bayer_pattern)
+    r_yx = slices["R"]
+    b_yx = slices["B"]
+    pad = np.pad(f, ((0, 0), (1, 1), (1, 1)), mode="edge")
+    g_interp = np.float32(0.25) * (pad[:, :-2, 1:-1] + pad[:, 2:, 1:-1] + pad[:, 1:-1, :-2] + pad[:, 1:-1, 2:])
+    out = f.copy()
+    out[:, r_yx[0] :: 2, r_yx[1] :: 2] = g_interp[:, r_yx[0] :: 2, r_yx[1] :: 2]
+    out[:, b_yx[0] :: 2, b_yx[1] :: 2] = g_interp[:, b_yx[0] :: 2, b_yx[1] :: 2]
     return out
 
 
@@ -432,13 +450,15 @@ def _align_lunar_surface(
 
     report(8, f"月面配准：选定第 #{k_ref + 1} 帧为参考帧，精确锁定全画幅漂移...")
 
-    def _to_b2(arr: np.ndarray) -> np.ndarray:
-        f = arr.astype(np.float64)
-        eh, ew = (f.shape[0] // 2) * 2, (f.shape[1] // 2) * 2
-        return 0.25 * (f[0:eh:2, 0:ew:2] + f[0:eh:2, 1:ew:2] + f[1:eh:2, 0:ew:2] + f[1:eh:2, 1:ew:2])
+    bin_f = 2 if max(ch, cw) <= 2048 else 4
 
-    ref_b2 = _to_b2(dataset.crops[k_ref])
-    bh2, bw2 = ref_b2.shape
+    def _to_bin(arr: np.ndarray) -> np.ndarray:
+        eh, ew = (arr.shape[0] // bin_f) * bin_f, (arr.shape[1] // bin_f) * bin_f
+        f = np.asarray(arr[:eh, :ew], dtype=np.float32)
+        return f.reshape(eh // bin_f, bin_f, ew // bin_f, bin_f).mean(axis=(1, 3))
+
+    ref_b = _to_bin(dataset.crops[k_ref])
+    bh_b, bw_b = ref_b.shape
     shifts_xy = dataset.centroids.copy()
     dx_crop = np.zeros(n, dtype=np.float64)
     dy_crop = np.zeros(n, dtype=np.float64)
@@ -446,6 +466,7 @@ def _align_lunar_surface(
 
     ref_cx_c = dataset.centroids[k_ref, 0] - dataset.origins[k_ref, 0]
     ref_cy_c = dataset.centroids[k_ref, 1] - dataset.origins[k_ref, 1]
+    step_global = max(1, len(inc_idx) // 10)
 
     for j, k in enumerate(inc_idx):
         if cancel_flag and cancel_flag():
@@ -460,23 +481,23 @@ def _align_lunar_surface(
 
         dx_0 = (dataset.centroids[k, 0] - dataset.origins[k, 0]) - ref_cx_c
         dy_0 = (dataset.centroids[k, 1] - dataset.origins[k, 1]) - ref_cy_c
-        ix = int(round(dx_0 / 2.0))
-        iy = int(round(dy_0 / 2.0))
+        ix = int(round(dx_0 / bin_f))
+        iy = int(round(dy_0 / bin_f))
 
-        # Mutual overlap rectangle in b2 coordinates:
+        # Mutual overlap rectangle in binned coordinates:
         # mov(my, mx) aligns with ref(my - iy, mx - ix)
         rx0 = max(0, -ix)
-        rx1 = min(bw2, bw2 - ix)
+        rx1 = min(bw_b, bw_b - ix)
         ry0 = max(0, -iy)
-        ry1 = min(bh2, bh2 - iy)
-        mov_b2 = _to_b2(dataset.crops[k])
+        ry1 = min(bh_b, bh_b - iy)
+        mov_b = _to_bin(dataset.crops[k])
 
         if rx1 - rx0 >= 24 and ry1 - ry0 >= 24:
-            ref_ov = ref_b2[ry0:ry1, rx0:rx1]
-            mov_ov = mov_b2[ry0 + iy : ry1 + iy, rx0 + ix : rx1 + ix]
+            ref_ov = ref_b[ry0:ry1, rx0:rx1]
+            mov_ov = mov_b[ry0 + iy : ry1 + iy, rx0 + ix : rx1 + ix]
             rx_s, ry_s = _phase_corr_2d(ref_ov, mov_ov)
-            dx_crop[k] = (ix + rx_s) * 2.0
-            dy_crop[k] = (iy + ry_s) * 2.0
+            dx_crop[k] = (ix + rx_s) * bin_f
+            dy_crop[k] = (iy + ry_s) * bin_f
             m_ref = max(float(np.mean(ref_ov)), 1e-6)
             alphas[k] = float(np.clip(float(np.mean(mov_ov)) / m_ref, 0.35, 2.5))
         else:
@@ -486,26 +507,33 @@ def _align_lunar_surface(
         shifts_xy[k, 0] = dataset.origins[k, 0] + cw / 2.0 + dx_crop[k]
         shifts_xy[k, 1] = dataset.origins[k, 1] + ch / 2.0 + dy_crop[k]
 
+        if (j + 1) % step_global == 0 or (j + 1) == len(inc_idx):
+            report(8 + int(18 * (j + 1) / max(len(inc_idx), 1)), f"月面配准：全局漂移锁定 {j + 1}/{len(inc_idx)} 帧...")
+
     # Normalize alphas median to 1.0
     med_al = max(float(np.median(alphas[inc_idx])), 1e-3)
     alphas /= med_al
 
     # 2. Build crisp 1x Green/Mono reference surface from k_ref (avoids unaligned seeing blur in template)
     report(28, "准备 1× 参考月面图并分布 AP 控制点...")
-    ref_1x = _extract_green_1x(dataset.crops[k_ref], is_color, bayer_pattern) / max(float(alphas[k_ref]), 1e-3)
+    ref_1x = _extract_green_1x(dataset.crops[k_ref], is_color, bayer_pattern) / np.float32(max(float(alphas[k_ref]), 1e-3))
 
-    # 3. Auto AP grid sizing and placement
+    # 3. Auto AP sizing and noise-robust sky-excluding texture placement
     min_dim = min(ch, cw)
     if ap_size <= 0:
         if min_dim <= 640:
             ap_sz = 64
         elif min_dim <= 1200:
             ap_sz = 96
-        else:
+        elif min_dim <= 2000:
             ap_sz = 128
+        elif min_dim <= 3000:
+            ap_sz = 192
+        else:
+            ap_sz = 256
     else:
         ap_sz = int(ap_size)
-    ap_sz = max(32, min((ap_sz // 2) * 2, ((min_dim - 8) // 2) * 2))
+    ap_sz = min((min_dim // 2) * 2, max(32, min((ap_sz // 2) * 2, ((min_dim - 8) // 2) * 2)))
     half = ap_sz // 2
     step = max(16, (ap_sz // 4) * 2)
 
@@ -516,103 +544,120 @@ def _align_lunar_surface(
     if not ys_ap or ys_ap[-1] < ch - half:
         ys_ap.append(ch - half)
 
-    gy_ref = np.gradient(ref_1x, axis=0)
-    gx_ref = np.gradient(ref_1x, axis=1)
-    gmag_ref = np.hypot(gx_ref, gy_ref)
+    def _smooth_binomial5(img: np.ndarray) -> np.ndarray:
+        px = np.pad(img, ((0, 0), (2, 2)), mode="edge")
+        tmp = (px[:, :-4] + np.float32(4.0) * px[:, 1:-3] + np.float32(6.0) * px[:, 2:-2] + np.float32(4.0) * px[:, 3:-1] + px[:, 4:]) * np.float32(1.0 / 16.0)
+        py = np.pad(tmp, ((2, 2), (0, 0)), mode="edge")
+        return (py[:-4, :] + np.float32(4.0) * py[1:-3, :] + np.float32(6.0) * py[2:-2, :] + np.float32(4.0) * py[3:-1, :] + py[4:, :]) * np.float32(1.0 / 16.0)
+
+    ref_sm = _smooth_binomial5(_smooth_binomial5(ref_1x))
+    gy_sm, gx_sm = np.gradient(ref_sm)
+    gmag_sm = np.hypot(gx_sm, gy_sm)
+
+    # Estimate sensor noise floor directly on ref_1x[::2, ::2] via 2D Laplacian MAD
+    s_sub = ref_1x[::2, ::2].astype(np.float64)
+    if s_sub.shape[0] >= 4 and s_sub.shape[1] >= 4:
+        lap = 4.0 * s_sub[1:-1, 1:-1] - s_sub[:-2, 1:-1] - s_sub[2:, 1:-1] - s_sub[1:-1, :-2] - s_sub[1:-1, 2:]
+        sigma_n = 1.4826 * float(np.median(np.abs(lap))) / math.sqrt(20.0)
+        noise_grad = 0.14 * sigma_n
+    else:
+        noise_grad = 0.0
 
     ap_coords = []
     tex_scores = []
+    sky_patches = []
+    stat_stride = max(1, max(ch, cw) // 512)
+    surface_sample = ref_1x[::stat_stride, ::stat_stride]
+    border = np.concatenate((surface_sample[0], surface_sample[-1], surface_sample[:, 0], surface_sample[:, -1]))
+    sky_level = float(np.median(border))
+    sky_sigma = 1.4826 * float(np.median(np.abs(border - sky_level)))
+    bright = float(np.percentile(surface_sample, 98))
+    contrast = bright - sky_level
+    sky_in_view = sky_level < 0.45 * bright and contrast > max(12 * sky_sigma, 1e-9)
+    sky_upper = sky_level + max(5 * sky_sigma, 0.025 * contrast)
     for ay in ys_ap:
         for ax in xs_ap:
             patch_t = ref_1x[ay - half : ay + half, ax - half : ax + half]
-            if float(np.max(patch_t)) <= 1e-12:
-                continue
-            g_sub = gmag_ref[ay - half + 2 : ay + half - 2, ax - half + 2 : ax + half - 2]
+            g_sub = gmag_sm[ay - half + 2 : ay + half - 2, ax - half + 2 : ax + half - 2]
             ap_coords.append((float(ax), float(ay)))
-            tex_scores.append(float(np.sqrt(np.mean(g_sub * g_sub))))
-
-    if not ap_coords:
-        ap_coords = [(cw / 2.0, ch / 2.0)]
-        tex_scores = [1.0]
+            tex_scores.append(float(np.sqrt(np.mean(g_sub * g_sub))) if g_sub.size else 0.0)
+            sky_patches.append(bool(sky_in_view and np.max(patch_t) <= sky_upper))
 
     ap_centers = np.array(ap_coords, dtype=np.float64)  # (M, 2)
     tex_arr = np.array(tex_scores, dtype=np.float64)
+    is_sky = np.array(sky_patches, dtype=bool)
     pos_tex = tex_arr[tex_arr > 0.0]
-    med_tex = float(np.median(pos_tex)) if pos_tex.size > 0 else 0.0
-    has_texture = tex_arr >= max(0.15 * med_tex, 1e-9)
-    if not np.any(has_texture):
-        has_texture[int(np.argmax(tex_arr))] = True
+    if pos_tex.size > 0:
+        k_top = max(3, min(pos_tex.size, int(math.ceil(0.02 * len(tex_arr)))))
+        top_tex = float(np.mean(np.sort(pos_tex)[-k_top:]))
+    else:
+        top_tex = 0.0
+    tex_thresh = max(0.06 * top_tex, 3.0 * noise_grad, 1e-9)
+    has_texture = (tex_arr >= tex_thresh) & ~is_sky
+    if not np.any(has_texture) and np.any((tex_arr > 0) & ~is_sky):
+        # A faint feature can still carry a displacement estimate when the whole field is low contrast.
+        has_texture[int(np.argmax(np.where(is_sky, -1.0, tex_arr)))] = True
+
+    # Unsmoothed float32 gradients for accurate subpixel LK alignment
+    gy_ref, gx_ref = np.gradient(ref_1x)
 
     M = len(ap_centers)
     n_tex = int(np.sum(has_texture))
     report(36, f"布置 {M} 个 AP 区块 ({ap_sz}×{ap_sz} px，高纹理 {n_tex} 个)，评估各区域局部锐度...")
 
-    # 4. Precompute per-frame Green/Mono maps and integral images for ultra-fast local AP sharpness
+    # 4. Precompute integral images directly from Bayer G1/G2 (or Mono) for ultra-fast local AP sharpness
     # (ap_valid shape: (M, N))
     ap_shifts = np.zeros((M, n, 2), dtype=np.float64)
     ap_quality = np.zeros((M, n), dtype=np.float64)
     ap_valid = np.zeros((M, n), dtype=bool)
+    fit_valid = np.zeros((M, n), dtype=bool)
 
     kx_all = ap_centers[:, 0:1] + dx_crop[None, :]  # (M, N)
     ky_all = ap_centers[:, 1:2] + dy_crop[None, :]  # (M, N)
     for k in inc_idx:
+        # The local tracker needs a complete window. Drizzle can project the observed part of a window.
         ap_valid[:, k] = (
+            (kx_all[:, k] > -half) & (kx_all[:, k] < cw + half)
+            & (ky_all[:, k] > -half) & (ky_all[:, k] < ch + half)
+        )
+        fit_valid[:, k] = (
             (kx_all[:, k] >= half + 4)
             & (kx_all[:, k] <= cw - half - 4)
             & (ky_all[:, k] >= half + 4)
             & (ky_all[:, k] <= ch - half - 4)
         )
 
-    # Pre-cache 1x Green/Mono float32 planes for included frames if reasonable (< 500 MB), else compute on demand
-    cache_limit_frames = max(1, int(500_000_000 // max(ch * cw * 4, 1)))
-    use_cache = len(inc_idx) <= cache_limit_frames
-    g1x_cache: dict[int, np.ndarray] = {}
-
     if is_color:
         slices = bayer_channel_slices(bayer_pattern)
         g1_sy, g1_sx = slices["G1"]
         g2_sy, g2_sx = slices["G2"]
 
-    def _get_g1x(k_idx: int) -> np.ndarray:
-        if k_idx in g1x_cache:
-            return g1x_cache[k_idx]
-        arr = _extract_green_1x(dataset.crops[k_idx], is_color, bayer_pattern)
-        if use_cache:
-            g1x_cache[k_idx] = arr.astype(np.float32)
-        return arr
-
+    quality_bin = 2 if is_color else 1
+    quality_size = ap_sz // quality_bin
+    step_q = max(1, len(inc_idx) // 10)
     # Integral image per frame k for O(1) local AP sharpness across all M APs
     for idx_j, k in enumerate(inc_idx):
         if cancel_flag and cancel_flag():
             raise InterruptedError("已取消")
-        g1x = _get_g1x(int(k)).astype(np.float64)
-        # Bayer-safe gradient energy at 2x subgrid (or full grid gradient for Mono)
+        raw_k = dataset.crops[k]
+        # Bayer-safe gradient energy at 2x subgrid (directly on native G1/G2 sites) or full grid for Mono
         if is_color:
-            g1 = g1x[g1_sy::2, g1_sx::2]
-            g2 = g1x[g2_sy::2, g2_sx::2]
+            g1 = raw_k[g1_sy::2, g1_sx::2].astype(np.float32)
+            g2 = raw_k[g2_sy::2, g2_sx::2].astype(np.float32)
             gh, gw = min(g1.shape[0], g2.shape[0]), min(g1.shape[1], g2.shape[1])
             g1, g2 = g1[:gh, :gw], g2[:gh, :gw]
             if slices["G1"] == (0, 1):
                 diff = (g1[:-1, :-1] - g2[:-1, 1:]) ** 2 + (g1[1:, :-1] - g2[:-1, :-1]) ** 2 + (g1[:-1, :-1] - g2[:-1, :-1]) ** 2
             else:
                 diff = (g1[:-1, 1:] - g2[:-1, :-1]) ** 2 + (g1[1:, :-1] - g2[:-1, :-1]) ** 2 + (g1[:-1, :-1] - g2[:-1, :-1]) ** 2
-            lum_e = np.pad(diff, ((0, 1), (0, 1)), mode="edge")
-            lum_s = g1 + g2
+            lum_e = np.pad(diff.astype(np.float64), ((0, 1), (0, 1)), mode="edge")
+            lum_s = (g1 + g2).astype(np.float64)
             sat_e = np.zeros((gh + 1, gw + 1), dtype=np.float64)
             sat_s = np.zeros((gh + 1, gw + 1), dtype=np.float64)
             sat_e[1:, 1:] = np.cumsum(np.cumsum(lum_e, axis=0), axis=1)
             sat_s[1:, 1:] = np.cumsum(np.cumsum(lum_s, axis=0), axis=1)
-            vis_m = np.where(ap_valid[:, k])[0]
-            if vis_m.size > 0:
-                y0_2 = np.clip((np.rint(ky_all[vis_m, k] - half).astype(np.int32)) // 2, 0, gh - 2)
-                x0_2 = np.clip((np.rint(kx_all[vis_m, k] - half).astype(np.int32)) // 2, 0, gw - 2)
-                h2 = max(4, ap_sz // 2)
-                y1_2 = np.clip(y0_2 + h2, y0_2 + 2, gh)
-                x1_2 = np.clip(x0_2 + h2, x0_2 + 2, gw)
-                e_sum = sat_e[y1_2, x1_2] - sat_e[y0_2, x1_2] - sat_e[y1_2, x0_2] + sat_e[y0_2, x0_2]
-                s_sum = sat_s[y1_2, x1_2] - sat_s[y0_2, x1_2] - sat_s[y1_2, x0_2] + sat_s[y0_2, x0_2]
-                ap_quality[vis_m, k] = np.sqrt(np.maximum(e_sum, 0.0)) / np.maximum(s_sum, 1e-6 * dataset.raw_max) * 1e3
         else:
+            g1x = raw_k.astype(np.float32)
             gx_k = g1x[:, 2:] - g1x[:, :-2]
             gy_k = g1x[2:, :] - g1x[:-2, :]
             e_map = np.zeros((ch, cw), dtype=np.float64)
@@ -620,210 +665,231 @@ def _align_lunar_surface(
             sat_e = np.zeros((ch + 1, cw + 1), dtype=np.float64)
             sat_s = np.zeros((ch + 1, cw + 1), dtype=np.float64)
             sat_e[1:, 1:] = np.cumsum(np.cumsum(e_map, axis=0), axis=1)
-            sat_s[1:, 1:] = np.cumsum(np.cumsum(np.maximum(g1x, 0.0), axis=0), axis=1)
-            vis_m = np.where(ap_valid[:, k])[0]
-            if vis_m.size > 0:
-                y0_1 = np.clip(np.rint(ky_all[vis_m, k] - half).astype(np.int32), 0, ch - ap_sz)
-                x0_1 = np.clip(np.rint(kx_all[vis_m, k] - half).astype(np.int32), 0, cw - ap_sz)
-                y1_1 = y0_1 + ap_sz
-                x1_1 = x0_1 + ap_sz
-                e_sum = sat_e[y1_1, x1_1] - sat_e[y0_1, x1_1] - sat_e[y1_1, x0_1] + sat_e[y0_1, x0_1]
-                s_sum = sat_s[y1_1, x1_1] - sat_s[y0_1, x1_1] - sat_s[y1_1, x0_1] + sat_s[y0_1, x0_1]
-                ap_quality[vis_m, k] = np.sqrt(np.maximum(e_sum, 0.0)) / np.maximum(s_sum, 1e-6 * dataset.raw_max) * 1e3
+            sat_s[1:, 1:] = np.cumsum(np.cumsum(np.maximum(g1x, 0.0), axis=0, dtype=np.float64), axis=1)
 
-    # 5. Per-AP batched local Gauss-Newton seeing alignment for textured APs
+        vis_m = np.where(ap_valid[:, k])[0]
+        if vis_m.size > 0:
+            y_start = np.rint(ky_all[vis_m, k] - half).astype(np.int32) // quality_bin
+            x_start = np.rint(kx_all[vis_m, k] - half).astype(np.int32) // quality_bin
+            y0 = np.clip(y_start, 0, sat_e.shape[0] - 1)
+            x0 = np.clip(x_start, 0, sat_e.shape[1] - 1)
+            y1 = np.clip(y_start + quality_size, 0, sat_e.shape[0] - 1)
+            x1 = np.clip(x_start + quality_size, 0, sat_e.shape[1] - 1)
+            e_sum = sat_e[y1, x1] - sat_e[y0, x1] - sat_e[y1, x0] + sat_e[y0, x0]
+            s_sum = sat_s[y1, x1] - sat_s[y0, x1] - sat_s[y1, x0] + sat_s[y0, x0]
+            area_fraction = ((y1 - y0) * (x1 - x0)) / (quality_size * quality_size)
+            ap_quality[vis_m, k] = np.sqrt(np.maximum(e_sum, 0.0) * area_fraction) / np.maximum(s_sum, 1e-6 * dataset.raw_max) * 1e3
+
+        if (idx_j + 1) % step_q == 0 or (idx_j + 1) == len(inc_idx):
+            report(36 + int(14 * (idx_j + 1) / max(len(inc_idx), 1)), f"月面配准：评估各 AP 局部锐度 {idx_j + 1}/{len(inc_idx)} 帧...")
+
+    # 5. Per-AP batched Contiguous-Slice Inverse-Compositional LK for textured APs
     report(52, f"逐块执行局部视宁度畸变拟合 ({n_tex} 个纹理 AP)...")
-    yy_ap, xx_ap = np.mgrid[0:ap_sz, 0:ap_sz].astype(np.float64)
-    w_ap = np.outer(np.hanning(ap_sz), np.hanning(ap_sz))
-    # Crop inner 4px border to guarantee safe sampling
-    w_ap[:3, :] = 0.0
-    w_ap[-3:, :] = 0.0
-    w_ap[:, :3] = 0.0
-    w_ap[:, -3:] = 0.0
-    w_flat = w_ap.ravel()
+    ap_c = ap_sz // 2
+    pad_c = 4 if ap_c >= 16 else 3
+    H_c = ap_c - 2 * pad_c
+    use_stage1 = H_c >= 6
+    if use_stage1:
+        w_c = np.outer(np.hanning(H_c), np.hanning(H_c)).astype(np.float32)
+        wc_flat = w_c.ravel()
+        ones_c = np.ones(H_c * H_c, dtype=np.float32)
+
+    pad = min(7, max(0, (ap_sz - 4) // 2))
+    H = ap_sz - 2 * pad
+    w_in = np.outer(np.hanning(H), np.hanning(H)).astype(np.float32)
+    w_in_flat = w_in.ravel()
+    sum_w_in = max(float(np.sum(w_in_flat, dtype=np.float64)), 1e-9)
+    ones_in = np.ones(H * H, dtype=np.float32)
 
     tex_indices = np.where(has_texture)[0]
+    rep_step = max(1, min(10, n_tex // 30)) if n_tex > 0 else 1
+
     for tj, m in enumerate(tex_indices):
         if cancel_flag and cancel_flag():
             raise InterruptedError("已取消")
-        vis_k = np.where(ap_valid[m])[0]
+        vis_k = np.where(fit_valid[m])[0]
         if vis_k.size < 2:
             continue
 
         ax, ay = float(ap_centers[m, 0]), float(ap_centers[m, 1])
         ax0, ay0 = int(round(ax - half)), int(round(ay - half))
-        T = ref_1x[ay0 : ay0 + ap_sz, ax0 : ax0 + ap_sz]
-        gTy = gy_ref[ay0 : ay0 + ap_sz, ax0 : ax0 + ap_sz]
-        gTx = gx_ref[ay0 : ay0 + ap_sz, ax0 : ax0 + ap_sz]
+        T = np.asarray(ref_1x[ay0 : ay0 + ap_sz, ax0 : ax0 + ap_sz], dtype=np.float32)
+        gTy = np.asarray(gy_ref[ay0 : ay0 + ap_sz, ax0 : ax0 + ap_sz], dtype=np.float32)
+        gTx = np.asarray(gx_ref[ay0 : ay0 + ap_sz, ax0 : ax0 + ap_sz], dtype=np.float32)
+
+        if use_stage1:
+            T_c = np.float32(0.25) * (T[0::2, 0::2] + T[0::2, 1::2] + T[1::2, 0::2] + T[1::2, 1::2])
+            gTy_c, gTx_c = np.gradient(T_c)
+            T_c_in = np.ascontiguousarray(T_c[pad_c : ap_c - pad_c, pad_c : ap_c - pad_c])
+            gTx_c_in = gTx_c[pad_c : ap_c - pad_c, pad_c : ap_c - pad_c]
+            gTy_c_in = gTy_c[pad_c : ap_c - pad_c, pad_c : ap_c - pad_c]
+            J_raw_c = np.stack([-gTx_c_in.ravel(), -gTy_c_in.ravel(), ones_c], axis=0)
+            J_w_c = J_raw_c * wc_flat[None, :]
+            H_c_mat = (J_w_c @ J_raw_c.T).astype(np.float64) + np.diag([1e-6, 1e-6, 1e-6])
+            H_inv_J_c_T = np.ascontiguousarray(np.linalg.solve(H_c_mat, J_w_c.astype(np.float64)).astype(np.float32).T)
+
+        T_in = np.ascontiguousarray(T[pad : ap_sz - pad, pad : ap_sz - pad])
+        gTx_in = gTx[pad : ap_sz - pad, pad : ap_sz - pad]
+        gTy_in = gTy[pad : ap_sz - pad, pad : ap_sz - pad]
+        J_raw = np.stack([-gTx_in.ravel(), -gTy_in.ravel(), ones_in], axis=0)
+        J_w = J_raw * w_in_flat[None, :]
+        H_mat = (J_w @ J_raw.T).astype(np.float64) + np.diag([1e-6, 1e-6, 1e-6])
+        H_inv_J_T = np.ascontiguousarray(np.linalg.solve(H_mat, J_w.astype(np.float64)).astype(np.float32).T)
+
+        T_in_flat = T_in.ravel()
+        tf_mean = float(np.sum(w_in_flat * T_in_flat, dtype=np.float64)) / sum_w_in
+        dp_t = T_in_flat.astype(np.float64) - tf_mean
+        dp_t_ss = max(float(np.sum(w_in_flat * dp_t * dp_t)), 1e-12)
 
         V = len(vis_k)
-        # Integer origin (even-aligned) + fractional initial alignment offset inside ap_sz patch
-        px0 = np.clip((np.rint(kx_all[m, vis_k] - half).astype(np.int32) // 2) * 2, 0, cw - ap_sz)
-        py0 = np.clip((np.rint(ky_all[m, vis_k] - half).astype(np.int32) // 2) * 2, 0, ch - ap_sz)
-        sub_x0 = (kx_all[m, vis_k] - half) - px0  # initial global fractional offset
-        sub_y0 = (ky_all[m, vis_k] - half) - py0
+        px0_all = np.clip((np.rint(kx_all[m, vis_k] - half).astype(np.int32) // 2) * 2, 0, cw - ap_sz)
+        py0_all = np.clip((np.rint(ky_all[m, vis_k] - half).astype(np.int32) // 2) * 2, 0, ch - ap_sz)
+        sub_x0_all = ((kx_all[m, vis_k] - half) - px0_all).astype(np.float32)
+        sub_y0_all = ((ky_all[m, vis_k] - half) - py0_all).astype(np.float32)
 
-        # Extract normalized 1x Green/Mono patches (V, ap_sz, ap_sz)
-        obs = np.empty((V, ap_sz, ap_sz), dtype=np.float64)
-        for vi, k_idx in enumerate(vis_k):
-            g1x = _get_g1x(int(k_idx)).astype(np.float64)
-            obs[vi] = g1x[py0[vi] : py0[vi] + ap_sz, px0[vi] : px0[vi] + ap_sz] / max(float(alphas[k_idx]), 1e-3)
+        dx_loc_all = np.zeros(V, dtype=np.float64)
+        dy_loc_all = np.zeros(V, dtype=np.float64)
+        good_all = np.zeros(V, dtype=bool)
+        chunk_sz = 64 if V > 128 else V
 
-        # Coarse-to-fine Gauss-Newton [dx_loc, dy_loc, dbias]:
-        # Stage 1: 2x2-binned coarse alignment (wide ~4 px capture radius)
-        dx_loc = np.zeros(V, dtype=np.float64)
-        dy_loc = np.zeros(V, dtype=np.float64)
+        for c0 in range(0, V, chunk_sz):
+            c1 = min(V, c0 + chunk_sz)
+            B = c1 - c0
+            ch_vis = vis_k[c0:c1]
+            px0 = px0_all[c0:c1]
+            py0 = py0_all[c0:c1]
+            sub_x0 = sub_x0_all[c0:c1]
+            sub_y0 = sub_y0_all[c0:c1]
 
-        T_c = 0.25 * (T[0::2, 0::2] + T[0::2, 1::2] + T[1::2, 0::2] + T[1::2, 1::2])
-        obs_c = 0.25 * (obs[:, 0::2, 0::2] + obs[:, 0::2, 1::2] + obs[:, 1::2, 0::2] + obs[:, 1::2, 1::2])
-        gTy_c, gTx_c = np.gradient(T_c)
-        ap_c = ap_sz // 2
-        yy_c, xx_c = np.mgrid[0:ap_c, 0:ap_c].astype(np.float64)
-        w_c = np.outer(np.hanning(ap_c), np.hanning(ap_c))
-        w_c[:2, :] = 0.0
-        w_c[-2:, :] = 0.0
-        w_c[:, :2] = 0.0
-        w_c[:, -2:] = 0.0
-        wc_flat = w_c.ravel()
-        dx_c = np.zeros(V, dtype=np.float64)
-        dy_c = np.zeros(V, dtype=np.float64)
-        db_c = np.zeros(V, dtype=np.float64)
-        sub_xc = sub_x0 * 0.5
-        sub_yc = sub_y0 * 0.5
-        sum_wc = float(np.sum(wc_flat))
+            raw_b = np.empty((B, ap_sz, ap_sz), dtype=np.float32)
+            for vi, k_idx in enumerate(ch_vis):
+                raw_b[vi] = dataset.crops[int(k_idx), py0[vi] : py0[vi] + ap_sz, px0[vi] : px0[vi] + ap_sz]
+            obs = _extract_green_1x_batch(raw_b, is_color, bayer_pattern)
+            inv_al = (1.0 / np.maximum(alphas[ch_vis], 1e-3)).astype(np.float32)
+            obs *= inv_al[:, None, None]
 
-        for _ in range(3):
-            xr_c = np.clip(xx_c[None, :, :] - sub_xc[:, None, None] - dx_c[:, None, None], 0.0, ap_c - 1.001)
-            yr_c = np.clip(yy_c[None, :, :] - sub_yc[:, None, None] - dy_c[:, None, None], 0.0, ap_c - 1.001)
-            y0_c = np.floor(yr_c).astype(np.int32)
-            x0_c = np.floor(xr_c).astype(np.int32)
-            wy_c = yr_c - y0_c
-            wx_c = xr_c - x0_c
+            # Stage 1: 2x2-binned coarse IC-LK (wide capture radius)
+            dx_c = np.zeros(B, dtype=np.float32)
+            dy_c = np.zeros(B, dtype=np.float32)
+            db_c = np.zeros(B, dtype=np.float32)
+            if use_stage1:
+                obs_c = np.float32(0.25) * (obs[:, 0::2, 0::2] + obs[:, 0::2, 1::2] + obs[:, 1::2, 0::2] + obs[:, 1::2, 1::2])
+                sub_xc = sub_x0 * np.float32(0.5)
+                sub_yc = sub_y0 * np.float32(0.5)
+                res_c = np.empty((B, H_c, H_c), dtype=np.float32)
+                lim_c_lo = -float(pad_c) + 1e-3
+                lim_c_hi = float(pad_c) - 1.001
 
-            def _samp_c(img2d: np.ndarray) -> np.ndarray:
-                return (
-                    (1.0 - wy_c) * (1.0 - wx_c) * img2d[y0_c, x0_c]
-                    + (1.0 - wy_c) * wx_c * img2d[y0_c, x0_c + 1]
-                    + wy_c * (1.0 - wx_c) * img2d[y0_c + 1, x0_c]
-                    + wy_c * wx_c * img2d[y0_c + 1, x0_c + 1]
+                for _ in range(3):
+                    for b in range(B):
+                        sx = min(lim_c_hi, max(lim_c_lo, float(sub_xc[b] + dx_c[b])))
+                        sy = min(lim_c_hi, max(lim_c_lo, float(sub_yc[b] + dy_c[b])))
+                        fl_x = math.floor(sx)
+                        fl_y = math.floor(sy)
+                        ix = pad_c + int(fl_x)
+                        iy = pad_c + int(fl_y)
+                        wx = np.float32(sx - fl_x)
+                        wy = np.float32(sy - fl_y)
+                        omx = np.float32(1.0) - wx
+                        omy = np.float32(1.0) - wy
+                        ob = obs_c[b]
+                        res_c[b] = (
+                            (omy * omx) * ob[iy : iy + H_c, ix : ix + H_c]
+                            + (omy * wx) * ob[iy : iy + H_c, ix + 1 : ix + 1 + H_c]
+                            + (wy * omx) * ob[iy + 1 : iy + 1 + H_c, ix : ix + H_c]
+                            + (wy * wx) * ob[iy + 1 : iy + 1 + H_c, ix + 1 : ix + 1 + H_c]
+                        )
+                    res_c -= T_c_in[None, :, :]
+                    res_c -= db_c[:, None, None]
+                    del_c = res_c.reshape(B, -1) @ H_inv_J_c_T
+                    ddxc = np.clip(del_c[:, 0], -0.8, 0.8)
+                    ddyc = np.clip(del_c[:, 1], -0.8, 0.8)
+                    dx_c = np.clip(dx_c + ddxc, np.float32(-2.0), np.float32(2.0))
+                    dy_c = np.clip(dy_c + ddyc, np.float32(-2.0), np.float32(2.0))
+                    db_c += del_c[:, 2]
+                    if max(float(np.max(np.abs(ddxc))), float(np.max(np.abs(ddyc)))) < 5e-3:
+                        break
+
+            dx_loc = dx_c * np.float32(2.0)
+            dy_loc = dy_c * np.float32(2.0)
+            dbias = db_c
+
+            # Stage 2: Full 1x subpixel IC-LK refinement
+            res = np.empty((B, H, H), dtype=np.float32)
+            lim_lo = -float(pad) + 1e-3
+            lim_hi = float(pad) - 1.001
+            for _ in range(4):
+                for b in range(B):
+                    sx = min(lim_hi, max(lim_lo, float(sub_x0[b] + dx_loc[b])))
+                    sy = min(lim_hi, max(lim_lo, float(sub_y0[b] + dy_loc[b])))
+                    fl_x = math.floor(sx)
+                    fl_y = math.floor(sy)
+                    ix = pad + int(fl_x)
+                    iy = pad + int(fl_y)
+                    wx = np.float32(sx - fl_x)
+                    wy = np.float32(sy - fl_y)
+                    omx = np.float32(1.0) - wx
+                    omy = np.float32(1.0) - wy
+                    ob = obs[b]
+                    res[b] = (
+                        (omy * omx) * ob[iy : iy + H, ix : ix + H]
+                        + (omy * wx) * ob[iy : iy + H, ix + 1 : ix + 1 + H]
+                        + (wy * omx) * ob[iy + 1 : iy + 1 + H, ix : ix + H]
+                        + (wy * wx) * ob[iy + 1 : iy + 1 + H, ix + 1 : ix + 1 + H]
+                    )
+                res -= T_in[None, :, :]
+                res -= dbias[:, None, None]
+                delta = res.reshape(B, -1) @ H_inv_J_T
+                ddx = np.clip(delta[:, 0], -0.9, 0.9)
+                ddy = np.clip(delta[:, 1], -0.9, 0.9)
+                dx_loc = np.clip(dx_loc + ddx, np.float32(-4.0), np.float32(4.0))
+                dy_loc = np.clip(dy_loc + ddy, np.float32(-4.0), np.float32(4.0))
+                dbias += delta[:, 2]
+                if max(float(np.max(np.abs(ddx))), float(np.max(np.abs(ddy)))) < 2e-3:
+                    break
+
+            # Validate correlation against template (re-sample warped obs at converged shifts)
+            for b in range(B):
+                sx = min(lim_hi, max(lim_lo, float(sub_x0[b] + dx_loc[b])))
+                sy = min(lim_hi, max(lim_lo, float(sub_y0[b] + dy_loc[b])))
+                fl_x = math.floor(sx)
+                fl_y = math.floor(sy)
+                ix = pad + int(fl_x)
+                iy = pad + int(fl_y)
+                wx = np.float32(sx - fl_x)
+                wy = np.float32(sy - fl_y)
+                omx = np.float32(1.0) - wx
+                omy = np.float32(1.0) - wy
+                ob = obs[b]
+                res[b] = (
+                    (omy * omx) * ob[iy : iy + H, ix : ix + H]
+                    + (omy * wx) * ob[iy : iy + H, ix + 1 : ix + 1 + H]
+                    + (wy * omx) * ob[iy + 1 : iy + 1 + H, ix : ix + H]
+                    + (wy * wx) * ob[iy + 1 : iy + 1 + H, ix + 1 : ix + 1 + H]
                 )
-
-            pred_c = _samp_c(T_c)
-            dp_dx_c = -_samp_c(gTx_c)
-            dp_dy_c = -_samp_c(gTy_c)
-            res_c = obs_c - pred_c - db_c[:, None, None]
-            J0_c = dp_dx_c.reshape(V, -1)
-            J1_c = dp_dy_c.reshape(V, -1)
-            rf_c = res_c.reshape(V, -1)
-            wJ0_c = wc_flat[None, :] * J0_c
-            wJ1_c = wc_flat[None, :] * J1_c
-            A_c = np.zeros((V, 3, 3), dtype=np.float64)
-            A_c[:, 0, 0] = np.sum(wJ0_c * J0_c, axis=1) + 1e-6
-            A_c[:, 0, 1] = A_c[:, 1, 0] = np.sum(wJ0_c * J1_c, axis=1)
-            A_c[:, 0, 2] = A_c[:, 2, 0] = np.sum(wJ0_c, axis=1)
-            A_c[:, 1, 1] = np.sum(wJ1_c * J1_c, axis=1) + 1e-6
-            A_c[:, 1, 2] = A_c[:, 2, 1] = np.sum(wJ1_c, axis=1)
-            A_c[:, 2, 2] = sum_wc + 1e-6
-            bv_c = np.stack([np.sum(wJ0_c * rf_c, axis=1), np.sum(wJ1_c * rf_c, axis=1), np.sum(wc_flat[None, :] * rf_c, axis=1)], axis=1)
-            del_c = np.linalg.solve(A_c, bv_c[:, :, None])[:, :, 0]
-            ddxc = np.clip(del_c[:, 0], -0.8, 0.8)
-            ddyc = np.clip(del_c[:, 1], -0.8, 0.8)
-            dx_c = np.clip(dx_c + ddxc, -2.0, 2.0)
-            dy_c = np.clip(dy_c + ddyc, -2.0, 2.0)
-            db_c += del_c[:, 2]
-            if max(float(np.max(np.abs(ddxc))), float(np.max(np.abs(ddyc)))) < 5e-3:
-                break
-
-        dx_loc = dx_c * 2.0
-        dy_loc = dy_c * 2.0
-        dbias = db_c
-
-        # Stage 2: Full 1x subpixel refinement
-        for _ in range(4):
-            xr = np.clip(xx_ap[None, :, :] - sub_x0[:, None, None] - dx_loc[:, None, None], 0.0, ap_sz - 1.001)
-            yr = np.clip(yy_ap[None, :, :] - sub_y0[:, None, None] - dy_loc[:, None, None], 0.0, ap_sz - 1.001)
-
-            y0_r = np.floor(yr).astype(np.int32)
-            x0_r = np.floor(xr).astype(np.int32)
-            wy_r = yr - y0_r
-            wx_r = xr - x0_r
-
-            def _samp(img2d: np.ndarray) -> np.ndarray:
-                return (
-                    (1.0 - wy_r) * (1.0 - wx_r) * img2d[y0_r, x0_r]
-                    + (1.0 - wy_r) * wx_r * img2d[y0_r, x0_r + 1]
-                    + wy_r * (1.0 - wx_r) * img2d[y0_r + 1, x0_r]
-                    + wy_r * wx_r * img2d[y0_r + 1, x0_r + 1]
-                )
-
-            pred = _samp(T)
-            dp_dx = -_samp(gTx)
-            dp_dy = -_samp(gTy)
-
-            res = obs - pred - dbias[:, None, None]
-            J0 = dp_dx.reshape(V, -1)
-            J1 = dp_dy.reshape(V, -1)
-            rf = res.reshape(V, -1)
-
-            wJ0 = w_flat[None, :] * J0
-            wJ1 = w_flat[None, :] * J1
-            sum_w = float(np.sum(w_flat))
-
-            A = np.zeros((V, 3, 3), dtype=np.float64)
-            A[:, 0, 0] = np.sum(wJ0 * J0, axis=1) + 1e-6
-            A[:, 0, 1] = A[:, 1, 0] = np.sum(wJ0 * J1, axis=1)
-            A[:, 0, 2] = A[:, 2, 0] = np.sum(wJ0, axis=1)
-            A[:, 1, 1] = np.sum(wJ1 * J1, axis=1) + 1e-6
-            A[:, 1, 2] = A[:, 2, 1] = np.sum(wJ1, axis=1)
-            A[:, 2, 2] = sum_w + 1e-6
-
-            bv = np.stack([np.sum(wJ0 * rf, axis=1), np.sum(wJ1 * rf, axis=1), np.sum(w_flat[None, :] * rf, axis=1)], axis=1)
-            delta = np.linalg.solve(A, bv[:, :, None])[:, :, 0]
-            ddx = np.clip(delta[:, 0], -0.9, 0.9)
-            ddy = np.clip(delta[:, 1], -0.9, 0.9)
-            dx_loc = np.clip(dx_loc + ddx, -4.0, 4.0)
-            dy_loc = np.clip(dy_loc + ddy, -4.0, 4.0)
-            dbias += delta[:, 2]
-            if max(float(np.max(np.abs(ddx))), float(np.max(np.abs(ddy)))) < 2e-3:
-                break
-
-        # Validate correlation against template (reject wild mismatches)
-        obs_f = obs.reshape(V, -1)
-        xr = np.clip(xx_ap[None, :, :] - sub_x0[:, None, None] - dx_loc[:, None, None], 0.0, ap_sz - 1.001)
-        yr = np.clip(yy_ap[None, :, :] - sub_y0[:, None, None] - dy_loc[:, None, None], 0.0, ap_sz - 1.001)
-        y0_r = np.floor(yr).astype(np.int32)
-        x0_r = np.floor(xr).astype(np.int32)
-        wy_r = yr - y0_r
-        wx_r = xr - x0_r
-        pred_fin = (
-            (1.0 - wy_r) * (1.0 - wx_r) * T[y0_r, x0_r]
-            + (1.0 - wy_r) * wx_r * T[y0_r, x0_r + 1]
-            + wy_r * (1.0 - wx_r) * T[y0_r + 1, x0_r]
-            + wy_r * wx_r * T[y0_r + 1, x0_r + 1]
-        ).reshape(V, -1)
-        w_sum = max(float(np.sum(w_flat)), 1e-9)
-        o_m = np.sum(w_flat[None, :] * obs_f, axis=1, keepdims=True) / w_sum
-        p_m = np.sum(w_flat[None, :] * pred_fin, axis=1, keepdims=True) / w_sum
-        do = obs_f - o_m
-        dp = pred_fin - p_m
-        corr = np.sum(w_flat[None, :] * do * dp, axis=1) / np.sqrt(
-            np.maximum(np.sum(w_flat[None, :] * do * do, axis=1), 1e-12)
-            * np.maximum(np.sum(w_flat[None, :] * dp * dp, axis=1), 1e-12)
-        )
-        good = (corr >= 0.50) & (np.hypot(dx_loc, dy_loc) <= 3.9)
-        dx_loc = np.where(good, dx_loc, 0.0)
-        dy_loc = np.where(good, dy_loc, 0.0)
+            wf = res.reshape(B, -1)
+            wf_mean = np.sum(w_in_flat[None, :] * wf, axis=1, keepdims=True, dtype=np.float64) / sum_w_in
+            do = wf.astype(np.float64) - wf_mean
+            corr = np.sum(w_in_flat[None, :] * do * dp_t[None, :], axis=1) / np.sqrt(
+                np.maximum(np.sum(w_in_flat[None, :] * do * do, axis=1), 1e-12) * dp_t_ss
+            )
+            dx_64 = dx_loc.astype(np.float64)
+            dy_64 = dy_loc.astype(np.float64)
+            good_c = (corr >= 0.50) & (np.hypot(dx_64, dy_64) <= 3.9)
+            dx_loc_all[c0:c1] = np.where(good_c, dx_64, 0.0)
+            dy_loc_all[c0:c1] = np.where(good_c, dy_64, 0.0)
+            good_all[c0:c1] = good_c
 
         # Keep mean AP distortion zeroed across valid frames so global lunar geometry remains rigid
-        if np.any(good):
-            dx_loc -= float(np.mean(dx_loc[good]))
-            dy_loc -= float(np.mean(dy_loc[good]))
+        if np.any(good_all):
+            dx_loc_all -= float(np.mean(dx_loc_all[good_all]))
+            dy_loc_all -= float(np.mean(dy_loc_all[good_all]))
 
-        ap_shifts[m, vis_k, 0] = dx_loc
-        ap_shifts[m, vis_k, 1] = dy_loc
+        ap_shifts[m, vis_k, 0] = dx_loc_all
+        ap_shifts[m, vis_k, 1] = dy_loc_all
 
-        if (tj + 1) % max(1, n_tex // 10) == 0 or (tj + 1) == n_tex:
-            report(52 + int(36 * (tj + 1) / max(n_tex, 1)), f"月面 AP 局部对齐 {tj + 1} / {n_tex}...")
+        if (tj + 1) % rep_step == 0 or (tj + 1) == n_tex:
+            report(52 + int(38 * (tj + 1) / max(n_tex, 1)), f"月面 AP 局部对齐 {tj + 1} / {n_tex}...")
 
     # 6. Interpolate local shifts for smooth / untextured APs from 4 nearest textured APs
     untex_indices = np.where(~has_texture)[0]
@@ -869,13 +935,15 @@ def _align_lunar_surface(
 
     quality_score = 0.65 * per_frame_ap_z + 0.35 * robust_z(dataset.lap_norm)
 
-    # 8. Measure atmospheric RGB dispersion on top textured AP(s) if color
+    # 8. Measure atmospheric RGB dispersion on top textured AP(s) if color (crop BEFORE debayering!)
     rgb_offsets = {0: (0.0, 0.0), 1: (0.0, 0.0), 2: (0.0, 0.0)}
     if is_color and tex_indices.size > 0:
         best_m = int(tex_indices[int(np.argmax(tex_arr[tex_indices]))])
-        ax, ay = int(round(ap_centers[best_m, 0])), int(round(ap_centers[best_m, 1]))
-        deb = quick_debayer(dataset.crops[k_ref], bayer_pattern)
-        p_deb = deb[ay - half : ay + half, ax - half : ax + half]
+        ax_r, ay_r = int(round(ap_centers[best_m, 0])), int(round(ap_centers[best_m, 1]))
+        ay0_d = max(0, min(((ch - ap_sz) // 2) * 2, ((ay_r - half) // 2) * 2))
+        ax0_d = max(0, min(((cw - ap_sz) // 2) * 2, ((ax_r - half) // 2) * 2))
+        sub_raw = dataset.crops[k_ref, ay0_d : ay0_d + ap_sz, ax0_d : ax0_d + ap_sz]
+        p_deb = quick_debayer(sub_raw, bayer_pattern)
         if p_deb.shape[0] >= 32 and p_deb.shape[1] >= 32:
             dy_rg, dx_rg = _fft_shift_2d(p_deb[:, :, 1], p_deb[:, :, 0])
             dy_bg, dx_bg = _fft_shift_2d(p_deb[:, :, 1], p_deb[:, :, 2])
@@ -891,6 +959,7 @@ def _align_lunar_surface(
         ap_valid=ap_valid,
         ref_frame_idx=int(k_ref),
         has_texture=has_texture,
+        is_sky=is_sky,
     )
     ref_out = ref_1x[:, :, None] if not is_color else np.repeat(ref_1x[:, :, None], 3, axis=2)
     report(98, f"月面多点 AP 配准完成 ({M} 个 AP，高质量纹理 {n_tex} 个)")

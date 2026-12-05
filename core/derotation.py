@@ -56,12 +56,56 @@ def _sample_bilinear(img: np.ndarray, y: np.ndarray, x: np.ndarray) -> np.ndarra
     )
 
 
+def _lunar_rotation_stack(
+    dataset: ExtractedDataset,
+    align_res: AlignmentResult,
+    indices: np.ndarray,
+    is_color: bool,
+    size: int,
+    cancel_flag: Optional[Callable[[], bool]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Stack a bounded full-field view using only global translation, leaving rotation measurable."""
+    h, w = dataset.crop_h, dataset.crop_w
+    raw_step = max(0.5, max(h, w) / (0.86 * size))
+    bin_size = max(1, int(raw_step))
+    if is_color:
+        bin_size = max(2, (bin_size // 2) * 2)  # Average complete CFA cells.
+    bh, bw = h // bin_size, w // bin_size
+    if min(bh, bw) < 2:
+        bin_size = 2 if is_color else 1
+        bh, bw = h // bin_size, w // bin_size
+    offset = (np.arange(size) - size / 2) * (raw_step / bin_size)
+    bin_center = (bin_size - 1) / 2.0
+    acc = np.zeros((size, size), dtype=np.float64)
+    coverage = np.zeros((size, size), dtype=np.int32)
+    for k in indices:
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+        raw = dataset.crops[k, :bh * bin_size, :bw * bin_size]
+        plane = raw.reshape(bh, bin_size, bw, bin_size).mean(axis=(1, 3), dtype=np.float32)
+        cx, cy = align_res.shifts_xy[k] - dataset.origins[k]
+        y = offset[:, None] + (cy - bin_center) / bin_size
+        x = offset[None, :] + (cx - bin_center) / bin_size
+        valid = (y >= 0) & (y <= bh - 1) & (x >= 0) & (x <= bw - 1)
+        if not np.any(valid):
+            continue
+        image = _sample_bilinear(plane, y, x) / max(float(align_res.alphas[k]), 1e-3)
+        acc[valid] += image[valid]
+        coverage += valid
+    valid = coverage > 0
+    if np.any(valid):
+        acc[valid] /= coverage[valid]
+        acc[valid] -= float(np.percentile(acc[valid], 10))
+    return acc, valid
+
+
 def estimate_field_rotation(
     dataset: ExtractedDataset,
     align_res: AlignmentResult,
     is_color: bool,
     bayer_pattern: str,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> DerotationEstimate:
     """
     Measure actual Alt-Az field rotation directly from early vs late sub-stacks.
@@ -85,22 +129,25 @@ def estimate_field_rotation(
     late_idx = order_t[-q_n:]
 
     out_sz = 256
-    res_e = run_drizzle(
-        dataset, align_res, early_idx, is_color, bayer_pattern,
-        scale=2.0, out_size=out_sz, kernel="gaussian", param=0.45,
-        use_flux_norm=True, use_quality_weights=False, use_rgb_align=is_color,
-    )
-    res_l = run_drizzle(
-        dataset, align_res, late_idx, is_color, bayer_pattern,
-        scale=2.0, out_size=out_sz, kernel="gaussian", param=0.45,
-        use_flux_norm=True, use_quality_weights=False, use_rgb_align=is_color,
-    )
+    is_lunar = align_res.lunar_ap is not None
+    if is_lunar:
+        # Keep the sample centered in each temporal window even for long sequences.
+        if q_n > 24:
+            positions = np.rint(np.linspace(0, q_n - 1, 24)).astype(int)
+            early_idx, late_idx = early_idx[positions], late_idx[positions]
+        le, valid_e = _lunar_rotation_stack(dataset, align_res, early_idx, is_color, out_sz, cancel_flag)
+        ll, valid_l = _lunar_rotation_stack(dataset, align_res, late_idx, is_color, out_sz, cancel_flag)
+    else:
+        stacks = [run_drizzle(
+            dataset, align_res, indices, is_color, bayer_pattern,
+            scale=2.0, out_size=out_sz, kernel="gaussian", param=0.45,
+            use_flux_norm=True, use_quality_weights=False, use_rgb_align=is_color, cancel_flag=cancel_flag,
+        ).image_0to1 for indices in (early_idx, late_idx)]
+        le, ll = [image.mean(axis=-1) if image.ndim == 3 else image for image in stacks]
+        valid_e = valid_l = np.ones(le.shape, dtype=bool)
 
     if progress_cb:
         progress_cb(65, "拟合首尾帧旋转角度...")
-
-    le = res_e.image_0to1.mean(axis=-1) if res_e.image_0to1.ndim == 3 else res_e.image_0to1
-    ll = res_l.image_0to1.mean(axis=-1) if res_l.image_0to1.ndim == 3 else res_l.image_0to1
 
     # Mask out central core (rotation insensitive) and emphasize rings/outer features + faint moons via sqrt stretch
     cy, cx = out_sz / 2.0, out_sz / 2.0
@@ -110,41 +157,82 @@ def estimate_field_rotation(
     mask = (rr >= 8.0) & (rr <= out_sz * 0.46) & ((le > 0.004 * peak_v) | (ll > 0.004 * peak_v))
     if np.sum(mask) < 30:
         mask = (rr >= 4.0) & ((le > 0.01 * peak_v) | (ll > 0.01 * peak_v))
+    mask &= valid_e
 
     le_s = np.sqrt(np.maximum(le, 0.0))
     ll_s = np.sqrt(np.maximum(ll, 0.0))
 
-    best_ang = 0.0
-    best_corr = -1.0
-    # Coarse search -5 .. +5 deg
+    y_points, x_points = yy[mask] - cy, xx[mask] - cx
+    early_values = le_s[mask]
+
+    def samples(ang: float, dx: float, dy: float) -> tuple:
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+        rad = math.radians(float(ang))
+        c, s = math.cos(rad), math.sin(rad)
+        yr = cy + s * x_points + c * y_points + dy
+        xr = cx + c * x_points - s * y_points + dx
+        late_values = _sample_bilinear(ll_s, yr, xr)
+        if is_lunar:
+            common = _sample_bilinear(valid_l, yr, xr) > 0.999
+            return early_values[common], late_values[common], yr[common], xr[common]
+        return early_values, late_values, yr, xr
+
+    def angle_score(ang: float, dx: float = 0.0, dy: float = 0.0) -> float:
+        a, b, _, _ = samples(ang, dx, dy)
+        if a.size < 30:
+            return -math.inf
+        a, b = a - a.mean(), b - b.mean()
+        norm = math.sqrt(float(np.sum(a * a)) * float(np.sum(b * b)))
+        return float(np.sum(a * b)) / norm if norm > 1e-12 else -math.inf
+
+    best_ang, best_corr = 0.0, -math.inf
     for ang in np.linspace(-5.0, 5.0, 201):
-        rad = math.radians(float(ang))
-        c, s = math.cos(rad), math.sin(rad)
-        # Rotate ll_s by +ang around center: sample at inverse rotation
-        yr = cy + s * (xx - cx) + c * (yy - cy)
-        xr = cx + c * (xx - cx) - s * (yy - cy)
-        ll_rot = _sample_bilinear(ll_s, yr, xr)
-        corr = float(np.corrcoef(le_s[mask], ll_rot[mask])[0, 1])
+        corr = angle_score(float(ang))
         if corr > best_corr:
-            best_corr = corr
-            best_ang = float(ang)
-
-    # Fine search +/- 0.25 deg
+            best_ang, best_corr = float(ang), corr
+    if not math.isfinite(best_corr):
+        return DerotationEstimate(0.0, 0.0, duration, 0.0, "首尾堆栈的共同纹理不足，跳过场旋测算")
     for ang in np.linspace(best_ang - 0.25, best_ang + 0.25, 51):
-        rad = math.radians(float(ang))
-        c, s = math.cos(rad), math.sin(rad)
-        yr = cy + s * (xx - cx) + c * (yy - cy)
-        xr = cx + c * (xx - cx) - s * (yy - cy)
-        ll_rot = _sample_bilinear(ll_s, yr, xr)
-        corr = float(np.corrcoef(le_s[mask], ll_rot[mask])[0, 1])
+        corr = angle_score(float(ang))
         if corr > best_corr:
-            best_corr = corr
-            best_ang = float(ang)
+            best_ang, best_corr = float(ang), corr
 
-    # Notice: in drizzle.py forward rotation:
-    #   x_rot = cos(th)*dx - sin(th)*dy, y_rot = sin(th)*dx + cos(th)*dy
-    # Since `ll_rot(y, x) = ll(y_inv, x_inv)` rotated `ll` by `+best_ang` to match `le`,
-    # frame `late` needs `+best_ang` relative to `early`!
+    if is_lunar:
+        # Translation estimates from rotating terrain can shift the two stack centers slightly.
+        # A local rigid fit lets the angle move independently of that residual translation.
+        gy, gx = np.gradient(ll_s)
+        dx = dy = 0.0
+        for _ in range(10):
+            a, b, yr, xr = samples(best_ang, dx, dy)
+            if a.size < 30:
+                break
+            b0 = b - b.mean()
+            denom = float(b0 @ b0)
+            if denom <= 1e-12:
+                break
+            gain = float((a - a.mean()) @ b0) / denom
+            residual = (a - a.mean()) - gain * b0
+            grad_x = gain * _sample_bilinear(gx, yr, xr)
+            grad_y = gain * _sample_bilinear(gy, yr, xr)
+            grad_angle = grad_y * (xr - cx - dx) - grad_x * (yr - cy - dy)
+            jacobian = np.column_stack((grad_angle, grad_x, grad_y, b0, np.ones_like(b)))
+            update = np.linalg.lstsq(jacobian, residual, rcond=None)[0][:3]
+            da = float(np.clip(math.degrees(update[0]), -0.75, 0.75))
+            tx, ty = np.clip(update[1:], -2.0, 2.0)
+            improved = False
+            for step in (1.0, 0.5, 0.25):
+                trial_ang = float(np.clip(best_ang + step * da, -5.25, 5.25))
+                trial_dx, trial_dy = float(dx + step * tx), float(dy + step * ty)
+                corr = angle_score(trial_ang, trial_dx, trial_dy)
+                if corr > best_corr + 1e-10:
+                    best_ang, best_corr, dx, dy = trial_ang, corr, trial_dx, trial_dy
+                    improved = True
+                    break
+            if not improved or max(abs(da), abs(tx), abs(ty)) < 1e-3:
+                break
+
+    # The angle maps early coordinates into the late stack. Drizzle applies the opposite forward rotation.
     t_early = float(np.mean(dataset.timestamps_sec[early_idx]))
     t_late = float(np.mean(dataset.timestamps_sec[late_idx]))
     dt_min = max((t_late - t_early) / 60.0, 1e-6)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+import math
 import os
 import struct
 import warnings
@@ -516,31 +517,40 @@ def apply_display_stretch(
     wb_rgb: Optional[Tuple[float, float, float]] = None,
 ) -> np.ndarray:
     """Apply display stretch returning uint8 array (H, W, 3) or (H, W)."""
-    x = np.maximum(img_topdown_0to1, 0.0).astype(np.float64)
+    x = np.maximum(img_topdown_0to1, 0.0).astype(np.float32)
     if is_color and wb_rgb is not None:
-        x = x * np.array(wb_rgb, dtype=np.float64)[None, None, :]
+        x *= np.array(wb_rgb, dtype=np.float32)[None, None, :]
+
+    h, w = x.shape[:2]
+    if h * w > 1_000_000:
+        st = max(1, int(math.sqrt((h * w) / 400_000)))
+        x_stat = x[::st, ::st]
+    else:
+        x_stat = x
 
     if stretch_mode == "extreme":
         # Extreme stretch to inspect faint moons / sky seams
-        vmax = max(float(np.percentile(x, 99.98)) * 0.025, 1e-5)
-        x = np.clip(x / vmax, 0.0, 1.0)
-        x = np.power(x, 0.65)
+        vmax = max(float(np.percentile(x_stat, 99.98)) * 0.025, 1e-5)
+        x = np.clip(x / np.float32(vmax), 0.0, 1.0)
+        x = np.power(x, np.float32(0.65))
     else:
-        vmax = max(float(np.percentile(x, 99.99)), 1e-6)
-        x = np.clip(x / vmax, 0.0, 1.0)
+        vmax = max(float(np.percentile(x_stat, 99.99)), 1e-6)
+        x = np.clip(x / np.float32(vmax), 0.0, 1.0)
         if stretch_mode == "gamma":
-            x = np.power(x, gamma)
+            x = np.power(x, np.float32(gamma))
         elif stretch_mode == "arcsinh":
+            denom = np.float32(math.asinh(arcsinh_a))
+            a32 = np.float32(arcsinh_a)
             if is_color and x.ndim == 3:
-                lum = 0.2126 * x[:, :, 0] + 0.7152 * x[:, :, 1] + 0.0722 * x[:, :, 2]
-                gain = np.where(lum > 1e-9, np.arcsinh(arcsinh_a * lum) / (np.arcsinh(arcsinh_a) * lum), arcsinh_a / np.arcsinh(arcsinh_a))
+                lum = np.float32(0.2126) * x[:, :, 0] + np.float32(0.7152) * x[:, :, 1] + np.float32(0.0722) * x[:, :, 2]
+                gain = np.where(lum > 1e-9, np.arcsinh(a32 * lum) / (denom * np.maximum(lum, 1e-9)), a32 / denom)
                 x = np.clip(x * gain[:, :, None], 0.0, 1.0)
             else:
-                x = np.arcsinh(arcsinh_a * x) / np.arcsinh(arcsinh_a)
-            x = np.power(x, 0.90)
+                x = np.arcsinh(a32 * x) / denom
+            x = np.power(x, np.float32(0.90))
         # "linear": leave normalized linear x as-is
 
-    u8 = np.clip(np.round(x * 255.0), 0, 255).astype(np.uint8)
+    u8 = np.clip(np.rint(x * np.float32(255.0)), 0, 255).astype(np.uint8)
     return u8
 
 

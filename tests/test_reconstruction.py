@@ -1,0 +1,269 @@
+import math
+import unittest
+
+import numpy as np
+
+from core.derotation import estimate_field_rotation
+from core.drizzle import _measure_empirical_fwhm, recommend_drizzle_params, recommend_lunar_drizzle_params, run_drizzle
+from core.extractor import ExtractedDataset
+from core.io_formats import bayer_channel_slices
+from core.lunar_sampling import build_lunar_sampling_plan
+from core.registration import AlignmentResult, LunarAPData, align_and_score
+
+
+def make_dataset(frames, mode="planet", timestamps=None):
+    frames = np.asarray(frames)
+    n, height, width = frames.shape
+    return ExtractedDataset(
+        source_path="synthetic",
+        mode=mode,
+        is_color=False,
+        bayer_pattern="RGGB",
+        crop_size=max(height, width),
+        raw_max=1.0,
+        frame_names=[str(k) for k in range(n)],
+        crops=frames,
+        origins=np.zeros((n, 2), dtype=int),
+        centroids=np.tile([width / 2, height / 2], (n, 1)),
+        timestamps_sec=np.arange(n) / 30 if timestamps is None else timestamps,
+        fluxes=frames.mean(axis=(1, 2)),
+        peaks=frames.max(axis=(1, 2)),
+        sharp_raw=np.ones(n),
+        sharp_norm=np.ones(n),
+        lap_norm=np.ones(n),
+        included=np.ones(n, dtype=bool),
+        exclude_reasons=[""] * n,
+        bg_vals=np.zeros((n, 1)),
+        static_masks=None,
+        static_centers=[],
+        sensor_width=width,
+        sensor_height=height,
+    )
+
+
+def fixed_alignment(dataset, lunar_ap=None):
+    n = len(dataset.crops)
+    return AlignmentResult(
+        shifts_xy=dataset.centroids.copy(),
+        alphas=np.ones(n),
+        q_sharp=np.ones(n),
+        nrmse=np.zeros(n),
+        quality_score=np.linspace(-2, 2, n),
+        rgb_offsets_2x={c: (0.0, 0.0) for c in range(3)},
+        reference_model=np.zeros((1, 1, 1)),
+        lunar_ap=lunar_ap,
+    )
+
+
+def single_ap(n, valid=True):
+    return LunarAPData(
+        ap_centers=np.array([[32.0, 32.0]]),
+        ap_size=48,
+        ap_shifts=np.zeros((1, n, 2)),
+        ap_quality=np.arange(1, 2 * n, 2, dtype=float)[None, :],
+        ap_valid=np.full((1, n), valid),
+        ref_frame_idx=0,
+        has_texture=np.array([True]),
+    )
+
+
+def rebuild(dataset, alignment, selected=None, **kwargs):
+    if selected is None:
+        selected = np.arange(len(dataset.crops))
+    return run_drizzle(
+        dataset, alignment, selected, dataset.is_color, dataset.bayer_pattern,
+        scale=1.0, out_hw=(dataset.crop_h, dataset.crop_w), use_flux_norm=False, **kwargs,
+    )
+
+
+def blurred_limb(sigma):
+    y, x = np.mgrid[:160, :192]
+    distance = 55 - np.hypot(x - 96.4, y - 79.2)
+    erf = np.fromiter(map(math.erf, (distance / (math.sqrt(2) * sigma)).flat), dtype=float)
+    return 0.03 + 0.36 * (1 + erf.reshape(distance.shape))
+
+
+def two_ap_phase_fixture():
+    dataset = make_dataset(np.full((32, 128, 224), 0.4, dtype=np.float32), "lunar")
+    dataset.is_color = True
+    dataset.bg_vals = np.zeros((32, 4))
+    offsets = np.array([-1.0, -0.5, 0.0, 0.5])
+    dataset.centroids[:16] += np.column_stack((np.repeat(offsets, 4), np.tile(offsets, 4)))
+    lower, higher = np.full(16, 0.95), np.ones(16)
+    ap = LunarAPData(
+        ap_centers=np.array([[48.0, 64.0], [176.0, 64.0]]),
+        ap_size=48,
+        ap_shifts=np.zeros((2, 32, 2)),
+        ap_quality=np.array([np.r_[higher, lower], np.r_[lower, higher]]),
+        ap_valid=np.ones((2, 32), dtype=bool),
+        ref_frame_idx=0,
+        has_texture=np.ones(2, dtype=bool),
+    )
+    return dataset, fixed_alignment(dataset, ap)
+
+
+class TestReconstruction(unittest.TestCase):
+    def test_rotated_quality_weighting_preserves_a_constant_image(self):
+        for mode in ("planet", "lunar"):
+            with self.subTest(mode=mode):
+                dataset = make_dataset(np.full((3, 64, 64), 0.4), mode)
+                alignment = fixed_alignment(dataset, single_ap(3) if mode == "lunar" else None)
+                result = rebuild(dataset, alignment, epoch_offset_deg=5, use_quality_weights=True)
+                covered = result.weight_map > 1e-12
+                self.assertTrue(covered.any())
+                np.testing.assert_allclose(result.image_0to1[covered], 0.4, atol=1e-6)
+
+    def test_rotated_square_uses_exact_pixel_overlap(self):
+        dataset = make_dataset(np.ones((1, 64, 64)))
+        dataset.static_masks = np.zeros(dataset.crops.shape, dtype=bool)
+        dataset.static_masks[0, 32, 32] = True
+        result = rebuild(dataset, fixed_alignment(dataset), kernel="square", param=1.0, epoch_offset_deg=45)
+        self.assertAlmostEqual(float(result.weight_map.sum()), 1.0, places=6)
+        self.assertAlmostEqual(float(result.weight_map[32, 32]), 2 * math.sqrt(2) - 2, places=6)
+        self.assertAlmostEqual(float(result.weight_map[32, 33]), (1 / math.sqrt(2) - 0.5)**2, places=6)
+
+    def test_rotated_lunar_square_preserves_ap_weight_away_from_canvas_edges(self):
+        dataset = make_dataset(np.full((1, 64, 64), 0.4), "lunar")
+        ap = single_ap(1)
+        ap.ap_size = 32
+        alignment = fixed_alignment(dataset, ap)
+        direct = rebuild(dataset, alignment, kernel="square", param=0.85)
+        rotated = rebuild(dataset, alignment, kernel="square", param=0.85, epoch_offset_deg=-28)
+        self.assertAlmostEqual(float(rotated.weight_map.sum()), float(direct.weight_map.sum()), delta=1e-4)
+        cover = rotated.weight_map > 1e-12
+        np.testing.assert_allclose(rotated.image_0to1[cover], 0.4, atol=1e-6)
+
+    def test_gaussian_support_matches_at_near_zero_rotation(self):
+        for mode in ("planet", "lunar"):
+            with self.subTest(mode=mode):
+                dataset = make_dataset(np.ones((1, 64, 64)), mode)
+                ap = single_ap(1) if mode == "lunar" else None
+                if ap is None:
+                    dataset.static_masks = np.zeros(dataset.crops.shape, dtype=bool)
+                    dataset.static_masks[0, 32, 32] = True
+                alignment = fixed_alignment(dataset, ap)
+                direct = rebuild(dataset, alignment, kernel="gaussian", param=0.45)
+                rotated = rebuild(dataset, alignment, kernel="gaussian", param=0.45, epoch_offset_deg=0.0002)
+                np.testing.assert_allclose(rotated.weight_map, direct.weight_map, atol=1e-4)
+
+    def test_lunar_rotation_recovers_known_rate(self):
+        timestamps = np.linspace(0, 60, 24)
+        y, x = np.mgrid[:128, :128].astype(float) - 64
+        frames = []
+        for angle in np.deg2rad(3 * timestamps / 60):
+            c, s = np.cos(angle), np.sin(angle)
+            u, v = c * x + s * y, -s * x + c * y
+            frames.append(
+                0.52 * np.exp(-((u - 24)**2 + (v - 12)**2) / 72)
+                + 0.72 * np.exp(-((u + 19)**2 / 36 + (v - 16)**2 / 49) / 2)
+                + 0.31 * np.exp(-((u + 11)**2 / 49 + (v + 17)**2 / 25) / 2)
+            )
+        dataset = make_dataset(frames, "lunar", timestamps)
+        alignment = align_and_score(dataset, False, "RGGB")
+        estimate = estimate_field_rotation(dataset, alignment, False, "RGGB")
+        self.assertAlmostEqual(estimate.rate_deg_per_min, 3.0, delta=0.12)
+
+    def test_stationary_lunar_mosaic_covers_sensor_edges(self):
+        y, x = np.mgrid[:128, :160]
+        terrain = 0.43 + 0.11 * np.cos(x / 5.1) + 0.07 * np.sin((x + y) / 7.3)
+        dataset = make_dataset(np.repeat(terrain[None], 5, axis=0), "lunar")
+        for ap_size in (0, 128):
+            with self.subTest(ap_size=ap_size):
+                alignment = align_and_score(dataset, False, "RGGB", ap_size=ap_size)
+                result = rebuild(dataset, alignment, kernel="square", param=1.0)
+                self.assertTrue(np.all(result.weight_map > 0))
+                np.testing.assert_allclose(result.image_0to1, terrain, atol=1e-6)
+
+    def test_lunar_subset_is_respected_and_empty_coverage_fails(self):
+        dataset = make_dataset(np.broadcast_to(np.array([0.2, 0.7])[:, None, None], (2, 64, 64)), "lunar")
+        result = rebuild(dataset, fixed_alignment(dataset, single_ap(2)), selected=[0])
+        np.testing.assert_allclose(result.image_0to1[result.weight_map > 0], 0.2, atol=1e-6)
+        with self.assertRaisesRegex(ValueError, "覆盖"):
+            rebuild(dataset, fixed_alignment(dataset, single_ap(2, valid=False)))
+
+    def test_partial_bayer_ap_keeps_cfa_phase_with_and_without_rotation(self):
+        pattern = "GBRG"
+        levels = (0.61, 0.39, 0.23)
+        samples = np.empty((64, 64))
+        slices = bayer_channel_slices(pattern)
+        for channel, level in zip(("R", "G1", "G2", "B"), (levels[0], levels[1], levels[1], levels[2])):
+            y, x = slices[channel]
+            samples[y::2, x::2] = level
+        dataset = make_dataset(np.repeat(samples[None], 2, axis=0), "lunar")
+        dataset.is_color = True
+        dataset.bayer_pattern = pattern
+        dataset.origins[:] = [[16, 22], [18, 24]]
+        dataset.centroids += dataset.origins
+        alignment = fixed_alignment(dataset, single_ap(2))
+        alignment.lunar_ap.ap_size = 64
+        alignment.shifts_xy += [[-4.2, 6.1], [3.3, -5.4]]
+        for angle in (0, 5):
+            with self.subTest(angle=angle):
+                result = rebuild(dataset, alignment, epoch_offset_deg=angle, kernel="gaussian", param=0.6)
+                self.assertEqual(result.used_frames, 2)
+                for channel, level in enumerate(levels):
+                    supported = result.weight_map[:, :, channel] > 1e-12
+                    self.assertGreater(int(supported.sum()), 1000)
+                    np.testing.assert_allclose(result.image_0to1[:, :, channel][supported], level, atol=1e-6)
+
+    def test_lunar_esf_recovers_two_distinct_widths_at_2x(self):
+        for sigma in (1.8, 2.7):
+            with self.subTest(sigma=sigma):
+                width, method, detail = _measure_empirical_fwhm(blurred_limb(sigma), False, 2.0, "gaussian", 0.70)
+                self.assertEqual(method, "edge_esf")
+                self.assertIn("LSF", detail)
+                self.assertAlmostEqual(width, 2.35482 * sigma, delta=0.25)
+
+    def test_psf_reports_a_distinct_floor_when_the_limb_is_too_narrow(self):
+        width, method, _ = _measure_empirical_fwhm(blurred_limb(0.8), False, 2.0, "gaussian", 0.70)
+        self.assertEqual(method, "theoretical")
+        self.assertAlmostEqual(width, 2.35482 * math.hypot(2 / math.sqrt(12), 1.4), places=5)
+
+    def test_psf_ignores_a_false_limb_at_the_coverage_boundary(self):
+        image = blurred_limb(2.7)
+        coverage = image > 0.4
+        _, method, _ = _measure_empirical_fwhm(
+            image, False, 2.0, "gaussian", 0.70, coverage, prefer_limb=True
+        )
+        self.assertEqual(method, "theoretical")
+
+    def test_lunar_kernel_can_be_narrower_with_sufficient_phase_coverage(self):
+        phases = np.array([-0.42, -0.14, 0.14, 0.42])
+        shifts = np.column_stack((np.repeat(phases, 4), np.tile(phases, 4)))
+        indices = np.arange(len(shifts))
+        regular = recommend_drizzle_params(shifts, indices, True, scale=2.0)
+        lunar = recommend_drizzle_params(shifts, indices, True, scale=2.0, prefer_sharpness=True)
+        self.assertEqual(regular.param, 0.70)
+        self.assertEqual(lunar.param, 0.55)
+        self.assertGreaterEqual(lunar.min_rel_weight, 0.50)
+        self.assertLessEqual(lunar.est_cv, 0.30)
+
+    def test_lunar_ap_selection_uses_complementary_phases_at_the_same_keep_count(self):
+        dataset, alignment = two_ap_phase_fixture()
+        indices = np.arange(len(dataset.crops))
+        plan = build_lunar_sampling_plan(dataset, alignment, indices, True, "RGGB", 2.0, 0.5)
+        for ap in plan.aps:
+            self.assertEqual(len(ap.indices), 16)
+            for phases in ap.phases_xy:
+                self.assertEqual(len(np.unique(phases, axis=0)), 16)
+
+        rec = recommend_lunar_drizzle_params(plan, "gaussian")
+        self.assertAlmostEqual(rec.param, 0.35)
+        self.assertIn("2 个 AP", rec.reason)
+        result = run_drizzle(
+            dataset, alignment, indices, True, "RGGB", scale=2.0, out_hw=(256, 448),
+            kernel=rec.kernel, param=rec.param, keep_frac=0.5, lunar_plan=plan,
+        )
+        self.assertTrue(np.all(result.weight_map[104:152, 328:376, :] > 0))
+
+    def test_lunar_phase_gain_preserves_sharpness_cutoff_and_exclusion(self):
+        dataset, alignment = two_ap_phase_fixture()
+        alignment.lunar_ap.ap_quality[1, :16] = 0.5
+        dataset.included[0] = False
+        indices = np.arange(len(dataset.crops))
+        plan = build_lunar_sampling_plan(dataset, alignment, indices, True, "RGGB", 2.0, 0.5)
+        self.assertFalse(any(0 in ap.indices for ap in plan.aps))
+        self.assertTrue(np.all(plan.aps[1].indices >= 16))
+        rec = recommend_lunar_drizzle_params(plan, "gaussian")
+        global_rec = recommend_drizzle_params(alignment.shifts_xy, np.arange(1, 16), True, 2.0)
+        self.assertGreater(rec.param, global_rec.param)

@@ -39,8 +39,15 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from core import __version__
 from core.derotation import DerotationEstimate, calc_altaz_rate_deg_per_min, estimate_field_rotation
-from core.drizzle import DrizzleResult, KernelRecommendation, recommend_drizzle_params, run_drizzle
+from core.drizzle import (
+    DrizzleResult,
+    KernelRecommendation,
+    recommend_drizzle_params,
+    recommend_lunar_drizzle_params,
+    run_drizzle,
+)
 from core.extractor import ExtractedDataset, extract_sequence
 from core.io_formats import (
     BAYER_PATTERNS,
@@ -51,6 +58,7 @@ from core.io_formats import (
     write_fits_float32,
     write_tiff_uint16,
 )
+from core.lunar_sampling import LunarSamplingPlan, build_lunar_sampling_plan
 from core.registration import AlignmentResult, align_and_score
 from .image_viewer import ImageViewerWidget
 from .quality_plot import QualityPlotWidget
@@ -62,7 +70,7 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("AstroDrizzle Studio — 行星 & 空间站幸运成像 Drizzle 工具")
+        self.setWindowTitle(f"AstroDrizzle Studio v{__version__} — 行星 / 月面 / 空间站幸运成像 Drizzle 工具")
         screen = QApplication.primaryScreen()
         if screen is not None:
             avail = screen.availableGeometry()
@@ -87,8 +95,20 @@ class MainWindow(QMainWindow):
         self._current_frame_idx: int = 0
         self._play_timer = QTimer(self)
         self._play_timer.timeout.connect(self._on_play_tick)
+        self._lunar_sampling_cache: Optional[tuple[tuple, LunarSamplingPlan, dict[str, KernelRecommendation]]] = None
+        self._lunar_kernel_timer = QTimer(self)
+        self._lunar_kernel_timer.setSingleShot(True)
+        self._lunar_kernel_timer.setInterval(180)
+        self._lunar_kernel_timer.timeout.connect(self._refresh_lunar_kernel)
 
         self._build_ui()
+        for signal in (
+            self.cb_cam_mode.currentIndexChanged, self.cb_bayer.currentIndexChanged,
+            self.cb_derot_mode.currentIndexChanged, self.sp_derot_rate.valueChanged,
+            self.sp_epoch_offset.valueChanged, self.chk_rgb_align.toggled,
+            self.chk_q_weight.toggled, self.chk_auto_kernel.toggled,
+        ):
+            signal.connect(self._schedule_lunar_kernel)
         self._log("AstroDrizzle Studio 已就绪。支持未 Debayer 的 FITS 序列与 SER 视频（彩色 Bayer / 黑白 Mono）。")
 
     def _build_ui(self) -> None:
@@ -223,7 +243,7 @@ class MainWindow(QMainWindow):
         ap_l.addWidget(QLabel("AP 区块:"))
         self.cb_ap_size = QComboBox()
         self.cb_ap_size.addItem("自动 (推荐)", 0)
-        for ap_s in (48, 64, 96, 128):
+        for ap_s in (48, 64, 96, 128, 192, 256):
             self.cb_ap_size.addItem(f"{ap_s} × {ap_s} px", ap_s)
         self.chk_show_aps = QCheckBox("显示 AP 网格")
         self.chk_show_aps.setChecked(True)
@@ -729,7 +749,10 @@ class MainWindow(QMainWindow):
         self.seq = seq
         self.dataset = None
         self.align_res = None
+        self._lunar_sampling_cache = None
+        self._lunar_kernel_timer.stop()
         self.drizzle_res = None
+        self._set_psf_badge(None)
         self._auto_wb = None
         self._play_indices = []
         self._current_frame_idx = 0
@@ -820,20 +843,66 @@ class MainWindow(QMainWindow):
 
     def _on_scale_changed(self) -> None:
         if self.align_res is not None and self.chk_auto_kernel.isChecked():
+            if self.align_res.lunar_ap is not None:
+                self._schedule_lunar_kernel()
+            else:
+                self._apply_auto_kernel_recommendation(pick_kernel=False)
+
+    def _schedule_lunar_kernel(self, *_args) -> None:
+        if self.align_res is not None and self.align_res.lunar_ap is not None and self.chk_auto_kernel.isChecked():
+            self._lunar_kernel_timer.start()
+
+    def _refresh_lunar_kernel(self) -> None:
+        if self.align_res is not None and self.align_res.lunar_ap is not None and self.chk_auto_kernel.isChecked():
             self._apply_auto_kernel_recommendation(pick_kernel=False)
+
+    def _derotation_settings(self) -> tuple[float, float]:
+        rate = 0.0 if self.cb_derot_mode.currentData() == "off" else float(self.sp_derot_rate.value())
+        return rate, float(self.sp_epoch_offset.value())
+
+    def _local_sampling(
+        self, eligible: np.ndarray, is_color: bool, pattern: str, scale: float, rate: float, epoch: float,
+    ) -> tuple[LunarSamplingPlan, dict[str, KernelRecommendation]]:
+        assert self.dataset is not None and self.align_res is not None
+        fraction = self.sl_keep.value() / 100.0
+        quality, rgb = self.chk_q_weight.isChecked(), self.chk_rgb_align.isChecked()
+        key = (
+            id(self.dataset), id(self.align_res), eligible.tobytes(), fraction, is_color, pattern, scale,
+            rate, epoch, quality, rgb,
+        )
+        cached = self._lunar_sampling_cache
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2]
+        plan = build_lunar_sampling_plan(
+            self.dataset, self.align_res, eligible, is_color, pattern, scale, fraction,
+            use_quality_weights=quality, use_rgb_align=rgb, derot_rate_deg_per_min=rate, epoch_offset_deg=epoch,
+        )
+        results: dict[str, KernelRecommendation] = {}
+        self._lunar_sampling_cache = (key, plan, results)
+        return plan, results
 
     def _apply_auto_kernel_recommendation(self, pick_kernel: bool = True, log_it: bool = False) -> None:
         if self.dataset is None or self.align_res is None:
             return
-        sel_idx = self._get_selected_indices()
-        if sel_idx.size == 0:
-            return
+        self._lunar_kernel_timer.stop()
         is_color = bool(self.cb_cam_mode.currentData())
         scale = float(self.cb_scale.currentData())
         pref = None if pick_kernel else self.cb_kernel.currentData()
-        rec: KernelRecommendation = recommend_drizzle_params(
-            self.align_res.shifts_xy, sel_idx, is_color=is_color, scale=scale, preferred_kernel=pref
-        )
+        if self.align_res.lunar_ap is not None:
+            eligible = np.flatnonzero(self.dataset.included)
+            rate, epoch = self._derotation_settings()
+            plan, recommendations = self._local_sampling(
+                eligible, is_color, self.cb_bayer.currentData(), scale, rate, epoch,
+            )
+            kernel = pref or "gaussian"
+            if kernel not in recommendations:
+                recommendations[kernel] = recommend_lunar_drizzle_params(plan, kernel)
+            rec = recommendations[kernel]
+        else:
+            sel_idx = self._get_selected_indices()
+            if sel_idx.size == 0:
+                return
+            rec = recommend_drizzle_params(self.align_res.shifts_xy, sel_idx, is_color, scale, pref)
         self.cb_kernel.blockSignals(True)
         self.sp_param.blockSignals(True)
         k_idx = self.cb_kernel.findData(rec.kernel)
@@ -944,7 +1013,10 @@ class MainWindow(QMainWindow):
             self.dataset.close()
         self.dataset = ds
         self.align_res = None
+        self._lunar_sampling_cache = None
+        self._lunar_kernel_timer.stop()
         self.drizzle_res = None
+        self._set_psf_badge(None)
         n_total = len(ds.crops)
         n_inc = int(ds.included.sum())
         self._log(f"提取完成: 共 {n_total} 帧，自动保留有效帧 {n_inc} 帧 (画幅 {ds.crop_w}×{ds.crop_h})")
@@ -981,6 +1053,7 @@ class MainWindow(QMainWindow):
 
     def _after_align(self, ar: AlignmentResult) -> None:
         self.align_res = ar
+        self._lunar_sampling_cache = None
         assert self.dataset is not None
         if ar.lunar_ap is not None:
             n_ap = len(ar.lunar_ap.ap_centers)
@@ -1030,7 +1103,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _auto_derot_task(ds, ar, is_color, pat, progress_cb=None, cancel_flag=None):
-        return estimate_field_rotation(ds, ar, is_color, pat, progress_cb=progress_cb)
+        return estimate_field_rotation(ds, ar, is_color, pat, progress_cb=progress_cb, cancel_flag=cancel_flag)
 
     def _after_auto_derot(self, est: DerotationEstimate) -> None:
         self.sp_derot_rate.setValue(est.rate_deg_per_min)
@@ -1053,7 +1126,10 @@ class MainWindow(QMainWindow):
     def run_drizzle_now(self) -> None:
         if self.dataset is None or self.align_res is None:
             return
-        sel_idx = self._get_selected_indices()
+        if self.align_res.lunar_ap is not None:
+            sel_idx = np.flatnonzero(self.dataset.included)
+        else:
+            sel_idx = self._get_selected_indices()
         if sel_idx.size == 0:
             QMessageBox.warning(self, "无法重建", "没有可用帧，请检查保留帧。")
             return
@@ -1063,9 +1139,15 @@ class MainWindow(QMainWindow):
         scale = float(self.cb_scale.currentData())
         out_h, out_w = self._resolve_out_hw(scale)
         kernel = self.cb_kernel.currentData()
+        rate, epoch_off = self._derotation_settings()
+        lunar_plan = None
+        if self.align_res.lunar_ap is not None:
+            pending = self._lunar_kernel_timer.isActive()
+            self._lunar_kernel_timer.stop()
+            lunar_plan, recommendations = self._local_sampling(sel_idx, is_color, pat, scale, rate, epoch_off)
+            if self.chk_auto_kernel.isChecked() and (pending or kernel not in recommendations):
+                self._apply_auto_kernel_recommendation(pick_kernel=False)
         param = float(self.sp_param.value())
-        rate = 0.0 if self.cb_derot_mode.currentData() == "off" else float(self.sp_derot_rate.value())
-        epoch_off = float(self.sp_epoch_offset.value())
 
         self._start_worker(
             run_drizzle,
@@ -1087,6 +1169,7 @@ class MainWindow(QMainWindow):
             epoch_offset_deg=epoch_off,
             out_hw=(out_h, out_w),
             keep_frac=self.sl_keep.value() / 100.0,
+            lunar_plan=lunar_plan,
         )
 
     def _after_drizzle(self, res: DrizzleResult) -> None:
@@ -1105,16 +1188,25 @@ class MainWindow(QMainWindow):
             self._auto_wb = None
 
         stats_txt = " | ".join(f"{k}: min={v['min']:.1f}, CV={v['cv']:.3f}, 空洞={v['zeros']}" for k, v in res.weight_stats.items())
-        detail_sfx = f" | BXT PSF: {res.est_fwhm_px:.2f} px ({res.est_fwhm_detail})" if res.est_fwhm_detail else f" | BXT PSF: ~{res.est_fwhm_px:.2f} px"
+        psf_prefix = "≥" if res.est_fwhm_method == "theoretical" else "~"
+        detail_sfx = f" | BXT PSF {psf_prefix}{res.est_fwhm_px:.2f} px ({res.est_fwhm_detail})"
         self._log(f"Drizzle 重建完成 ({res.used_frames} 帧, {res.scale:.1f}×, {res.out_w}×{res.out_h}): {stats_txt}{detail_sfx}")
-        if res.est_fwhm_method == "point_source":
-            self.lbl_bxt_badge.setText(f"BXT PSF 推荐: {res.est_fwhm_px:.1f} px (点源实测)")
-        else:
-            self.lbl_bxt_badge.setText(f"BXT PSF 推荐: ~{res.est_fwhm_px:.1f} px (边缘估算)")
-        self.lbl_bxt_badge.setToolTip(res.est_fwhm_detail or "PixInsight BlurXTerminator Lunar/Planetary 模式参考 PSF 直径")
+        self._set_psf_badge(res)
         self.cb_view_mode.setCurrentIndex(0)
         self._refresh_viewer(reset_view=True)
         self._update_button_states()
+
+    def _set_psf_badge(self, res: Optional[DrizzleResult]) -> None:
+        tooltip = "PixInsight BlurXTerminator Lunar/Planetary 模式参考 PSF 直径"
+        if res is None:
+            self.lbl_bxt_badge.setText("BXT PSF 推荐: -")
+        elif res.est_fwhm_method == "point_source":
+            self.lbl_bxt_badge.setText(f"BXT PSF 推荐: {res.est_fwhm_px:.1f} px (点源实测)")
+        elif res.est_fwhm_method == "theoretical":
+            self.lbl_bxt_badge.setText(f"BXT PSF 下限: ≥{res.est_fwhm_px:.1f} px (理论)")
+        else:
+            self.lbl_bxt_badge.setText(f"BXT PSF 推荐: ~{res.est_fwhm_px:.1f} px (外缘 ESF 拟合)")
+        self.lbl_bxt_badge.setToolTip(res.est_fwhm_detail if res and res.est_fwhm_detail else tooltip)
 
     # ---- Frame Scrub & Selection ----
     def _on_keep_changed(self) -> None:
@@ -1132,7 +1224,10 @@ class MainWindow(QMainWindow):
             if self.cb_view_mode.currentData() in ("single", "aligned_single", "compare"):
                 self._refresh_viewer()
         if self.align_res is not None and self.chk_auto_kernel.isChecked():
-            self._apply_auto_kernel_recommendation(pick_kernel=False)
+            if self.align_res.lunar_ap is not None:
+                self._schedule_lunar_kernel()
+            else:
+                self._apply_auto_kernel_recommendation(pick_kernel=False)
 
     # ---- Playback & Blink Bar ----
     def _stop_playback(self) -> None:
@@ -1410,31 +1505,36 @@ class MainWindow(QMainWindow):
         else:
             return None
         asz = float(lunar.ap_size)
-        return [(float(ax + dx_f), float(ay + dy_f), asz, bool(tex)) for (ax, ay), tex in zip(lunar.ap_centers, lunar.has_texture)]
+        only_tex = len(lunar.ap_centers) > 300
+        return [
+            (float(ax + dx_f), float(ay + dy_f), asz, bool(tex))
+            for (ax, ay), tex in zip(lunar.ap_centers, lunar.has_texture)
+            if (not only_tex) or bool(tex)
+        ]
 
     @staticmethod
     def _shift_preview_subpixel(img: np.ndarray, dx: float, dy: float) -> np.ndarray:
         """Bilinear subpixel shift of a 2D or 3D preview array, zero-padding out-of-bounds."""
         h, w = img.shape[:2]
-        yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
-        sy = yy - dy
-        sx = xx - dx
+        sy = (np.arange(h, dtype=np.float32) - np.float32(dy))[:, None]
+        sx = (np.arange(w, dtype=np.float32) - np.float32(dx))[None, :]
         inb = (sy >= 0.0) & (sy < h - 1.0) & (sx >= 0.0) & (sx < w - 1.0)
         y0 = np.clip(np.floor(sy).astype(np.int32), 0, h - 2)
         x0 = np.clip(np.floor(sx).astype(np.int32), 0, w - 2)
         wy = sy - y0
         wx = sx - x0
-        if img.ndim == 3:
+        img_f = np.asarray(img, dtype=np.float32)
+        if img_f.ndim == 3:
             wy = wy[:, :, None]
             wx = wx[:, :, None]
             inb = inb[:, :, None]
         out = (
-            (1.0 - wy) * (1.0 - wx) * img[y0, x0]
-            + (1.0 - wy) * wx * img[y0, x0 + 1]
-            + wy * (1.0 - wx) * img[y0 + 1, x0]
-            + wy * wx * img[y0 + 1, x0 + 1]
+            (np.float32(1.0) - wy) * (np.float32(1.0) - wx) * img_f[y0, x0]
+            + (np.float32(1.0) - wy) * wx * img_f[y0, x0 + 1]
+            + wy * (np.float32(1.0) - wx) * img_f[y0 + 1, x0]
+            + wy * wx * img_f[y0 + 1, x0 + 1]
         )
-        return np.where(inb, out, 0.0)
+        return np.where(inb, out, np.float32(0.0))
 
     def _get_aligned_single_frame_0to1(self) -> Optional[np.ndarray]:
         sf = self._get_single_frame_0to1()

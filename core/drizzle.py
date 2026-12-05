@@ -10,10 +10,13 @@ from typing import Callable, Dict, Optional, Tuple
 import numpy as np
 
 from .extractor import ExtractedDataset
-from .io_formats import bayer_masks
-from .registration import AlignmentResult, subtract_bg_batch, subtract_bg_crop
+from .io_formats import bayer_channel_slices
+from .lunar_sampling import LunarSamplingPlan, build_lunar_sampling_plan
+from .registration import AlignmentResult, subtract_bg_crop
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
+
+_GAUSSIAN_TRUNCATION = 2.5
 
 
 @dataclass
@@ -28,7 +31,7 @@ class DrizzleResult:
     kernel: str
     param: float
     is_color: bool
-    est_fwhm_method: str = "edge_normal"
+    est_fwhm_method: str = "edge_esf"
     est_fwhm_detail: str = ""
     out_h: int = 0
     out_w: int = 0
@@ -49,17 +52,34 @@ class KernelRecommendation:
     reason: str
 
 
+def _kernel_candidates(kernel: str, is_color: bool, scale: float) -> list[float]:
+    if kernel == "gaussian":
+        floor = 0.35 if is_color and scale >= 1.8 else 0.30
+        if scale >= 2.5:
+            floor = max(floor, 0.40 if is_color else 0.35)
+        widths = (0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.70, 0.80, 0.95)
+    else:
+        floor = 0.60 if is_color and scale >= 1.8 else 0.55
+        if scale >= 2.5:
+            floor = max(floor, 0.75)
+        widths = (0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00, 1.15)
+    return [width for width in widths if width >= floor]
+
+
 def recommend_drizzle_params(
     shifts_xy: np.ndarray,
     selected_indices: np.ndarray,
     is_color: bool,
     scale: float = 2.0,
     preferred_kernel: Optional[str] = None,
+    *,
+    prefer_sharpness: bool = False,
 ) -> KernelRecommendation:
     """
     Simulate periodic unit-cell subpixel phase coverage across the selected frames' actual
     shifts (period P=2.0 raw px for Bayer R/B sub-grid, P=1.0 for Mono) and recommend the
     tightest kernel parameter that avoids holes and keeps weight-map CV well-behaved.
+    For an unrotated lunar stack, prefer a tighter Gaussian while requiring substantial minimum coverage.
     """
     idx_arr = np.asarray(selected_indices, dtype=np.int32)
     if idx_arr.size == 0:
@@ -81,21 +101,19 @@ def recommend_drizzle_params(
     cell_step = period / m_grid
     u = (np.arange(m_grid, dtype=np.float64) + 0.5) * cell_step  # (M,)
     v = (np.arange(m_grid, dtype=np.float64) + 0.5) * cell_step  # (M,)
-    vv, uu = np.meshgrid(v, u, indexing="ij")  # (M, M)
+    dx0 = ((u[:, None] - px[None, :] + 0.5 * period) % period) - 0.5 * period
+    dy0 = ((v[:, None] - py[None, :] + 0.5 * period) % period) - 0.5 * period
 
     def eval_gaussian(sigma: float) -> Tuple[float, float]:
-        r_lim2 = (2.5 * sigma) ** 2
+        limit = _GAUSSIAN_TRUNCATION * sigma
         inv_2s2 = 0.5 / (sigma * sigma)
-        wrap_r = int(math.ceil((2.5 * sigma + 0.5 * period) / period))
-        dx0 = ((uu[:, :, None] - px[None, None, :] + 0.5 * period) % period) - 0.5 * period
-        dy0 = ((vv[:, :, None] - py[None, None, :] + 0.5 * period) % period) - 0.5 * period
-        w_acc = np.zeros((m_grid, m_grid), dtype=np.float64)
-        for my in range(-wrap_r, wrap_r + 1):
-            dy_m = dy0 + my * period
-            for mx in range(-wrap_r, wrap_r + 1):
-                dx_m = dx0 + mx * period
-                r2 = dx_m * dx_m + dy_m * dy_m
-                w_acc += np.sum(np.where(r2 <= r_lim2, np.exp(-r2 * inv_2s2), 0.0), axis=2)
+        wrap_r = int(math.ceil((limit + 0.5 * period) / period))
+        ox, oy = np.zeros_like(dx0), np.zeros_like(dy0)
+        for m in range(-wrap_r, wrap_r + 1):
+            dx_m, dy_m = dx0 + m * period, dy0 + m * period
+            ox += np.where(np.abs(dx_m) <= limit, np.exp(-dx_m * dx_m * inv_2s2), 0.0)
+            oy += np.where(np.abs(dy_m) <= limit, np.exp(-dy_m * dy_m * inv_2s2), 0.0)
+        w_acc = oy @ ox.T
         mean_w = float(w_acc.mean())
         if mean_w <= 1e-12:
             return 9.99, 0.0
@@ -105,8 +123,6 @@ def recommend_drizzle_params(
         half_drop = 0.5 * pixfrac
         half_out = 0.5 / max(scale, 0.5)
         wrap_r = int(math.ceil((half_drop + half_out + 0.5 * period) / period))
-        dx0 = ((u[:, None] - px[None, :] + 0.5 * period) % period) - 0.5 * period
-        dy0 = ((v[:, None] - py[None, :] + 0.5 * period) % period) - 0.5 * period
         ox = np.zeros((m_grid, len(px)), dtype=np.float64)
         oy = np.zeros((m_grid, len(py)), dtype=np.float64)
         for m in range(-wrap_r, wrap_r + 1):
@@ -123,33 +139,30 @@ def recommend_drizzle_params(
     kernel = preferred_kernel if preferred_kernel in ("gaussian", "square") else "gaussian"
     n_frames = int(idx_arr.size)
     sensor_tag = "Bayer" if is_color else "Mono"
+    candidates = _kernel_candidates(kernel, is_color, scale)
 
     if kernel == "gaussian":
-        # Tightest sigma keeping weight CV <= 0.13 and minimum relative weight >= 0.25
-        floor_sig = 0.35 if (is_color and scale >= 1.8) else 0.30
-        if scale >= 2.5:
-            floor_sig = max(floor_sig, 0.40 if is_color else 0.35)
-        candidates = [s for s in (0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.70, 0.80, 0.95) if s >= floor_sig - 1e-6]
+        max_cv, min_weight = (0.30, 0.50) if prefer_sharpness else (0.13, 0.25)
         chosen_p = candidates[-1]
         chosen_cv, chosen_min = eval_gaussian(chosen_p)
         low_dither = True
         for s in candidates:
             cv, min_rel = eval_gaussian(s)
-            if min_rel >= 0.25 and cv <= 0.13:
+            if min_rel >= min_weight and cv <= max_cv:
                 chosen_p, chosen_cv, chosen_min = s, cv, min_rel
                 low_dither = False
                 break
-        if low_dither and chosen_min < 0.05:
+        if chosen_min <= 1e-12:
+            note = "相位覆盖不足 · 预计有空洞"
+        elif prefer_sharpness and not low_dither:
+            note = f"月面锐度优先 · 预计最低权重为平均值的 {chosen_min:.0%}"
+        elif low_dither and chosen_min < 0.05:
             note = "亚像素抖动较少，已加大 σ 防空洞"
         else:
-            note = "零空洞 · 平滑抗网格"
+            note = "预计无空洞 · 平滑抗网格"
         reason = f"推荐 Gaussian σ={chosen_p:.2f} ({n_frames}帧 {sensor_tag} {scale:.1f}× · 预计 CV={chosen_cv:.2f} · {note})"
         return KernelRecommendation("gaussian", float(chosen_p), chosen_cv, chosen_min, reason)
     else:
-        floor_pf = 0.60 if (is_color and scale >= 1.8) else 0.55
-        if scale >= 2.5:
-            floor_pf = max(floor_pf, 0.75)
-        candidates = [p for p in (0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00, 1.15) if p >= floor_pf - 1e-6]
         chosen_p = candidates[-1]
         chosen_cv, chosen_min = eval_square(chosen_p)
         low_dither = True
@@ -159,12 +172,87 @@ def recommend_drizzle_params(
                 chosen_p, chosen_cv, chosen_min = p, cv, min_rel
                 low_dither = False
                 break
-        if low_dither and chosen_min < 0.05:
+        if chosen_min <= 1e-12:
+            note = "相位覆盖不足 · 预计有空洞"
+        elif low_dither and chosen_min < 0.05:
             note = "亚像素抖动较少，已加大 pixfrac 防空洞"
         else:
-            note = "零空洞 · 高锐度重叠"
+            note = "预计无空洞 · 高锐度重叠"
         reason = f"推荐 Square pixfrac={chosen_p:.2f} ({n_frames}帧 {sensor_tag} {scale:.1f}× · 预计 CV={chosen_cv:.2f} · {note})"
         return KernelRecommendation("square", float(chosen_p), chosen_cv, chosen_min, reason)
+
+
+def recommend_lunar_drizzle_params(
+    plan: LunarSamplingPlan, preferred_kernel: Optional[str] = None,
+) -> KernelRecommendation:
+    """Estimate one kernel width across the local R/B lattices of the selected AP frames."""
+    kernel = "square" if preferred_kernel == "square" else "gaussian"
+    illuminated = [ap for ap in plan.aps if ap.indices.size and not ap.is_sky]
+    aps = illuminated or [ap for ap in plan.aps if ap.indices.size]
+    if not aps:
+        return KernelRecommendation(kernel, 0.45 if kernel == "gaussian" else 0.90, 0.0, 0.0, "没有可用的 AP 帧")
+
+    period = 2.0 if plan.is_color else 1.0
+    # A fine periodic histogram counts every selected frame. FFT convolution avoids
+    # a separate per-frame evaluation at every grid point for each proposed width.
+    grid = 32
+    colors = 2 if plan.is_color else 1
+    hist = np.zeros((len(aps), colors, grid, grid), dtype=np.float32)
+    color_indices = np.arange(colors)[:, None]
+    for m, ap in enumerate(aps):
+        cells = np.floor(ap.phases_xy * (grid / period) + 0.5).astype(np.intp) % grid
+        np.add.at(hist[m], (color_indices, cells[:, :, 1], cells[:, :, 0]), ap.weights)
+    spectra = np.fft.rfft2(hist, axes=(-2, -1))
+    del hist
+
+    positions = (np.arange(grid) / grid + 0.5) % 1 - 0.5
+    centered = positions * period
+    if kernel == "gaussian":
+        max_cv, min_weight = (0.13, 0.25) if plan.has_rotation else (0.30, 0.50)
+    else:
+        max_cv, min_weight = 0.21, 0.20
+
+    best = None
+    for param in _kernel_candidates(kernel, plan.is_color, plan.scale):
+        limit = _GAUSSIAN_TRUNCATION * param if kernel == "gaussian" else 0.5 * (param + 1 / plan.scale)
+        wraps = math.ceil((limit + period / 2) / period)
+        axis_kernel = np.zeros(grid, dtype=np.float32)
+        for offset in range(-wraps, wraps + 1):
+            delta = centered + offset * period
+            if kernel == "gaussian":
+                axis_kernel += np.where(np.abs(delta) <= limit, np.exp(-0.5 * (delta / param)**2), 0.0)
+            else:
+                half_drop, half_out = param / 2, 0.5 / plan.scale
+                axis_kernel += np.maximum(
+                    0.0, np.minimum(half_drop, delta + half_out) - np.maximum(-half_drop, delta - half_out),
+                )
+        response = np.fft.fft(axis_kernel)[:, None] * np.fft.rfft(axis_kernel)[None, :]
+        minima, cvs = np.empty(len(aps)), np.empty(len(aps))
+        for start in range(0, len(aps), 64):
+            end = min(start + 64, len(aps))
+            weights = np.fft.irfft2(spectra[start:end] * response, s=(grid, grid), axes=(-2, -1))
+            mean = np.maximum(weights.mean(axis=(-2, -1)), 1e-12)
+            minima[start:end] = np.maximum(0, weights.min(axis=(-2, -1)) / mean).min(axis=1)
+            cvs[start:end] = (weights.std(axis=(-2, -1)) / mean).max(axis=1)
+        holes = int(np.count_nonzero(minima < 1e-6))
+        weak, cv90 = float(np.percentile(minima, 10)), float(np.percentile(cvs, 90))
+        # Require coverage in all tested APs. Use the central 90% of the
+        # nonzero-weight statistics so one weak patch does not blur the full image.
+        worst = float(minima.min())
+        score = (holes, cv90, -weak, param)
+        if best is None or score < best[0]:
+            best = (score, param, cv90, worst, holes)
+        if holes == 0 and weak >= min_weight and cv90 <= max_cv:
+            best = (score, param, cv90, worst, holes)
+            break
+
+    assert best is not None
+    _, param, cv90, minimum, holes = best
+    name = "Gaussian σ" if kernel == "gaussian" else "Square pixfrac"
+    channels = "R/B" if plan.is_color else "Mono"
+    coverage = f"{holes} 块可能有空洞" if holes else "内部预计无空洞"
+    reason = f"推荐 {name}={param:.2f} · {len(aps)} 个 AP 的 {channels} 相位估算 · {coverage} · CV P90={cv90:.2f}"
+    return KernelRecommendation(kernel, param, cv90, minimum, reason)
 
 
 def _fit_2d_gaussian_lm(patch: np.ndarray) -> Optional[dict]:
@@ -275,7 +363,9 @@ def _fit_2d_gaussian_lm(patch: np.ndarray) -> Optional[dict]:
     }
 
 
-def _detect_point_source_fwhm(L: np.ndarray, scale: float) -> Optional[Tuple[float, str]]:
+def _detect_point_source_fwhm(
+    L: np.ndarray, scale: float, origin_xy: Tuple[int, int] = (0, 0)
+) -> Optional[Tuple[float, str]]:
     """Tier 1: detect isolated point sources (moons/stars) and fit elliptical 2D Gaussian FWHM."""
     h, w = L.shape
     margin = min(max(8, int(round(4.5 * scale))), min(h, w) // 6)
@@ -297,28 +387,46 @@ def _detect_point_source_fwhm(L: np.ndarray, scale: float) -> Optional[Tuple[flo
     tmp = k[0] * np.pad(L, ((0, 0), (1, 1)), mode="edge")[:, :-2] + k[1] * L + k[2] * np.pad(L, ((0, 0), (1, 1)), mode="edge")[:, 2:]
     L_sm = k[0] * np.pad(tmp, ((1, 1), (0, 0)), mode="edge")[:-2, :] + k[1] * tmp + k[2] * np.pad(tmp, ((1, 1), (0, 0)), mode="edge")[2:, :]
 
-    r_loc = max(3, int(round(2.5 * scale)))
+    r_loc = min(margin, max(3, int(round(2.5 * scale))))
     thr = bg_med + max(10.0 * sigma_bg, 0.0012 * (pk_global - bg_med))
     cand = L_sm > thr
     cand[:margin, :] = False
     cand[h - margin :, :] = False
     cand[:, :margin] = False
     cand[:, w - margin :] = False
+    c_in = cand[1:-1, 1:-1]
+    m_c = L_sm[1:-1, 1:-1]
+    is_max = (
+        (m_c >= L_sm[:-2, :-2])
+        & (m_c >= L_sm[:-2, 1:-1])
+        & (m_c >= L_sm[:-2, 2:])
+        & (m_c >= L_sm[1:-1, :-2])
+        & (m_c >= L_sm[1:-1, 2:])
+        & (m_c >= L_sm[2:, :-2])
+        & (m_c >= L_sm[2:, 1:-1])
+        & (m_c >= L_sm[2:, 2:])
+    )
+    cand[1:-1, 1:-1] = c_in & is_max
     ys_c, xs_c = np.where(cand)
     if ys_c.size == 0:
         return None
 
+    levels = L_sm[ys_c, xs_c]
+    plateau_count = np.zeros(len(levels), dtype=np.uint8)
+    for oy in (-1, 0, 1):
+        for ox in (-1, 0, 1):
+            plateau_count += L_sm[ys_c + oy, xs_c + ox] >= 0.995 * levels
+    candidates = np.flatnonzero(plateau_count < 4)
+    order = candidates[np.argsort(levels[candidates])[::-1]]
     peaks = []
-    for y_v, x_v in zip(ys_c, xs_c):
-        y_i, x_i = int(y_v), int(x_v)
+    for idx_o in order[:400]:
+        y_i, x_i = int(ys_c[idx_o]), int(xs_c[idx_o])
         v_c = float(L_sm[y_i, x_i])
         win = L_sm[y_i - r_loc : y_i + r_loc + 1, x_i - r_loc : x_i + r_loc + 1]
         if v_c >= float(win.max()):
-            # Filter out flat plateaus / saturated cores before sorting & slicing top 40 peaks
-            win3 = L_sm[y_i - 1 : y_i + 2, x_i - 1 : x_i + 2]
-            if int(np.sum(win3 >= 0.995 * v_c)) < 4:
-                peaks.append((v_c, y_i, x_i))
-    peaks.sort(reverse=True)
+            peaks.append((v_c, y_i, x_i))
+            if len(peaks) >= 40:
+                break
 
     yy_p, xx_p = np.mgrid[0 : 2 * r + 1, 0 : 2 * r + 1].astype(np.float64) - r
     rr_p = np.hypot(xx_p, yy_p)
@@ -362,16 +470,15 @@ def _detect_point_source_fwhm(L: np.ndarray, scale: float) -> Optional[Tuple[flo
     pt_hits.sort(reverse=True, key=lambda item: item[0])
     if len(pt_hits) == 1:
         _, py, px, f = pt_hits[0]
-        est = float(np.clip(f["fwhm"], 1.5 * scale * 0.6, 8.0 * scale))
-        detail = f"点源实测 (x={px}, y={py}, {f['fwhm_maj']:.2f}×{f['fwhm_min']:.2f} px, R²={f['r2']:.4f})"
-        return est, detail
+        x0, y0 = origin_xy
+        detail = f"点源实测 (x={px + x0}, y={py + y0}, {f['fwhm_maj']:.2f}×{f['fwhm_min']:.2f} px, R²={f['r2']:.4f})"
+        return float(f["fwhm"]), detail
 
     best_snr = pt_hits[0][0]
     top = [h_i for h_i in pt_hits if h_i[0] >= 0.35 * best_snr][:5]
     med = float(np.median([h_i[3]["fwhm"] for h_i in top]))
-    est = float(np.clip(med, 1.5 * scale * 0.6, 8.0 * scale))
     detail = f"点源实测 ({len(top)} 颗星/卫星, 中值 {med:.2f} px)"
-    return est, detail
+    return med, detail
 
 
 def _bicubic_sample_2d(L: np.ndarray, sy: np.ndarray, sx: np.ndarray) -> np.ndarray:
@@ -404,125 +511,595 @@ def _bicubic_sample_2d(L: np.ndarray, sy: np.ndarray, sx: np.ndarray) -> np.ndar
     return out
 
 
-def _measure_edge_normal_fwhm(L: np.ndarray, scale: float) -> Optional[Tuple[float, str]]:
-    """Tier 2: NMS bicubic outer-edge-normal LSF FWHM measurement."""
-    h, w = L.shape
-    half_len = min(max(6.0, 5.0 * scale), min(h, w) * 0.25)
-    edge_margin = int(math.ceil(half_len)) + 2
-    if h < 2 * edge_margin + 4 or w < 2 * edge_margin + 4:
+_SIGMA_TO_FWHM = 2.0 * math.sqrt(2.0 * math.log(2.0))
+
+
+def _fit_edge_spread(s: np.ndarray, esf: np.ndarray) -> Optional[Tuple[float, float, float]]:
+    """Fit a centered erf with free plateaus and check both half-height crossings of its sampled LSF."""
+    centered = esf - esf.mean()
+    variation = float(centered @ centered)
+    if variation <= 1e-12:
         return None
 
-    in_m = max(4, min(8, min(h, w) // 8))
-    L_in = L[in_m : h - in_m, in_m : w - in_m]
-    bg_med = float(np.median(L_in))
-    dark_floor = min(bg_med, float(np.percentile(L_in, 5)))
-    pk_global = float(L_in.max())
-    if pk_global <= dark_floor + 1e-12:
+    def error(sigma: float) -> float:
+        model = np.fromiter(map(math.erf, s / (math.sqrt(2.0) * sigma)), dtype=np.float64, count=s.size)
+        model -= model.mean()
+        amplitude = float(centered @ model) / float(model @ model)
+        if amplitude <= 0.0:
+            return variation
+        residual = centered - amplitude * model
+        return float(residual @ residual)
+
+    lo, hi = 0.25, float(s[-1]) / 2.0
+    ratio = (math.sqrt(5.0) - 1.0) / 2.0
+    left, right = hi - ratio * (hi - lo), lo + ratio * (hi - lo)
+    err_left, err_right = error(left), error(right)
+    for _ in range(24):
+        if err_left <= err_right:
+            hi, right, err_right = right, left, err_left
+            left = hi - ratio * (hi - lo)
+            err_left = error(left)
+        else:
+            lo, left, err_left = left, right, err_right
+            right = lo + ratio * (hi - lo)
+            err_right = error(right)
+    sigma = (lo + hi) / 2.0
+    r2 = 1.0 - error(sigma) / variation
+    fitted_width = _SIGMA_TO_FWHM * sigma
+    if r2 < 0.985:
         return None
 
-    gy = 0.5 * (L[2:, 1:-1] - L[:-2, 1:-1])
-    gx = 0.5 * (L[1:-1, 2:] - L[1:-1, :-2])
-    gmag = np.hypot(gx, gy)
-    gmax = float(gmag.max())
-    if gmax <= 1e-12:
+    # Check the observed derivative on both sides. Only the validation derivative is lightly smoothed.
+    lsf = np.convolve(np.gradient(esf, s), [0.25, 0.5, 0.25], mode="same")
+    middle = np.flatnonzero(np.abs(s) <= max(0.75, sigma))
+    peak = int(middle[np.argmax(lsf[middle])])
+    half = 0.5 * float(lsf[peak])
+    left_side = np.flatnonzero(lsf[:peak] <= half)
+    right_side = np.flatnonzero(lsf[peak + 1:] <= half)
+    if half <= 0 or left_side.size == 0 or right_side.size == 0:
         return None
-
-    ey_all, ex_all = np.where(gmag > 0.30 * gmax)
-    if ey_all.size == 0:
+    l = int(left_side[-1])
+    r = int(peak + 1 + right_side[0])
+    if l == 0 or r == len(s) - 1:
         return None
+    xl = float(np.interp(half, lsf[l:l + 2], s[l:l + 2]))
+    xr = float(np.interp(half, lsf[r - 1:r + 1][::-1], s[r - 1:r + 1][::-1]))
+    lsf_width = xr - xl
+    if not 0.65 * fitted_width <= lsf_width <= 1.45 * fitted_width:
+        return None
+    return fitted_width, lsf_width, r2
 
+
+def _measure_edge_normal_fwhm(
+    luminance: np.ndarray, scale: float, weight: Optional[np.ndarray] = None
+) -> Optional[Tuple[float, str]]:
+    """Align outer-limb normal cuts at half contrast and fit their median edge spread function."""
+    h, w = luminance.shape
+    half_len = min(max(8.0, 7.0 * scale), min(h, w) / 6.0)
+    if half_len < 5:
+        return None
+    step = max(1, math.ceil(max(h, w) / 1024))
+    if step == 1:
+        coarse = np.asarray(luminance, dtype=np.float32)
+    else:
+        rows, cols = np.arange(0, h, step), np.arange(0, w, step)
+        counts = np.diff(np.append(rows, h))[:, None] * np.diff(np.append(cols, w))[None, :]
+        row_sums = np.add.reduceat(luminance, cols, axis=1, dtype=np.float32)
+        coarse = np.add.reduceat(row_sums, rows, axis=0) / counts.astype(np.float32)
+
+    if min(coarse.shape) < 3:
+        return None
+    sky, high = np.percentile(coarse, (10, 99.5))
+    span = max(float(high - sky), 0.1 * float(coarse.max() - sky))
+    if span <= 1e-9:
+        return None
+    gy = coarse[2:, 1:-1] - coarse[:-2, 1:-1]
+    gx = coarse[1:-1, 2:] - coarse[1:-1, :-2]
+    strength = np.hypot(gy, gx)
+    cy, cx = np.where(strength > 0.12 * strength.max())
+    order = np.argsort(strength[cy, cx])[::-1]
     ds = 0.25
-    s_grid = np.arange(-half_len, half_len + 0.01, ds)
-    bg_samples = max(6, len(s_grid) // 8)
-    ofw = []
-    gm_h, gm_w = gmag.shape
-
-    for ey_i, ex_i in zip(ey_all, ex_all):
-        ei_y, ei_x = int(ey_i), int(ex_i)
-        ey, ex = ei_y + 1, ei_x + 1
-        if ey < edge_margin or ey >= h - edge_margin or ex < edge_margin or ex >= w - edge_margin:
+    grid = np.arange(-int(half_len / ds), int(half_len / ds) + 1) * ds
+    search = max(2.0, 1.5 * step)
+    radius = int(math.ceil((half_len + search + 3) / ds))
+    probe = np.arange(-radius, radius + 1) * ds
+    search_idx = np.flatnonzero(np.abs(probe) <= search)
+    tail_count = max(5, len(grid) // 7)
+    spacing = max(3.0 * scale, 2.0 * step)
+    occupied = set()
+    profiles = []
+    for i in order[:2000]:
+        ky, kx = int(cy[i]), int(cx[i])
+        ey, ex = (ky + 1) * step + (step - 1) / 2, (kx + 1) * step + (step - 1) / 2
+        cell = (int(ey / spacing), int(ex / spacing))
+        if cell in occupied:
+            continue
+        g = float(strength[ky, kx])
+        ny, nx = float(gy[ky, kx]) / g, float(gx[ky, kx]) / g
+        py, px = ey + probe * ny, ex + probe * nx
+        if py.min() < 1 or px.min() < 1 or py.max() >= h - 2 or px.max() >= w - 2:
+            continue
+        samples = _bicubic_sample_2d(luminance, py, px)
+        gradient = np.convolve(np.gradient(samples), [0.25, 0.5, 0.25], mode="same")
+        edge = float(probe[search_idx[np.argmax(gradient[search_idx])]])
+        profile = np.interp(edge + grid, probe, samples)
+        dark, light = float(np.median(profile[:tail_count])), float(np.median(profile[-tail_count:]))
+        contrast = light - dark
+        if contrast < 0.10 * span or dark > sky + 0.15 * span:
+            continue
+        if max(np.std(profile[:tail_count]), np.std(profile[-tail_count:])) > 0.12 * contrast:
             continue
 
-        gm = float(gmag[ei_y, ei_x])
-        ny, nx = float(gy[ei_y, ei_x]) / gm, float(gx[ei_y, ei_x]) / gm
-        py_f, px_f = int(round(ei_y + ny)), int(round(ei_x + nx))
-        py_b, px_b = int(round(ei_y - ny)), int(round(ei_x - nx))
-        if (
-            0 <= py_f < gm_h and 0 <= px_f < gm_w and gm < float(gmag[py_f, px_f])
-        ) or (
-            0 <= py_b < gm_h and 0 <= px_b < gm_w and gm < float(gmag[py_b, px_b])
-        ):
+        normalized = (profile - dark) / contrast
+        crossings = np.flatnonzero((normalized[:-1] < 0.5) & (normalized[1:] >= 0.5))
+        if crossings.size == 0:
             continue
+        j = int(crossings[np.argmin(np.abs(grid[crossings]))])
+        center = edge + float(np.interp(0.5, normalized[j:j + 2], grid[j:j + 2]))
+        if abs(center - edge) > 2.0:
+            continue
+        sy, sx = ey + (center + grid) * ny, ex + (center + grid) * nx
+        if weight is not None:
+            iy, ix = np.floor(sy).astype(np.intp), np.floor(sx).astype(np.intp)
+            # A missing sample in the bicubic footprint would create or sharpen a false edge.
+            if not all(np.all(weight[iy + dy, ix + dx] > 1e-12) for dy in (-1, 0, 1, 2) for dx in (-1, 0, 1, 2)):
+                continue
+        profiles.append((_bicubic_sample_2d(luminance, sy, sx) - dark) / contrast)
+        occupied.add(cell)
+        if len(profiles) >= 64:
+            break
 
-        prof = _bicubic_sample_2d(L, ey + s_grid * ny, ex + s_grid * nx)
-        if float(prof[:bg_samples].min()) > dark_floor + 0.08 * (pk_global - dark_floor):
-            continue
-
-        dprof = (prof[2:] - prof[:-2]) / (2.0 * ds)
-        c_idx = len(dprof) // 2
-        w_lo = max(1, c_idx - 4)
-        w_hi = min(len(dprof) - 1, c_idx + 5)
-        if w_hi <= w_lo:
-            continue
-        i = w_lo + int(np.argmax(dprof[w_lo:w_hi]))
-        if abs(i - c_idx) > 2:
-            continue
-
-        y_m, y_0, y_p = float(dprof[i - 1]), float(dprof[i]), float(dprof[i + 1])
-        denom = y_m - 2.0 * y_0 + y_p
-        delta = float(np.clip(0.5 * (y_m - y_p) / denom, -0.5, 0.5)) if abs(denom) > 1e-12 else 0.0
-        i_sub = i + delta
-        pk = y_0 - 0.25 * (y_m - y_p) * delta
-        if pk <= 0.25 * gmax:
-            continue
-
-        half = 0.5 * pk
-        l = i
-        while l > 0 and dprof[l] > half:
-            l -= 1
-        if l == 0:
-            continue
-        xl = l + (half - float(dprof[l])) / max(float(dprof[l + 1] - dprof[l]), 1e-12)
-        fw_raw = 2.0 * (i_sub - xl) * ds
-        fw_corr = math.sqrt(max(fw_raw * fw_raw - 0.34 * 0.34, 0.25))
-        ofw.append(fw_corr)
-
-    if len(ofw) < 8:
+    if len(profiles) < 12:
         return None
-    est = float(np.clip(float(np.percentile(ofw, 35)), 1.5 * scale * 0.6, 8.0 * scale))
-    return est, f"边缘法线实测 ({len(ofw)} 处外缘法线切片)"
+    fit = _fit_edge_spread(grid, np.median(profiles, axis=0))
+    if fit is None:
+        return None
+    fitted, measured, r2 = fit
+    return fitted, f"外缘 ESF 拟合 ({len(profiles)} 条法线，双侧 LSF {measured:.2f} px，R²={r2:.4f})"
 
 
 def _measure_empirical_fwhm(
-    img_0to1: np.ndarray, is_color: bool, scale: float, kernel: str, param: float
+    img_0to1: np.ndarray, is_color: bool, scale: float, kernel: str, param: float,
+    weight_map: Optional[np.ndarray] = None, *, prefer_limb: bool = False,
 ) -> Tuple[float, str, str]:
-    """
-    Estimate effective PSF FWHM (in output drizzled pixels) via a 3-tier hierarchy:
-      1. Isolated point-source 2D elliptical Gaussian fit (moons/stars)
-      2. NMS bicubic outer-edge-normal LSF measurement
-      3. Theoretical pixel + drop kernel floor
-    """
-    L = img_0to1.mean(axis=-1) if is_color and img_0to1.ndim == 3 else img_0to1
-    L = np.asarray(L, dtype=np.float64)
-
-    pt_res = _detect_point_source_fwhm(L, scale)
-    if pt_res is not None:
-        return pt_res[0], "point_source", pt_res[1]
-
-    edge_res = _measure_edge_normal_fwhm(L, scale)
-    if edge_res is not None:
-        return edge_res[0], "edge_normal", edge_res[1]
-
+    """Estimate the effective output PSF and distinguish measured widths from the sampling floor."""
+    color = is_color and img_0to1.ndim == 3
+    # Green has twice the Bayer sampling density and avoids blending residual color misregistration into the edge.
+    luminance = img_0to1[:, :, 1] if color else img_0to1
+    weight = weight_map[:, :, 1] if color and weight_map is not None and weight_map.ndim == 3 else weight_map
     sig_pix = scale / math.sqrt(12.0)
     sig_k = (param * scale) if kernel == "gaussian" else (param * scale / math.sqrt(12.0))
-    est = float(2.354820045 * math.hypot(sig_pix, sig_k))
-    return est, "theoretical", "理论像元+核下限估算"
+    floor = _SIGMA_TO_FWHM * math.hypot(sig_pix, sig_k)
+    floor_detail = f"像元响应与投影核的高斯等效下限 {floor:.2f} px"
+
+    def measure_point() -> Optional[Tuple[float, str]]:
+        h, w = luminance.shape
+        tile_width, tile_height = min(w, 1024), min(h, 1024)
+        x0 = y0 = 0
+        if h * w > 2_000_000:
+            # Limit native-resolution point fitting to a tile. The separate ESF search uses the full field.
+            step = max(2, min(h, w) // 256)
+            view = luminance[::step, ::step]
+            edge = np.hypot(view[2:, 1:-1] - view[:-2, 1:-1], view[1:-1, 2:] - view[1:-1, :-2])
+            by, bx = np.unravel_index(int(np.argmax(edge)), edge.shape)
+            y0 = max(0, min(h - tile_height, (by + 1) * step - tile_height // 2))
+            x0 = max(0, min(w - tile_width, (bx + 1) * step - tile_width // 2))
+            tile = img_0to1[y0:y0 + tile_height, x0:x0 + tile_width]
+        else:
+            tile = img_0to1
+        point_plane = tile.mean(axis=-1, dtype=np.float64) if color else np.asarray(tile, dtype=np.float64)
+        return _detect_point_source_fwhm(point_plane, scale, (x0, y0))
+
+    methods = ("edge_esf", "point_source") if prefer_limb else ("point_source", "edge_esf")
+    below_floor = None
+    for method in methods:
+        measured = _measure_edge_normal_fwhm(luminance, scale, weight) if method == "edge_esf" else measure_point()
+        if measured is None:
+            continue
+        width, detail = measured
+        if width < floor:
+            below_floor = f"{floor_detail}，拟合值 {width:.2f} px 低于下限 · {detail}"
+            continue
+        return width, method, f"{detail} · {floor_detail}"
+    return floor, "theoretical", below_floor or f"{floor_detail}，未取得有效的点源或外缘拟合"
+
+
+def _splat_separable_2d(
+    out_num: np.ndarray,
+    out_den: np.ndarray,
+    val_2d: np.ndarray,
+    w_2d: np.ndarray,
+    yc: np.ndarray,
+    xc: np.ndarray,
+    kernel: str,
+    param: float,
+    scale: float,
+    fw: float,
+) -> bool:
+    """
+    Sparse 1D separable Gaussian/Square Drizzle splatting into float32 (oh, ow) slices.
+    Algebraically identical to `fw * (Oy.T @ (val_2d * w_2d) @ Ox)` without dense matrix allocation.
+    Return whether the kernel footprint intersects the output on both axes.
+    """
+    oh, ow = out_num.shape
+    if kernel == "gaussian":
+        sig_out = scale * param
+        lim = _GAUSSIAN_TRUNCATION * sig_out
+        rad = int(math.ceil(lim + 0.5))
+    elif kernel == "square":
+        half_drop = 0.5 * scale * param
+        rad = int(math.ceil(half_drop + 0.5))
+    else:
+        raise ValueError(f"Unsupported kernel: {kernel}")
+
+    yc_arr = np.asarray(yc, dtype=np.float64)
+    xc_arr = np.asarray(xc, dtype=np.float64)
+    r_idx = np.where((yc_arr + rad + 0.5 >= 0.0) & (yc_arr - rad - 0.5 < float(oh)))[0]
+    c_idx = np.where((xc_arr + rad + 0.5 >= 0.0) & (xc_arr - rad - 0.5 < float(ow)))[0]
+    if r_idx.size == 0 or c_idx.size == 0:
+        return False
+
+    r0, r1 = int(r_idx[0]), int(r_idx[-1]) + 1
+    c0, c1 = int(c_idx[0]), int(c_idx[-1]) + 1
+    yc_s = yc_arr[r0:r1]
+    xc_s = xc_arr[c0:c1]
+    w_s = np.asarray(w_2d[r0:r1, c0:c1], dtype=np.float32)
+    v_s = np.asarray(val_2d[r0:r1, c0:c1], dtype=np.float32) * w_s
+
+    sh_s = r1 - r0
+    sw_s = c1 - c0
+    tmp_num = np.zeros((sh_s, ow), dtype=np.float32)
+    tmp_den = np.zeros((sh_s, ow), dtype=np.float32)
+    hits_x = hits_y = False
+
+    is_reg = False
+    if sw_s >= 2 and sh_s >= 2:
+        step_xf = float(xc_s[1] - xc_s[0])
+        step_yf = float(yc_s[1] - yc_s[0])
+        step_x = int(round(step_xf))
+        step_y = int(round(step_yf))
+        if (
+            step_x >= 1
+            and step_y >= 1
+            and abs(step_xf - step_x) < 1e-9
+            and abs(step_yf - step_y) < 1e-9
+            and np.allclose(np.diff(xc_s), step_xf, rtol=0.0, atol=1e-9)
+            and np.allclose(np.diff(yc_s), step_yf, rtol=0.0, atol=1e-9)
+        ):
+            is_reg = True
+
+    if is_reg:
+        x0_f = float(xc_s[0])
+        y0_f = float(yc_s[0])
+        ix0_0 = int(math.floor(x0_f + 0.5))
+        iy0_0 = int(math.floor(y0_f + 0.5))
+        dx_base = float(ix0_0) - x0_f
+        dy_base = float(iy0_0) - y0_f
+
+        if kernel == "gaussian":
+            inv_2sig2 = 0.5 / (sig_out * sig_out)
+            for dx in range(-rad, rad + 1):
+                d = dx_base + dx
+                if abs(d) > lim:
+                    continue
+                wx = np.float32(math.exp(-d * d * inv_2sig2))
+                t0 = ix0_0 + dx
+                cs = max(0, (-t0 + step_x - 1) // step_x)
+                ce = min(sw_s, (ow - 1 - t0) // step_x + 1)
+                if ce <= cs:
+                    continue
+                tx0 = t0 + cs * step_x
+                tx1 = t0 + (ce - 1) * step_x + 1
+                hits_x = True
+                tmp_num[:, tx0:tx1:step_x] += wx * v_s[:, cs:ce]
+                tmp_den[:, tx0:tx1:step_x] += wx * w_s[:, cs:ce]
+
+            for dy in range(-rad, rad + 1):
+                d = dy_base + dy
+                if abs(d) > lim:
+                    continue
+                wy = np.float32(math.exp(-d * d * inv_2sig2) * fw)
+                t0 = iy0_0 + dy
+                rs = max(0, (-t0 + step_y - 1) // step_y)
+                re = min(sh_s, (oh - 1 - t0) // step_y + 1)
+                if re <= rs:
+                    continue
+                ty0 = t0 + rs * step_y
+                ty1 = t0 + (re - 1) * step_y + 1
+                hits_y = True
+                out_num[ty0:ty1:step_y, :] += wy * tmp_num[rs:re, :]
+                out_den[ty0:ty1:step_y, :] += wy * tmp_den[rs:re, :]
+        else:
+            for dx in range(-rad, rad + 1):
+                t0 = ix0_0 + dx
+                t0_f = float(t0)
+                wx_val = min(x0_f + half_drop, t0_f + 0.5) - max(x0_f - half_drop, t0_f - 0.5)
+                if wx_val <= 0.0:
+                    continue
+                wx = np.float32(wx_val)
+                cs = max(0, (-t0 + step_x - 1) // step_x)
+                ce = min(sw_s, (ow - 1 - t0) // step_x + 1)
+                if ce <= cs:
+                    continue
+                tx0 = t0 + cs * step_x
+                tx1 = t0 + (ce - 1) * step_x + 1
+                hits_x = True
+                tmp_num[:, tx0:tx1:step_x] += wx * v_s[:, cs:ce]
+                tmp_den[:, tx0:tx1:step_x] += wx * w_s[:, cs:ce]
+
+            for dy in range(-rad, rad + 1):
+                t0 = iy0_0 + dy
+                t0_f = float(t0)
+                wy_val = min(y0_f + half_drop, t0_f + 0.5) - max(y0_f - half_drop, t0_f - 0.5)
+                if wy_val <= 0.0:
+                    continue
+                wy = np.float32(wy_val * fw)
+                t0 = iy0_0 + dy
+                rs = max(0, (-t0 + step_y - 1) // step_y)
+                re = min(sh_s, (oh - 1 - t0) // step_y + 1)
+                if re <= rs:
+                    continue
+                ty0 = t0 + rs * step_y
+                ty1 = t0 + (re - 1) * step_y + 1
+                hits_y = True
+                out_num[ty0:ty1:step_y, :] += wy * tmp_num[rs:re, :]
+                out_den[ty0:ty1:step_y, :] += wy * tmp_den[rs:re, :]
+        return hits_x and hits_y
+
+    ix0 = np.floor(xc_s + 0.5).astype(np.int32)
+    iy0 = np.floor(yc_s + 0.5).astype(np.int32)
+    unique_x = (ix0.size <= 1) or bool(np.all(np.diff(ix0) >= 1))
+    unique_y = (iy0.size <= 1) or bool(np.all(np.diff(iy0) >= 1))
+
+    if kernel == "gaussian":
+        inv_2sig2 = 0.5 / (sig_out * sig_out)
+        for dx in range(-rad, rad + 1):
+            tx = ix0 + dx
+            d_x = tx.astype(np.float64) - xc_s
+            inb = (tx >= 0) & (tx < ow) & (np.abs(d_x) <= lim)
+            if not np.any(inb):
+                continue
+            wx = np.exp(-(d_x[inb] ** 2) * inv_2sig2).astype(np.float32)
+            tx_v = tx[inb]
+            hits_x = True
+            if unique_x:
+                tmp_num[:, tx_v] += v_s[:, inb] * wx[None, :]
+                tmp_den[:, tx_v] += w_s[:, inb] * wx[None, :]
+            else:
+                np.add.at(tmp_num, (slice(None), tx_v), v_s[:, inb] * wx[None, :])
+                np.add.at(tmp_den, (slice(None), tx_v), w_s[:, inb] * wx[None, :])
+
+        for dy in range(-rad, rad + 1):
+            ty = iy0 + dy
+            d_y = ty.astype(np.float64) - yc_s
+            inb = (ty >= 0) & (ty < oh) & (np.abs(d_y) <= lim)
+            if not np.any(inb):
+                continue
+            wy = (np.exp(-(d_y[inb] ** 2) * inv_2sig2) * fw).astype(np.float32)
+            ty_v = ty[inb]
+            hits_y = True
+            if unique_y:
+                out_num[ty_v, :] += tmp_num[inb, :] * wy[:, None]
+                out_den[ty_v, :] += tmp_den[inb, :] * wy[:, None]
+            else:
+                np.add.at(out_num, ty_v, tmp_num[inb, :] * wy[:, None])
+                np.add.at(out_den, ty_v, tmp_den[inb, :] * wy[:, None])
+    else:
+        for dx in range(-rad, rad + 1):
+            tx = ix0 + dx
+            tx_f = tx.astype(np.float64)
+            wx_raw = np.minimum(xc_s + half_drop, tx_f + 0.5) - np.maximum(xc_s - half_drop, tx_f - 0.5)
+            inb = (tx >= 0) & (tx < ow) & (wx_raw > 0.0)
+            if not np.any(inb):
+                continue
+            wx = wx_raw[inb].astype(np.float32)
+            tx_v = tx[inb]
+            hits_x = True
+            if unique_x:
+                tmp_num[:, tx_v] += v_s[:, inb] * wx[None, :]
+                tmp_den[:, tx_v] += w_s[:, inb] * wx[None, :]
+            else:
+                np.add.at(tmp_num, (slice(None), tx_v), v_s[:, inb] * wx[None, :])
+                np.add.at(tmp_den, (slice(None), tx_v), w_s[:, inb] * wx[None, :])
+
+        for dy in range(-rad, rad + 1):
+            ty = iy0 + dy
+            ty_f = ty.astype(np.float64)
+            wy_raw = np.minimum(yc_s + half_drop, ty_f + 0.5) - np.maximum(yc_s - half_drop, ty_f - 0.5)
+            inb = (ty >= 0) & (ty < oh) & (wy_raw > 0.0)
+            if not np.any(inb):
+                continue
+            wy = (wy_raw[inb] * fw).astype(np.float32)
+            ty_v = ty[inb]
+            hits_y = True
+            if unique_y:
+                out_num[ty_v, :] += tmp_num[inb, :] * wy[:, None]
+                out_den[ty_v, :] += tmp_den[inb, :] * wy[:, None]
+            else:
+                np.add.at(out_num, ty_v, tmp_num[inb, :] * wy[:, None])
+                np.add.at(out_den, ty_v, tmp_den[inb, :] * wy[:, None])
+    return hits_x and hits_y
+
+
+def _rotated_square_overlap(
+    dx: np.ndarray, dy: np.ndarray, cosine: float, sine: float, half_drop: float
+) -> np.ndarray:
+    """Area of a rotated drop intersecting unit pixels centered at (dx, dy) relative to the drop."""
+    if min(abs(cosine), abs(sine)) <= 1e-14:
+        wx = np.maximum(0.0, np.minimum(half_drop, dx + 0.5) - np.maximum(-half_drop, dx - 0.5))
+        wy = np.maximum(0.0, np.minimum(half_drop, dy + 0.5) - np.maximum(-half_drop, dy - 0.5))
+        return wx * wy
+
+    abs_x, abs_y = np.abs(dx), np.abs(dy)
+    abs_u = np.abs(cosine * dx + sine * dy)
+    abs_v = np.abs(-sine * dx + cosine * dy)
+    axis_sum = abs(cosine) + abs(sine)
+    drop_extent = half_drop * axis_sum
+    pixel_extent = 0.5 * axis_sum
+    overlap = (
+        (abs_x < drop_extent + 0.5) & (abs_y < drop_extent + 0.5)
+        & (abs_u < half_drop + pixel_extent) & (abs_v < half_drop + pixel_extent)
+    )
+    pixel_inside = (abs_u + pixel_extent <= half_drop) & (abs_v + pixel_extent <= half_drop)
+    drop_inside = (abs_x + drop_extent <= 0.5) & (abs_y + drop_extent <= 0.5)
+    drop_area = (2.0 * half_drop) ** 2
+    area = np.zeros(dx.shape, dtype=np.float64)
+    area[pixel_inside] = 1.0
+    area[drop_inside] = drop_area
+    partial = overlap & ~pixel_inside & ~drop_inside
+    if not np.any(partial):
+        return area
+
+    # Green's theorem: integrate the height clipped to the output pixel along each
+    # of the drop's four oriented edges. On each edge the clipped height is piecewise linear.
+    x_left = dx[partial] - 0.5
+    x_right = x_left + 1.0
+    y_bottom = dy[partial] - 0.5
+    integral = np.zeros_like(x_left)
+    x_start = half_drop * (sine - cosine)
+    y_start = -half_drop * (sine + cosine)
+    edge_x, edge_y = 2.0 * half_drop * cosine, 2.0 * half_drop * sine
+    for ex, ey in ((edge_x, edge_y), (-edge_y, edge_x), (-edge_x, -edge_y), (edge_y, -edge_x)):
+        if ex != 0.0:
+            t_left = (x_left - x_start) / ex
+            t_right = (x_right - x_start) / ex
+            if ex < 0:
+                t_left, t_right = t_right, t_left
+            t0 = np.clip(t_left, 0.0, 1.0)
+            t1 = np.clip(t_right, 0.0, 1.0)
+            z0 = y_start + ey * t0 - y_bottom
+            z1 = y_start + ey * t1 - y_bottom
+            lower, upper = np.minimum(z0, z1), np.maximum(z0, z1)
+            lo, hi = np.clip(lower, 0.0, 1.0), np.clip(upper, 0.0, 1.0)
+            # Integral of the clipped ramp plus any plateau above its upper end.
+            ramp = 0.5 * (hi + lo) * (hi - lo)
+            plateau = np.maximum(upper - np.maximum(lower, 1.0), 0.0)
+            dz = upper - lower
+            mean_height = np.divide(ramp + plateau, dz, out=lo, where=dz > 0.0)
+            integral -= ex * (t1 - t0) * mean_height
+        x_start += ex
+        y_start += ey
+    area[partial] = np.clip(integral, 0.0, min(1.0, drop_area))
+    return area
+
+
+def _splat_rotated_2d(
+    out_num: np.ndarray,
+    out_den: np.ndarray,
+    values: np.ndarray,
+    weights: Optional[np.ndarray],
+    y_source: np.ndarray,
+    x_source: np.ndarray,
+    cosine: float,
+    sine: float,
+    kernel: str,
+    param: float,
+    scale: float,
+    fw: float,
+    cancel_flag: Optional[Callable[[], bool]],
+) -> bool:
+    """Rotate source coordinates in output-pixel units and scatter only the local footprint."""
+    if not values.size:
+        return False
+    oh, ow = out_num.shape
+    sigma = scale * param
+    if kernel == "gaussian":
+        # The output-axis truncation matches the separable zero-rotation path.
+        limit = _GAUSSIAN_TRUNCATION * sigma
+        extent = limit
+        inv_2sig2 = 0.5 / (sigma * sigma)
+    elif kernel == "square":
+        half_drop = 0.5 * scale * param
+        extent = half_drop * (abs(cosine) + abs(sine)) + 0.5
+    else:
+        raise ValueError(f"Unsupported kernel: {kernel}")
+    radius = math.ceil(extent)
+    offsets = np.arange(-radius, radius + 1)
+    num_flat, den_flat = out_num.reshape(-1), out_den.reshape(-1)
+    pitch = min(np.diff(x_source).min(initial=np.inf), np.diff(y_source).min(initial=np.inf))
+    # At wider spacing, two centers cannot round into the same unit pixel for a given tap.
+    unique_targets = pitch > math.sqrt(2.0)
+
+    def accumulate(flat: np.ndarray, numerator: np.ndarray, denominator: np.ndarray) -> None:
+        if unique_targets:
+            num_flat[flat] += numerator
+            den_flat[flat] += denominator
+        else:
+            np.add.at(num_flat, flat, numerator)
+            np.add.at(den_flat, flat, denominator)
+
+    def gaussian_taps(centers: np.ndarray, rounded: np.ndarray, length: int) -> np.ndarray:
+        target = rounded[None, :] + offsets[:, None]
+        delta = target - centers[None, :]
+        valid = (target >= 0) & (target < length) & (np.abs(delta) <= limit)
+        return np.where(valid, np.exp(-delta * delta * inv_2sig2), 0.0)
+
+    rows_per_tile = max(1, 65536 // x_source.size)
+    used = False
+    x = x_source[None, :]
+    for first in range(0, y_source.size, rows_per_tile):
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+        last = min(first + rows_per_tile, y_source.size)
+        y = y_source[first:last, None]
+        xc = cosine * x - sine * y + ow / 2.0
+        yc = sine * x + cosine * y + oh / 2.0
+        visible = (xc >= -extent) & (xc <= ow - 1 + extent) & (yc >= -extent) & (yc <= oh - 1 + extent)
+        if weights is not None:
+            local_weights = weights[first:last]
+            visible &= local_weights > 0
+        if not np.any(visible):
+            continue
+        xc, yc = xc[visible], yc[visible]
+        sample_weights = np.full(xc.shape, fw) if weights is None else fw * local_weights[visible]
+        weighted_samples = values[first:last][visible] * sample_weights
+        ix, iy = np.floor(xc + 0.5).astype(np.intp), np.floor(yc + 0.5).astype(np.intp)
+        if kernel == "gaussian":
+            wx = gaussian_taps(xc, ix, ow)
+            wy = gaussian_taps(yc, iy, oh)
+            flat_centers = iy * ow + ix
+            for dy, wy_tap in zip(offsets, wy):
+                if not np.any(wy_tap):
+                    continue
+                for dx, wx_tap in zip(offsets, wx):
+                    footprint = wy_tap * wx_tap
+                    support = footprint > 0.0
+                    if not np.any(support):
+                        continue
+                    flat = flat_centers[support] + dy * ow + dx
+                    tap = footprint[support]
+                    accumulate(flat, tap * weighted_samples[support], tap * sample_weights[support])
+                    used = True
+            continue
+
+        for dy in offsets:
+            ty = iy + dy
+            valid_y = (ty >= 0) & (ty < oh) & (np.abs(ty - yc) <= extent)
+            if not np.any(valid_y):
+                continue
+            for dx in offsets:
+                tx = ix + dx
+                valid = valid_y & (tx >= 0) & (tx < ow) & (np.abs(tx - xc) <= extent)
+                if not np.any(valid):
+                    continue
+                valid_idx = np.flatnonzero(valid)
+                ddx, ddy = tx[valid_idx] - xc[valid_idx], ty[valid_idx] - yc[valid_idx]
+                footprint = _rotated_square_overlap(ddx, ddy, cosine, sine, half_drop)
+                positive = footprint > 0.0
+                if not np.any(positive):
+                    continue
+                valid_idx = valid_idx[positive]
+                tap = footprint[positive]
+                flat = ty[valid_idx] * ow + tx[valid_idx]
+                accumulate(flat, tap * weighted_samples[valid_idx], tap * sample_weights[valid_idx])
+                used = True
+    return used
 
 
 def _run_lunar_multi_ap_drizzle(
     dataset: ExtractedDataset,
     align_res: AlignmentResult,
-    selected_indices: np.ndarray,
+    plan: LunarSamplingPlan,
     is_color: bool,
     bayer_pattern: str,
     scale: float,
@@ -531,10 +1108,6 @@ def _run_lunar_multi_ap_drizzle(
     kernel: str,
     param: float,
     use_flux_norm: bool,
-    use_quality_weights: bool,
-    use_rgb_align: bool,
-    derot_rate_deg_per_min: float,
-    epoch_offset_deg: float,
     keep_frac: Optional[float],
     report: Callable[[int, str], None],
     cancel_flag: Optional[Callable[[], bool]],
@@ -547,27 +1120,9 @@ def _run_lunar_multi_ap_drizzle(
     ch, cw = dataset.crop_h, dataset.crop_w
     out_cy, out_cx = out_h / 2.0, out_w / 2.0
 
-    inc_idx = np.where(dataset.included)[0]
-    if keep_frac is None:
-        eff_keep_frac = float(len(selected_indices)) / max(float(inc_idx.size), 1.0)
-    else:
-        eff_keep_frac = float(np.clip(keep_frac, 0.01, 1.0))
-
-    if is_color and use_rgb_align:
-        disp_scale = scale / 2.0
-        rgb_shifts = {
-            0: (align_res.rgb_offsets_2x[0][0] * disp_scale, align_res.rgb_offsets_2x[0][1] * disp_scale),
-            1: (0.0, 0.0),
-            2: (align_res.rgb_offsets_2x[2][0] * disp_scale, align_res.rgb_offsets_2x[2][1] * disp_scale),
-        }
-    else:
-        rgb_shifts = {c: (0.0, 0.0) for c in range(n_ch)}
-
-    inc_ts = dataset.timestamps_sec[dataset.included]
-    t_mid = 0.5 * (float(inc_ts.min()) + float(inc_ts.max())) if inc_ts.size > 0 else 0.0
-    rate_per_sec = derot_rate_deg_per_min / 60.0
-    thetas_all = -rate_per_sec * (dataset.timestamps_sec - t_mid) + epoch_offset_deg
-    has_rotation = bool(np.any(np.abs(thetas_all[inc_idx]) > 1e-4))
+    eff_keep_frac = 1.0 if keep_frac is None else float(np.clip(keep_frac, 0.01, 1.0))
+    rgb_shifts = plan.rgb_offsets_raw * scale
+    has_rotation = plan.has_rotation
 
     ap_sz = lunar.ap_size
     half = ap_sz // 2
@@ -575,69 +1130,48 @@ def _run_lunar_multi_ap_drizzle(
 
     # 2D sin^2 Hann blending weight so 50%-overlapping APs sum cleanly without seams
     h1d = np.sin(math.pi * (np.arange(ap_sz, dtype=np.float64) + 0.5) / ap_sz) ** 2
-    W_ap = np.maximum(0.02, np.outer(h1d, h1d))
+    W_ap = np.maximum(0.02, np.outer(h1d, h1d)).astype(np.float32)
 
     if is_color:
-        r_m, g_m, b_m = bayer_masks(ap_sz, ap_sz, bayer_pattern)
-        ch_masks_ap = [r_m.astype(np.float64) * W_ap, g_m.astype(np.float64) * W_ap, b_m.astype(np.float64) * W_ap]
+        slices = bayer_channel_slices(bayer_pattern)
+        r_sy, r_sx = slices["R"]
+        g1_sy, g1_sx = slices["G1"]
+        g2_sy, g2_sx = slices["G2"]
+        b_sy, b_sx = slices["B"]
+        ch_slices = (
+            [(r_sy, r_sx, np.ascontiguousarray(W_ap[r_sy::2, r_sx::2]))],
+            [
+                (g1_sy, g1_sx, np.ascontiguousarray(W_ap[g1_sy::2, g1_sx::2])),
+                (g2_sy, g2_sx, np.ascontiguousarray(W_ap[g2_sy::2, g2_sx::2])),
+            ],
+            [(b_sy, b_sx, np.ascontiguousarray(W_ap[b_sy::2, b_sx::2]))],
+        )
     else:
-        ch_masks_ap = [W_ap]
+        ch_slices = ([(0, 0, W_ap)],)
 
     dx_frame = (align_res.shifts_xy[:, 0] - dataset.origins[:, 0]) - (cw / 2.0)
     dy_frame = (align_res.shifts_xy[:, 1] - dataset.origins[:, 1]) - (ch / 2.0)
     ap_offs = np.arange(ap_sz, dtype=np.float64)
+    stride = 2 if is_color else 1
 
-    num = np.zeros((out_h, out_w, n_ch), dtype=np.float64)
-    den = np.zeros((out_h, out_w, n_ch), dtype=np.float64)
+    num = np.zeros((n_ch, out_h, out_w), dtype=np.float32)
+    den = np.zeros((n_ch, out_h, out_w), dtype=np.float32)
     used_frame_set: set[int] = set()
 
-    half_drop = 0.5 * scale * param
-    sig_out = scale * param
-    pad_out = int(math.ceil((half + 5.0) * scale + 2.5 * scale * max(param, 1.0) + 4.0))
+    pad_out = int(math.ceil((half + 5.0) * scale + _GAUSSIAN_TRUNCATION * scale * max(param, 1.0) + 4.0))
 
-    if has_rotation:
-        yy_ap, xx_ap = np.mgrid[0:ap_sz, 0:ap_sz]
-        if is_color:
-            r_m, g_m, b_m = bayer_masks(ap_sz, ap_sz, bayer_pattern)
-            masks_bool = [r_m, g_m, b_m]
-        else:
-            masks_bool = [np.ones((ap_sz, ap_sz), dtype=bool)]
-        ch_coords = [(yy_ap[mb].astype(np.float64), xx_ap[mb].astype(np.float64), W_ap[mb], mb) for mb in masks_bool]
-        num_flat = np.zeros((n_ch, out_h * out_w), dtype=np.float64)
-        den_flat = np.zeros((n_ch, out_h * out_w), dtype=np.float64)
-        if kernel == "gaussian":
-            inv_2sig2 = 0.5 / (sig_out * sig_out)
-            rad_px = int(math.ceil(2.5 * sig_out))
-            r_lim2 = (2.5 * sig_out) ** 2
-        else:
-            rad_px = int(math.ceil(half_drop * math.sqrt(2.0) + 0.5))
-        offsets = [(dy, dx) for dy in range(-rad_px, rad_px + 1) for dx in range(-rad_px, rad_px + 1)]
+    criteria = "局部锐度与 R/B 相位" if is_color else "局部锐度"
+    report(8, f"月面多点 AP Drizzle ({M} 个 AP, {criteria}选帧，局部保留 {int(round(eff_keep_frac * 100))}%)...")
+    rep_step_m = max(1, M // 30)
 
-    report(8, f"月面多点 AP Drizzle ({M} 个 AP, 局部保留 Top {int(round(eff_keep_frac * 100))}% )...")
-
-    for m in range(M):
+    for m, ap in enumerate(plan.aps):
         if cancel_flag and cancel_flag():
             raise InterruptedError("已取消")
-        cand = inc_idx[lunar.ap_valid[m, inc_idx]]
-        if cand.size == 0:
+        top_cand = ap.indices
+        if not top_cand.size:
             continue
-        n_keep_ap = max(1, int(round(cand.size * eff_keep_frac)))
-        if n_keep_ap < cand.size:
-            q_cand = lunar.ap_quality[m, cand]
-            top_pos = np.argsort(q_cand)[-n_keep_ap:]
-            top_cand = cand[np.sort(top_pos)]
-        else:
-            top_cand = cand
-        for k in top_cand:
-            used_frame_set.add(int(k))
 
         ax, ay = float(lunar.ap_centers[m, 0]), float(lunar.ap_centers[m, 1])
-        if use_quality_weights:
-            qs = lunar.ap_quality[m, top_cand]
-            iqr_q = max(float(np.percentile(qs, 75) - np.percentile(qs, 25)), 1e-6)
-            fw_arr = np.clip(1.0 + 0.35 * ((qs - float(np.median(qs))) / iqr_q), 0.4, 1.8)
-        else:
-            fw_arr = np.ones(len(top_cand), dtype=np.float64)
 
         fs_arr = align_res.alphas[top_cand] if use_flux_norm else np.ones(len(top_cand), dtype=np.float64)
         fs_arr = np.maximum(fs_arr, 1e-3)
@@ -652,111 +1186,91 @@ def _run_lunar_multi_ap_drizzle(
             if ox1 <= ox0 or oy1 <= oy0:
                 continue
 
-            Y_grid = np.arange(oy0, oy1, dtype=np.float64)[None, :]
-            X_grid = np.arange(ox0, ox1, dtype=np.float64)[None, :]
+        for j, k in enumerate(top_cand):
+            fw = float(ap.weights[j])
+            fs = float(fs_arr[j])
+            kx_k = ax + float(dx_frame[k]) + float(lunar.ap_shifts[m, k, 0])
+            ky_k = ay + float(dy_frame[k]) + float(lunar.ap_shifts[m, k, 1])
+            # Keep the reference window at its mapped origin and clip only its observed part.
+            # The even origin and the matching Hann slice preserve the Bayer phase at the sensor edge.
+            px0 = int(round((kx_k - half) / 2.0)) * 2
+            py0 = int(round((ky_k - half) / 2.0)) * 2
+            x0, x1 = max(0, px0), min(cw, px0 + ap_sz)
+            y0, y1 = max(0, py0), min(ch, py0 + ap_sz)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            lx0, lx1 = x0 - px0, x1 - px0
+            ly0, ly1 = y0 - py0, y1 - py0
+            frame_used = False
+            x_in = (ax - cw / 2.0) + (px0 + ap_offs[lx0:lx1] - kx_k)
+            y_in = (ay - ch / 2.0) + (py0 + ap_offs[ly0:ly1] - ky_k)
+            source = dataset.crops[k, y0:y1, x0:x1]
+            if has_rotation:
+                patch_ap = source.astype(np.float64) / fs
+                theta = math.radians(float(plan.angles_deg[k]))
+                ct, st = math.cos(theta), math.sin(theta)
+            else:
+                patch_ap = source.astype(np.float32) * np.float32(1.0 / fs)
 
-            for j, k in enumerate(top_cand):
-                fw = float(fw_arr[j])
-                fs = float(fs_arr[j])
-                kx_k = ax + float(dx_frame[k]) + float(lunar.ap_shifts[m, k, 0])
-                ky_k = ay + float(dy_frame[k]) + float(lunar.ap_shifts[m, k, 1])
-                px0 = max(0, min(cw - ap_sz, int(round((kx_k - half) / 2.0)) * 2))
-                py0 = max(0, min(ch - ap_sz, int(round((ky_k - half) / 2.0)) * 2))
-                patch_ap = dataset.crops[k, py0 : py0 + ap_sz, px0 : px0 + ap_sz].astype(np.float64) / fs
-
-                x_in = (ax - cw / 2.0) + (px0 + ap_offs - kx_k)
-                y_in = (ay - ch / 2.0) + (py0 + ap_offs - ky_k)
-
-                for c in range(n_ch):
-                    dx_c, dy_c = rgb_shifts[c]
-                    yc_out = y_in * scale + out_cy - dy_c
-                    xc_out = x_in * scale + out_cx - dx_c
-                    if kernel == "square":
-                        Oy = np.maximum(0.0, np.minimum(yc_out[:, None] + half_drop, Y_grid + 0.5) - np.maximum(yc_out[:, None] - half_drop, Y_grid - 0.5))
-                        Ox = np.maximum(0.0, np.minimum(xc_out[:, None] + half_drop, X_grid + 0.5) - np.maximum(xc_out[:, None] - half_drop, X_grid - 0.5))
+            for c in range(n_ch):
+                dx_c, dy_c = rgb_shifts[c]
+                if has_rotation:
+                    yc = y_in * scale - dy_c
+                    xc = x_in * scale - dx_c
+                    num_c, den_c = num[c], den[c]
+                else:
+                    yc = y_in * scale + out_cy - dy_c - oy0
+                    xc = x_in * scale + out_cx - dx_c - ox0
+                    num_c, den_c = num[c, oy0:oy1, ox0:ox1], den[c, oy0:oy1, ox0:ox1]
+                for sy_c, sx_c, w_sub in ch_slices[c]:
+                    y_win = slice(ly0 // stride, (ly1 + stride - 1 - sy_c) // stride)
+                    x_win = slice(lx0 // stride, (lx1 + stride - 1 - sx_c) // stride)
+                    values = patch_ap[sy_c::stride, sx_c::stride]
+                    weights = w_sub[y_win, x_win]
+                    if has_rotation:
+                        frame_used |= _splat_rotated_2d(
+                            num_c, den_c, values, weights, yc[sy_c::stride], xc[sx_c::stride],
+                            ct, st, kernel, param, scale, fw, cancel_flag,
+                        )
                     else:
-                        dy_m = np.abs(Y_grid - yc_out[:, None])
-                        dx_m = np.abs(X_grid - xc_out[:, None])
-                        Oy = np.where(dy_m <= 2.5 * sig_out, np.exp(-0.5 * (dy_m / sig_out) ** 2), 0.0)
-                        Ox = np.where(dx_m <= 2.5 * sig_out, np.exp(-0.5 * (dx_m / sig_out) ** 2), 0.0)
+                        frame_used |= _splat_separable_2d(
+                            num_c, den_c, values, weights, yc[sy_c::stride], xc[sx_c::stride], kernel, param, scale, fw,
+                        )
 
-                    m_w = ch_masks_ap[c]
-                    num[oy0:oy1, ox0:ox1, c] += fw * (Oy.T @ (patch_ap * m_w) @ Ox)
-                    den[oy0:oy1, ox0:ox1, c] += fw * (Oy.T @ m_w @ Ox)
-        else:
-            for j, k in enumerate(top_cand):
-                fw = float(fw_arr[j])
-                fs = float(fs_arr[j])
-                kx_k = ax + float(dx_frame[k]) + float(lunar.ap_shifts[m, k, 0])
-                ky_k = ay + float(dy_frame[k]) + float(lunar.ap_shifts[m, k, 1])
-                px0 = max(0, min(cw - ap_sz, int(round((kx_k - half) / 2.0)) * 2))
-                py0 = max(0, min(ch - ap_sz, int(round((ky_k - half) / 2.0)) * 2))
-                patch_ap = dataset.crops[k, py0 : py0 + ap_sz, px0 : px0 + ap_sz].astype(np.float64) / fs
-                th = math.radians(float(thetas_all[k]))
-                ct, st = math.cos(th), math.sin(th)
-                for c in range(n_ch):
-                    ys_c, xs_c, w_c, mb = ch_coords[c]
-                    vals = patch_ap[mb] * fw
-                    wv = w_c * fw
-                    dx_disp, dy_disp = rgb_shifts[c]
-                    dx_in = (ax - cw / 2.0) + (px0 + xs_c - kx_k) - (dx_disp / scale)
-                    dy_in = (ay - ch / 2.0) + (py0 + ys_c - ky_k) - (dy_disp / scale)
-                    xc = (ct * dx_in - st * dy_in) * scale + out_cx
-                    yc = (st * dx_in + ct * dy_in) * scale + out_cy
-                    ix0 = np.rint(xc).astype(np.int32)
-                    iy0 = np.rint(yc).astype(np.int32)
-                    for ody, odx in offsets:
-                        tx = ix0 + odx
-                        ty = iy0 + ody
-                        inb = (tx >= 0) & (tx < out_w) & (ty >= 0) & (ty < out_h)
-                        if not np.any(inb):
-                            continue
-                        ddx = tx[inb] - xc[inb]
-                        ddy = ty[inb] - yc[inb]
-                        if kernel == "gaussian":
-                            r2 = ddx * ddx + ddy * ddy
-                            w = np.where(r2 <= r_lim2, np.exp(-r2 * inv_2sig2), 0.0) * wv[inb]
-                        else:
-                            u = ct * ddx + st * ddy
-                            v = -st * ddx + ct * ddy
-                            wx = np.maximum(0.0, np.minimum(u + half_drop, 0.5) - np.maximum(u - half_drop, -0.5))
-                            wy = np.maximum(0.0, np.minimum(v + half_drop, 0.5) - np.maximum(v - half_drop, -0.5))
-                            w = wx * wy * wv[inb]
-                        flat = ty[inb] * out_w + tx[inb]
-                        num_flat[c] += np.bincount(flat, weights=w * vals[inb], minlength=out_h * out_w)
-                        den_flat[c] += np.bincount(flat, weights=w, minlength=out_h * out_w)
+            if frame_used:
+                used_frame_set.add(int(k))
 
-        if (m + 1) % max(1, M // 15) == 0 or (m + 1) == M:
+        if (m + 1) % rep_step_m == 0 or (m + 1) == M:
             report(12 + int(80 * (m + 1) / M), f"月面 AP 重建进度 {m + 1} / {M} 区块...")
 
-    if has_rotation:
-        num = num_flat.reshape((n_ch, out_h, out_w)).transpose(1, 2, 0)
-        den = den_flat.reshape((n_ch, out_h, out_w)).transpose(1, 2, 0)
-
-    out_adu = np.zeros_like(num)
     nz = den > 1e-12
-    out_adu[nz] = num[nz] / den[nz]
-    img_0to1 = out_adu / max(dataset.raw_max, 1e-6)
+    if not np.any(nz):
+        raise ValueError("月面 Drizzle 没有有效覆盖，请检查帧选择、配准和输出画幅")
+    num[nz] /= den[nz]
+    num[~nz] = 0.0
+    num /= np.float32(max(dataset.raw_max, 1e-6))
 
     my = max(4, out_h // 8)
     mx = max(4, out_w // 8)
-    c_den = den[my : out_h - my, mx : out_w - mx]
+    c_den = den[:, my : out_h - my, mx : out_w - mx]
     ch_names = ("R", "G", "B") if is_color else ("Mono",)
     stats: Dict[str, dict] = {}
     for c, cname in enumerate(ch_names):
-        w_c = c_den[:, :, c]
+        w_c = c_den[c]
         stats[cname] = {
             "min": float(w_c.min()),
             "mean": float(w_c.mean()),
-            "cv": float(w_c.std() / max(w_c.mean(), 1e-9)),
+            "cv": float(w_c.std() / max(float(w_c.mean()), 1e-9)),
             "zeros": int(np.sum(w_c <= 1e-12)),
         }
 
-    img_out = img_0to1[:, :, 0] if not is_color else img_0to1
-    den_out = den[:, :, 0] if not is_color else den
-    est_fwhm, est_method, est_detail = _measure_empirical_fwhm(img_out, is_color, scale, kernel, param)
-    n_used = max(len(used_frame_set), int(len(selected_indices)))
-    report(100, f"月面多点 AP Drizzle 完成 ({M} 区块)，PSF ≈ {est_fwhm:.2f} px ({est_detail})")
+    img_out = np.ascontiguousarray(num[0]) if not is_color else np.ascontiguousarray(np.transpose(num, (1, 2, 0)))
+    den_out = np.ascontiguousarray(den[0]) if not is_color else np.ascontiguousarray(np.transpose(den, (1, 2, 0)))
+    est_fwhm, est_method, est_detail = _measure_empirical_fwhm(
+        img_out, is_color, scale, kernel, param, den_out, prefer_limb=True
+    )
+    n_used = len(used_frame_set)
+    report(100, f"月面多点 AP Drizzle 完成 ({M} 区块)，{est_detail}")
     return DrizzleResult(
         image_0to1=img_out,
         weight_map=den_out,
@@ -794,6 +1308,8 @@ def run_drizzle(
     keep_frac: Optional[float] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     cancel_flag: Optional[Callable[[], bool]] = None,
+    *,
+    lunar_plan: Optional[LunarSamplingPlan] = None,
 ) -> DrizzleResult:
     """
     Execute exact single-pass Bayer or Mono Drizzle reconstruction (supporting rectangular frames & Lunar Multi-AP).
@@ -804,6 +1320,9 @@ def run_drizzle(
         1. Subtract sensor-fixed atmospheric RGB dispersion (if color & use_rgb_align)
         2. Apply per-frame Alt-Az derotation + epoch rotation angle theta_k
         3. Scale by `scale` onto output pixel coordinates centered at (out_w/2, out_h/2)
+
+    Lunar calls may supply the same sampling plan used for kernel estimation.
+    Without a plan, the eligible frames and keep fraction determine the local selection.
     """
     idx_arr = np.asarray(selected_indices, dtype=np.int32)
     if idx_arr.size == 0:
@@ -819,10 +1338,24 @@ def run_drizzle(
         out_h, out_w = int(out_size), int(out_size)
 
     if align_res.lunar_ap is not None:
+        if lunar_plan is None:
+            lunar_plan = build_lunar_sampling_plan(
+                dataset, align_res, idx_arr, is_color, bayer_pattern, scale, keep_frac,
+                use_quality_weights=use_quality_weights, use_rgb_align=use_rgb_align,
+                derot_rate_deg_per_min=derot_rate_deg_per_min, epoch_offset_deg=epoch_offset_deg,
+                cancel_flag=cancel_flag,
+            )
+        if (
+            lunar_plan.scale != scale or lunar_plan.is_color != is_color
+            or lunar_plan.bayer_pattern != bayer_pattern
+            or len(lunar_plan.aps) != len(align_res.lunar_ap.ap_centers)
+            or len(lunar_plan.angles_deg) != len(dataset.crops)
+        ):
+            raise ValueError("月面选帧方案与当前重建参数不匹配")
         return _run_lunar_multi_ap_drizzle(
             dataset,
             align_res,
-            idx_arr,
+            lunar_plan,
             is_color,
             bayer_pattern,
             scale=scale,
@@ -831,10 +1364,6 @@ def run_drizzle(
             kernel=kernel,
             param=param,
             use_flux_norm=use_flux_norm,
-            use_quality_weights=use_quality_weights,
-            use_rgb_align=use_rgb_align,
-            derot_rate_deg_per_min=derot_rate_deg_per_min,
-            epoch_offset_deg=epoch_offset_deg,
             keep_frac=keep_frac,
             report=report,
             cancel_flag=cancel_flag,
@@ -879,189 +1408,87 @@ def run_drizzle(
 
     report(5, f"开始 {'Bayer' if is_color else 'Mono'} {scale:.1f}× Drizzle ({len(idx_arr)} 帧, {out_w}×{out_h}, {kernel}, param={param:.2f})...")
 
-    if not has_rotation:
-        # Ultra-fast separable outer-product path (Oy.T @ val @ Ox)
-        num = np.zeros((out_h, out_w, n_ch), dtype=np.float64)
-        den = np.zeros((out_h, out_w, n_ch), dtype=np.float64)
-
-        ys_loc = np.arange(ch, dtype=np.float64)
-        xs_loc = np.arange(cw, dtype=np.float64)
-        Y_grid = np.arange(out_h, dtype=np.float64)[None, :]
-        X_grid = np.arange(out_w, dtype=np.float64)[None, :]
-        half_drop = 0.5 * scale * param
-        sig_out = scale * param
-
-        if is_color:
-            r_m, g_m, b_m = bayer_masks(ch, cw, bayer_pattern)
-            ch_masks_f = [r_m.astype(np.float64), g_m.astype(np.float64), b_m.astype(np.float64)]
-        else:
-            ch_masks_f = [np.ones((ch, cw), dtype=np.float64)]
-
-        step_rep = max(1, len(idx_arr) // 20)
-        for j, k in enumerate(idx_arr):
-            if cancel_flag and cancel_flag():
-                raise InterruptedError("已取消")
-            fw = float(q_norm[j])
-            fs = float(flux_scales[j])
-            x0, y0 = int(dataset.origins[k, 0]), int(dataset.origins[k, 1])
-            cx_l = align_res.shifts_xy[k, 0] - x0
-            cy_l = align_res.shifts_xy[k, 1] - y0
-            patch = subtract_bg_crop(dataset.crops[k], dataset.bg_vals[k], is_color, bayer_pattern) / fs
-            sm = dataset.static_masks[k].astype(np.float64) if dataset.static_masks is not None else 1.0
-
-            for c in range(n_ch):
-                dx_c, dy_c = rgb_shifts[c]
-                yc_out = (ys_loc - cy_l) * scale + out_cy - dy_c
-                xc_out = (xs_loc - cx_l) * scale + out_cx - dx_c
-                if kernel == "square":
-                    Oy = np.maximum(0.0, np.minimum(yc_out[:, None] + half_drop, Y_grid + 0.5) - np.maximum(yc_out[:, None] - half_drop, Y_grid - 0.5))
-                    Ox = np.maximum(0.0, np.minimum(xc_out[:, None] + half_drop, X_grid + 0.5) - np.maximum(xc_out[:, None] - half_drop, X_grid - 0.5))
-                elif kernel == "gaussian":
-                    dy_m = np.abs(Y_grid - yc_out[:, None])
-                    dx_m = np.abs(X_grid - xc_out[:, None])
-                    Oy = np.where(dy_m <= 2.5 * sig_out, np.exp(-0.5 * (dy_m / sig_out) ** 2), 0.0)
-                    Ox = np.where(dx_m <= 2.5 * sig_out, np.exp(-0.5 * (dx_m / sig_out) ** 2), 0.0)
-                else:
-                    raise ValueError(f"Unsupported kernel: {kernel}")
-
-                m = ch_masks_f[c] * sm
-                num[:, :, c] += fw * (Oy.T @ (patch * m) @ Ox)
-                den[:, :, c] += fw * (Oy.T @ m @ Ox)
-
-            if (j + 1) % step_rep == 0 or j + 1 == len(idx_arr):
-                report(10 + int(82 * (j + 1) / len(idx_arr)), f"Drizzle 投影进度 {j + 1} / {len(idx_arr)} 帧...")
+    num = np.zeros((n_ch, out_h, out_w), dtype=np.float32)
+    den = np.zeros((n_ch, out_h, out_w), dtype=np.float32)
+    ys_loc = np.arange(ch, dtype=np.float64)
+    xs_loc = np.arange(cw, dtype=np.float64)
+    stride = 2 if is_color else 1
+    if is_color:
+        slices = bayer_channel_slices(bayer_pattern)
+        ch_slices = ((slices["R"],), (slices["G1"], slices["G2"]), (slices["B"],))
     else:
-        # Full 2D rotated vectorized splatting path (handles arbitrary per-frame Alt-Az derotation!)
-        yy_l, xx_l = np.mgrid[0:ch, 0:cw]
-        if is_color:
-            r_m, g_m, b_m = bayer_masks(ch, cw, bayer_pattern)
-            masks_bool = [r_m, g_m, b_m]
+        ch_slices = (((0, 0),),)
+
+    progress_text = "消场旋 Drizzle 投影" if has_rotation else "Drizzle 投影进度"
+    step_rep = max(1, len(idx_arr) // 20)
+    for j, k in enumerate(idx_arr):
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+        fw = float(q_norm[j])
+        cx_l, cy_l = align_res.shifts_xy[k] - dataset.origins[k]
+        patch = subtract_bg_crop(dataset.crops[k], dataset.bg_vals[k], is_color, bayer_pattern)
+        if has_rotation:
+            patch /= float(flux_scales[j])
+            theta = math.radians(float(thetas_deg[j]))
+            ct, st = math.cos(theta), math.sin(theta)
         else:
-            masks_bool = [np.ones((ch, cw), dtype=bool)]
+            patch = (patch * np.float32(1.0 / float(flux_scales[j]))).astype(np.float32)
+        sm = dataset.static_masks[k] if dataset.static_masks is not None else None
 
-        ch_coords = [(yy_l[m].astype(np.float64), xx_l[m].astype(np.float64), m) for m in masks_bool]
-        num_flat = np.zeros((n_ch, out_h * out_w), dtype=np.float64)
-        den_flat = np.zeros((n_ch, out_h * out_w), dtype=np.float64)
-
-        if kernel == "gaussian":
-            sig_out = scale * param
-            inv_2sig2 = 0.5 / (sig_out * sig_out)
-            rad_px = int(math.ceil(2.5 * sig_out))
-            r_lim2 = (2.5 * sig_out) ** 2
-            offsets = [(dy, dx) for dy in range(-rad_px, rad_px + 1) for dx in range(-rad_px, rad_px + 1)]
-        elif kernel == "square":
-            half_drop = 0.5 * scale * param
-            rad_px = int(math.ceil(half_drop * math.sqrt(2.0) + 0.5))
-            offsets = [(dy, dx) for dy in range(-rad_px, rad_px + 1) for dx in range(-rad_px, rad_px + 1)]
-        else:
-            raise ValueError(f"Unsupported kernel: {kernel}")
-
-        batch_sz = max(2, min(96, int(96 * (128.0 / max(ch, cw, 64)) ** 2)))
-        for b0 in range(0, len(idx_arr), batch_sz):
-            if cancel_flag and cancel_flag():
-                raise InterruptedError("已取消")
-            b1 = min(len(idx_arr), b0 + batch_sz)
-            b_idx = idx_arr[b0:b1]
-
-            patches = subtract_bg_batch(dataset.crops[b_idx], dataset.bg_vals[b_idx], is_color, bayer_pattern)
-            patches /= flux_scales[b0:b1, None, None]
-            fw_b = q_norm[b0:b1, None]
-
-            cx_l = (align_res.shifts_xy[b_idx, 0] - dataset.origins[b_idx, 0])[:, None]
-            cy_l = (align_res.shifts_xy[b_idx, 1] - dataset.origins[b_idx, 1])[:, None]
-            th = np.deg2rad(thetas_deg[b0:b1])[:, None]
-            ct, st = np.cos(th), np.sin(th)
-
-            for c in range(n_ch):
-                ys_c, xs_c, m_c = ch_coords[c]
-                vals = patches[:, m_c] * fw_b
-                if dataset.static_masks is not None:
-                    w_valid = dataset.static_masks[b_idx][:, m_c].astype(np.float64) * fw_b
+        for c in range(n_ch):
+            dx_c, dy_c = rgb_shifts[c]
+            if has_rotation:
+                yc = (ys_loc - cy_l) * scale - dy_c
+                xc = (xs_loc - cx_l) * scale - dx_c
+            else:
+                yc = (ys_loc - cy_l) * scale + out_cy - dy_c
+                xc = (xs_loc - cx_l) * scale + out_cx - dx_c
+            for sy_c, sx_c in ch_slices[c]:
+                values = patch[sy_c::stride, sx_c::stride]
+                weights = sm[sy_c::stride, sx_c::stride] if sm is not None else None
+                if has_rotation:
+                    _splat_rotated_2d(
+                        num[c], den[c], values, weights, yc[sy_c::stride], xc[sx_c::stride],
+                        ct, st, kernel, param, scale, fw, cancel_flag,
+                    )
                 else:
-                    w_valid = np.broadcast_to(fw_b, vals.shape).copy()
+                    _splat_separable_2d(
+                        num[c], den[c], values, weights if weights is not None else np.ones_like(values),
+                        yc[sy_c::stride], xc[sx_c::stride], kernel, param, scale, fw,
+                    )
 
-                dx_disp, dy_disp = rgb_shifts[c]
-                dx_in = (xs_c[None, :] - cx_l) - (dx_disp / scale)
-                dy_in = (ys_c[None, :] - cy_l) - (dy_disp / scale)
-                x_rot = ct * dx_in - st * dy_in
-                y_rot = st * dx_in + ct * dy_in
-                xc = x_rot * scale + out_cx
-                yc = y_rot * scale + out_cy
+        if (j + 1) % step_rep == 0 or j + 1 == len(idx_arr):
+            report(10 + int(82 * (j + 1) / len(idx_arr)), f"{progress_text} {j + 1} / {len(idx_arr)} 帧...")
 
-                margin = rad_px + 1.5
-                in_view = (xc >= -margin) & (xc < out_w + margin) & (yc >= -margin) & (yc < out_h + margin)
-                if not np.any(in_view):
-                    continue
-
-                xc_f = xc[in_view]
-                yc_f = yc[in_view]
-                val_f = vals[in_view]
-                wv_f = w_valid[in_view]
-                ix0_f = np.rint(xc_f).astype(np.int32)
-                iy0_f = np.rint(yc_f).astype(np.int32)
-
-                if kernel == "square":
-                    ct_f = np.broadcast_to(ct, xc.shape)[in_view]
-                    st_f = np.broadcast_to(st, xc.shape)[in_view]
-
-                for ody, odx in offsets:
-                    tx = ix0_f + odx
-                    ty = iy0_f + ody
-                    inb = (tx >= 0) & (tx < out_w) & (ty >= 0) & (ty < out_h)
-                    if not np.any(inb):
-                        continue
-                    tx_i = tx[inb]
-                    ty_i = ty[inb]
-                    ddx = tx_i - xc_f[inb]
-                    ddy = ty_i - yc_f[inb]
-                    if kernel == "gaussian":
-                        r2 = ddx * ddx + ddy * ddy
-                        w = np.where(r2 <= r_lim2, np.exp(-r2 * inv_2sig2), 0.0) * wv_f[inb]
-                    else:
-                        u = ct_f[inb] * ddx + st_f[inb] * ddy
-                        v = -st_f[inb] * ddx + ct_f[inb] * ddy
-                        wx = np.maximum(0.0, np.minimum(u + half_drop, 0.5) - np.maximum(u - half_drop, -0.5))
-                        wy = np.maximum(0.0, np.minimum(v + half_drop, 0.5) - np.maximum(v - half_drop, -0.5))
-                        w = wx * wy * wv_f[inb]
-
-                    flat = ty_i * out_w + tx_i
-                    num_flat[c] += np.bincount(flat, weights=w * val_f[inb], minlength=out_h * out_w)
-                    den_flat[c] += np.bincount(flat, weights=w, minlength=out_h * out_w)
-
-            report(10 + int(82 * b1 / len(idx_arr)), f"消场旋 Drizzle 投影 {b1} / {len(idx_arr)} 帧...")
-
-        num = num_flat.reshape((n_ch, out_h, out_w)).transpose(1, 2, 0)
-        den = den_flat.reshape((n_ch, out_h, out_w)).transpose(1, 2, 0)
-
-    out_adu = np.zeros_like(num)
     nz = den > 1e-12
-    out_adu[nz] = num[nz] / den[nz]
-    img_0to1 = out_adu / max(dataset.raw_max, 1e-6)
+    num[nz] /= den[nz]
+    num[~nz] = 0.0
+    num /= np.float32(max(dataset.raw_max, 1e-6))
 
     # Weight statistics in central 75% region (avoiding outermost shift boundary)
     my = max(4, out_h // 8)
     mx = max(4, out_w // 8)
-    c_den = den[my : out_h - my, mx : out_w - mx]
+    c_den = den[:, my : out_h - my, mx : out_w - mx]
     ch_names = ("R", "G", "B") if is_color else ("Mono",)
     stats: Dict[str, dict] = {}
     for c, cname in enumerate(ch_names):
-        w_c = c_den[:, :, c]
+        w_c = c_den[c]
         stats[cname] = {
             "min": float(w_c.min()),
             "mean": float(w_c.mean()),
-            "cv": float(w_c.std() / max(w_c.mean(), 1e-9)),
+            "cv": float(w_c.std() / max(float(w_c.mean()), 1e-9)),
             "zeros": int(np.sum(w_c <= 1e-12)),
         }
 
     if not is_color:
-        img_out = img_0to1[:, :, 0]
-        den_out = den[:, :, 0]
+        img_out = np.ascontiguousarray(num[0])
+        den_out = np.ascontiguousarray(den[0])
     else:
-        img_out = img_0to1
-        den_out = den
+        img_out = np.ascontiguousarray(np.transpose(num, (1, 2, 0)))
+        den_out = np.ascontiguousarray(np.transpose(den, (1, 2, 0)))
 
-    est_fwhm, est_method, est_detail = _measure_empirical_fwhm(img_out, is_color, scale, kernel, param)
-    report(100, f"Drizzle 完成！有效叠加 {len(idx_arr)} 帧，PSF ≈ {est_fwhm:.2f} px ({est_detail})")
+    est_fwhm, est_method, est_detail = _measure_empirical_fwhm(img_out, is_color, scale, kernel, param, den_out)
+    report(100, f"Drizzle 完成！有效叠加 {len(idx_arr)} 帧，{est_detail}")
     return DrizzleResult(
         image_0to1=img_out,
         weight_map=den_out,

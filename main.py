@@ -17,6 +17,7 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 from PyQt6.QtWidgets import QApplication
+from core import __version__
 from ui.main_window import MainWindow
 from ui.theme import DARK_STYLESHEET
 
@@ -33,6 +34,7 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName("AstroDrizzle Studio")
+    app.setApplicationVersion(__version__)
     app.setOrganizationName("FluorineZ")
     if sys.platform == "win32":
         app.setStyle("Fusion")
