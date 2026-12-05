@@ -275,6 +275,42 @@ class TestReconstruction(unittest.TestCase):
         detail_slope = np.diff(result[0][edge].mean(axis=1)).max()
         self.assertGreater(detail_slope, 1.2 * base_slope)
 
+    def test_transit_bayer_correction_reduces_color_mottling_without_softening_green(self):
+        yy, xx = np.mgrid[:72, :96]
+        offsets = [(dx, dy) for dx in (0, 0.5, 1.0, 1.5) for dy in (0, 0.5, 1.0, 1.5)]
+        sites = bayer_channel_slices("RGGB")
+        frames = []
+        for dx, dy in offsets:
+            x, y = xx - dx, yy - dy
+            body = (x >= 12) & (x < 84) & (y >= 16) & (y < 56)
+            green = body * (0.4 + 0.06 * np.cos(2 * np.pi * x / 6.5))
+            mottle = 0.14 * np.cos(2 * np.pi * y / 3.8)
+            rgb = (green * (np.where(x < 48, 1.2, 0.8) + mottle), green,
+                   green * (np.where(x < 48, 0.85, 1.15) + mottle))
+            frame = np.zeros_like(green, dtype=np.float32)
+            for name, channel in (("R", 0), ("G1", 1), ("G2", 1), ("B", 2)):
+                row, col = sites[name]
+                frame[row::2, col::2] = rgb[channel][row::2, col::2]
+            frames.append(frame)
+        dataset = make_dataset(frames, "transit")
+        dataset.is_color = True
+        dataset.bg_vals = np.zeros((len(frames), 4))
+        dataset.centroids += offsets
+        args = (dataset, fixed_alignment(dataset), np.arange(len(frames)), True, "RGGB")
+        options = dict(scale=2.0, out_hw=(144, 192), param=0.45)
+        raw = run_drizzle(*args, **options, use_rgb_align=False)
+        corrected = run_drizzle(*args, **options, use_rgb_align=True)
+
+        np.testing.assert_array_equal(corrected.weight_map, raw.weight_map)
+        np.testing.assert_array_equal(corrected.image_0to1[..., 1], raw.image_0to1[..., 1])
+        np.testing.assert_array_equal(corrected.image_0to1[:16], raw.image_0to1[:16])
+        for region, expected in ((np.s_[48:96, 40:80], (1.2, 0.85)), (np.s_[48:96, 112:152], (0.8, 1.15))):
+            before, after = (result.image_0to1[region] for result in (raw, corrected))
+            before_ratios = before[..., (0, 2)] / before[..., [1]]
+            after_ratios = after[..., (0, 2)] / after[..., [1]]
+            self.assertTrue(np.all(after_ratios.std(axis=(0, 1)) < 0.6 * before_ratios.std(axis=(0, 1))))
+            np.testing.assert_allclose(after_ratios.mean(axis=(0, 1)), expected, atol=0.02, rtol=0.0)
+
     def test_lunar_cfa_alignment_estimates_translation_and_magnification(self):
         dataset, scales, offsets = synthetic_chromatic_bayer()
         alignment = align_and_score(dataset, True, dataset.bayer_pattern)

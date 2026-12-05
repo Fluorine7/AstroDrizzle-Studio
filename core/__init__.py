@@ -2,6 +2,6 @@
 
 import warnings
 
-__version__ = "1.3.9"
+__version__ = "1.3.10"
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)

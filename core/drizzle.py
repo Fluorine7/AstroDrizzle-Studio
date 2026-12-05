@@ -12,7 +12,7 @@ import numpy as np
 from .extractor import ExtractedDataset
 from .io_formats import bayer_channel_slices
 from .lunar_sampling import LunarAPSelection, LunarSamplingPlan, build_lunar_sampling_plan, lunar_sampling_key
-from .registration import AlignmentResult, subtract_bg_crop
+from .registration import AlignmentResult, _gaussian_blur_3d, subtract_bg_crop
 from .sky import border_connected
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
@@ -1484,6 +1484,33 @@ def _run_lunar_multi_ap_drizzle(
     )
 
 
+def _smooth_transit_chroma(image: np.ndarray, weights: np.ndarray, scale: float) -> None:
+    """Estimate local Bayer color ratios while preserving the sampled green structure."""
+    green = image[1]
+    peak = float(green.max())
+    if not math.isfinite(peak) or peak <= 1e-8:
+        return
+
+    sky_threshold = 0.025 * peak
+    signal = green > sky_threshold
+    rows = np.flatnonzero(signal.any(axis=1))
+    cols = np.flatnonzero(signal.any(axis=0))
+    # A Gaussian FWHM of one red/blue CFA sample spacing suppresses short-range color mottling.
+    sigma = 2.0 * scale / 2.35482
+    halo = int(math.ceil(3.0 * sigma))
+    ys = slice(max(0, rows[0] - halo), min(green.shape[0], rows[-1] + halo + 1))
+    xs = slice(max(0, cols[0] - halo), min(green.shape[1], cols[-1] + halo + 1))
+    crop = image[:, ys, xs]
+    covered = np.all(weights[:, ys, xs] > 1e-12, axis=0)
+    samples = np.moveaxis(np.where(covered, crop, 0.0), 0, -1)
+    smoothed = _gaussian_blur_3d(samples, sigma)
+    guide = smoothed[..., 1]
+    strength = np.clip((guide - sky_threshold) / (0.08 * peak), 0.0, 1.0) * covered
+    for channel in (0, 2):
+        ratio = smoothed[..., channel] / np.maximum(guide, sky_threshold)
+        crop[channel] += strength * (crop[1] * ratio - crop[channel])
+
+
 def _blend_transit_detail(
     image: np.ndarray, numerator: np.ndarray, weights: np.ndarray, scale: float, raw_max: float,
 ) -> bool:
@@ -1765,6 +1792,11 @@ def run_drizzle(
     num[nz] /= den[nz]
     num[~nz] = 0.0
     num /= np.float32(max(dataset.raw_max, 1e-6))
+    if dataset.mode == "transit" and is_color and use_rgb_align:
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+        report(93, "正在修正空间站 Bayer 重建的局部色块…")
+        _smooth_transit_chroma(num, den, scale)
     detail_frames = 0
     if detail_num is not None and detail_den is not None and len(projected_detail) >= 3:
         if cancel_flag and cancel_flag():

@@ -432,7 +432,7 @@ class MainWindow(QMainWindow):
         self.chk_q_weight = QCheckBox("质量加权叠加")
         self.chk_q_weight.setChecked(False)
         self.chk_rgb_align = QCheckBox("自动校正 RGB 色差")
-        self.chk_rgb_align.setToolTip("以 G 为基准校正 R/B 位移，月面 Bayer 模式也校正可测得的倍率差。")
+        self.chk_rgb_align.setToolTip("以 G 为基准校正 R/B 位移。月面 Bayer 模式也校正可测得的倍率差。空间站 Bayer 模式还会抑制小尺度洋红和绿色斑块。")
         self.chk_rgb_align.setChecked(True)
         self.chk_transit_detail = QCheckBox("保留凌过细节")
         self.chk_transit_detail.setToolTip("至少选中 3 帧时，融合多帧确认的边缘细节。平坦亮区使用全帧叠加的信号。")
