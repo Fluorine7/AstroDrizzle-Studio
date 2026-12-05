@@ -203,6 +203,46 @@ class TestReconstruction(unittest.TestCase):
         error = offsets - np.median(offsets, axis=0)
         self.assertLess(float(np.linalg.norm(error, axis=1).max()), 0.12)
 
+    def test_transit_keeps_measured_detail_without_changing_sampling_coverage(self):
+        yy, xx = np.mgrid[:128, :128] - 64
+        body = 0.58 * np.exp(-((xx + 2) / 3)**2 - (yy / 25)**2)
+        crossbar = 0.62 * np.exp(-((xx + 1) / 21)**2 - ((yy - 5) / 1.6)**2)
+        panel = 0.50 * np.exp(-((xx - 8) / 12)**2 - ((yy + 20) / 2.2)**2)
+        spectrum = np.fft.rfft2(body + crossbar + panel)
+        fy, fx = np.fft.fftfreq(128)[:, None], np.fft.rfftfreq(128)[None, :]
+        psfs = [0.65, 0.72, 0.78, 2.2, 2.8, 3.2, 3.8, 4.1, 4.4]
+        offsets = np.array([[0.2, 0.7], [0.6, -0.4], [-0.7, 1.3], [0.1, 0.1], [0.9, 0.7],
+                            [0.8, -0.9], [-0.9, -0.5], [-0.6, -1.2], [-1.2, 0.7]])
+        frames = []
+        for sigma, (dx, dy) in zip(psfs, offsets):
+            blur = np.exp(-2 * np.pi**2 * sigma**2 * (fx**2 + fy**2))
+            phase = np.exp(-2j * np.pi * (dx * fx + dy * fy))
+            image = np.fft.irfft2(spectrum * blur * phase, s=(128, 128), axes=(-2, -1))
+            frames.append(np.rint(12 + 225 * np.maximum(image, 0)).astype(np.uint8))
+        dataset = make_dataset(frames, "transit")
+        dataset.is_color = True
+        dataset.raw_max = 255.0
+        dataset.bg_vals = np.full((len(frames), 4), 12.0)
+        dataset.fluxes = np.maximum(dataset.crops.astype(float) - 12, 0).sum(axis=(1, 2))
+        dataset.centroids += offsets
+        dataset.lap_norm = np.linspace(1, 10, len(frames))
+        alignment = align_and_score(dataset, True, "RGGB")
+        self.assertEqual(set(np.argsort(alignment.quality_score)[-3:]), {0, 1, 2})
+
+        for angle in (0.0, 11.0):
+            with self.subTest(angle=angle):
+                options = dict(scale=2.0, out_size=256, param=0.60, epoch_offset_deg=angle)
+                args = (dataset, alignment, np.arange(len(frames)), True, "RGGB")
+                baseline = run_drizzle(*args, **options)
+                detail = run_drizzle(*args, **options, preserve_transit_detail=True)
+                self.assertEqual(detail.transit_detail_frames, 3)
+                self.assertEqual(detail.used_frames, len(frames))
+                np.testing.assert_array_equal(detail.weight_map, baseline.weight_map)
+                reference = baseline.image_0to1[64:192, 64:192, 1]
+                result = detail.image_0to1[64:192, 64:192, 1]
+                self.assertGreater(float(np.linalg.norm(np.diff(result, axis=0))),
+                                   1.15 * float(np.linalg.norm(np.diff(reference, axis=0))))
+
     def test_lunar_cfa_alignment_estimates_translation_and_magnification(self):
         dataset, scales, offsets = synthetic_chromatic_bayer()
         alignment = align_and_score(dataset, True, dataset.bayer_pattern)

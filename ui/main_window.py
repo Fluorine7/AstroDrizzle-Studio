@@ -428,9 +428,14 @@ class MainWindow(QMainWindow):
         self.chk_rgb_align = QCheckBox("自动校正 RGB 色差")
         self.chk_rgb_align.setToolTip("以 G 为基准校正 R/B 位移，月面 Bayer 模式也校正可测得的倍率差。")
         self.chk_rgb_align.setChecked(True)
+        self.chk_transit_detail = QCheckBox("保留凌过细节")
+        self.chk_transit_detail.setToolTip("至少选中 3 帧时，融合清晰帧的亮度细节，并用全部选中帧叠加颜色和低频信号。")
+        self.chk_transit_detail.setChecked(True)
+        self.chk_transit_detail.setVisible(self.cb_target_mode.currentData() == "transit")
         g4_l.addWidget(self.chk_flux_norm)
         g4_l.addWidget(self.chk_q_weight)
         g4_l.addWidget(self.chk_rgb_align)
+        g4_l.addWidget(self.chk_transit_detail)
 
         self.btn_drizzle = QPushButton("3. 执行 Drizzle 重建")
         self.btn_drizzle.setProperty("accent", "gold")
@@ -867,6 +872,7 @@ class MainWindow(QMainWindow):
             self.cb_view_mode.setCurrentIndex(self.cb_view_mode.findData("single"))
             self.lbl_status.setText("模式已切换，请扫描并提取帧")
         self.lunar_ap_box.setVisible(mode == "lunar")
+        self.chk_transit_detail.setVisible(mode == "transit")
         if mode == "transit":
             self.sl_keep.setValue(100)
             self.cb_derot_mode.setCurrentIndex(0)  # off for short transit
@@ -1280,6 +1286,7 @@ class MainWindow(QMainWindow):
             out_hw=out_hw,
             keep_frac=self.sl_keep.value() / 100.0,
             lunar_plan=lunar_plan,
+            preserve_transit_detail=self.chk_transit_detail.isChecked(),
         )
         if verify_before_projection:
             def verify_and_project(progress_cb=None, cancel_flag=None):
@@ -1318,6 +1325,8 @@ class MainWindow(QMainWindow):
         psf_prefix = "≥" if res.est_fwhm_method == "theoretical" else "~"
         detail_sfx = f" | BXT PSF {psf_prefix}{res.est_fwhm_px:.2f} px ({res.est_fwhm_detail})"
         self._log(f"Drizzle 重建完成 ({res.used_frames} 帧, {res.scale:.1f}×, {res.out_w}×{res.out_h}): {stats_txt}{detail_sfx}")
+        if res.transit_detail_frames:
+            self._log(f"已融合 {res.transit_detail_frames} 张清晰帧的亮度细节。")
         self._set_psf_badge(res)
         self.cb_view_mode.setCurrentIndex(0)
         self._refresh_viewer(reset_view=True)
@@ -1760,6 +1769,8 @@ class MainWindow(QMainWindow):
         mode_tag = "RGBDrizzle" if self.dataset.rgb_crops is not None else "BayerDrizzle" if res.is_color else "MonoDrizzle"
         kern_tag = f"gauss{int(round(res.param * 100)):03d}" if res.kernel == "gaussian" else f"sq{int(round(res.param * 100)):03d}"
         base_name = f"AstroDrizzle_{res.scale:.1f}x_{mode_tag}_{kern_tag}_N{res.used_frames}"
+        if res.transit_detail_frames:
+            base_name += "_Detail"
         exported = []
 
         cards = [
@@ -1771,6 +1782,8 @@ class MainWindow(QMainWindow):
         ]
         if res.is_color and self.dataset.rgb_crops is None:
             cards.append(("BAYERIN", self.dataset.bayer_pattern, "Input Bayer pattern (TOP-DOWN display)"))
+        if res.transit_detail_frames:
+            cards.append(("DRZDET", int(res.transit_detail_frames), "Frames used for luminance detail fusion"))
 
         if self.chk_exp_fits.isChecked():
             p_fit = os.path.join(out_dir, base_name + "_linear.fit")

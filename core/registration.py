@@ -10,7 +10,7 @@ from typing import Callable, Optional, Tuple
 import numpy as np
 
 from .chromatic import estimate_bayer_chromatic_alignment
-from .extractor import ExtractedDataset, _phase_corr_2d
+from .extractor import ExtractedDataset, _dilate_mask, _phase_corr_2d
 from .io_formats import bayer_channel_slices, bayer_masks
 from .sky import border_connected
 
@@ -1147,6 +1147,54 @@ def _refine_shared_target_structure(
         shifts[accepted] += offsets - np.median(offsets, axis=0)
 
 
+def _score_transit_detail(
+    dataset: ExtractedDataset, shifts: np.ndarray, model: np.ndarray, is_color: bool, bayer_pattern: str,
+    cancel_flag: Optional[Callable[[], bool]],
+) -> np.ndarray:
+    """Compare fine structure to broad contrast on the aligned subject, with a sky noise estimate."""
+    h, w = dataset.crop_h, dataset.crop_w
+    yy, xx = np.mgrid[:h, :w]
+    yy, xx = yy - h / 2, xx - w / 2
+    decay = -2 * np.pi**2 * (np.fft.fftfreq(h)[:, None]**2 + np.fft.rfftfreq(w)[None, :]**2)
+    fine_band = np.exp(0.75**2 * decay) - np.exp(1.5**2 * decay)
+    broad_band = np.exp(3.0**2 * decay) - np.exp(6.0**2 * decay)
+
+    def filter_image(spectrum: np.ndarray, transfer: np.ndarray) -> np.ndarray:
+        return np.fft.irfft2(spectrum * transfer, s=(h, w), axes=(-2, -1))
+
+    reference = _sample_bilinear_batch(model[..., 1 if is_color else 0],
+                                        2 * yy + model.shape[0] / 2, 2 * xx + model.shape[1] / 2)
+    signal = filter_image(np.fft.rfft2(reference), np.exp(2.0**2 * decay))
+    peak = float(signal.max())
+    foreground = signal > max(0.12 * peak, 0.004 * dataset.raw_max)
+    sky = signal < 0.02 * peak
+    sky[:8] = sky[-8:] = False
+    sky[:, :8] = sky[:, -8:] = False
+    min_subject_samples = max(16, int(0.65 * np.count_nonzero(foreground)))
+    scores = np.zeros(len(dataset.crops), dtype=np.float64)
+    for k in range(len(scores)):
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+        center = shifts[k] - dataset.origins[k]
+        roi, sky_roi = foreground, sky
+        if dataset.static_masks is not None:
+            valid = ~_dilate_mask(~dataset.static_masks[k], radius=3)
+            centered_valid = _center_target_signal(valid, center, yy, xx) > 0.99
+            roi, sky_roi = foreground & centered_valid, sky & centered_valid
+        if np.count_nonzero(roi) < min_subject_samples:
+            continue
+        source = _compact_target_signal(dataset, k, is_color, bayer_pattern)
+        spectrum = np.fft.rfft2(_center_target_signal(source, center, yy, xx))
+        fine = filter_image(spectrum, fine_band)
+        broad = filter_image(spectrum, broad_band)
+        sky_values = fine[sky_roi]
+        noise = np.median(np.abs(sky_values - np.median(sky_values))) / 0.67449 if sky_values.size >= 32 else 0.0
+        fine_power = max(0.0, float(np.mean(fine[roi]**2) - noise**2))
+        broad_power = max(float(np.mean(broad[roi]**2)), 1e-12)
+        scores[k] = math.sqrt(fine_power / broad_power)
+    return scores
+
+
 def align_and_score(
     dataset: ExtractedDataset,
     is_color: bool,
@@ -1246,6 +1294,10 @@ def align_and_score(
         return (arr - float(np.median(sub))) / scale_v
 
     quality_score = 0.6 * robust_z(q_sharp) + 0.4 * robust_z(dataset.lap_norm) - 0.35 * robust_z(nrmse)
+    if dataset.mode == "transit" and inc_idx.size >= 3:
+        detail = _score_transit_detail(dataset, shifts_xy, ref_model, is_color, bayer_pattern, cancel_flag)
+        if np.count_nonzero(detail[inc_idx]) >= 3:
+            quality_score = 0.80 * robust_z(detail) - 0.20 * robust_z(nrmse)
 
     # Measure atmospheric RGB dispersion in 2x output pixels
     rgb_offsets = {0: (0.0, 0.0), 1: (0.0, 0.0), 2: (0.0, 0.0)}

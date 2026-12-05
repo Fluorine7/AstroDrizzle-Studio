@@ -36,6 +36,7 @@ class DrizzleResult:
     est_fwhm_detail: str = ""
     out_h: int = 0
     out_w: int = 0
+    transit_detail_frames: int = 0
 
     def __post_init__(self) -> None:
         if self.out_h <= 0:
@@ -1469,6 +1470,61 @@ def _run_lunar_multi_ap_drizzle(
     )
 
 
+def _blend_transit_detail(
+    image: np.ndarray, numerator: np.ndarray, weights: np.ndarray, scale: float, raw_max: float,
+) -> bool:
+    """Fuse measured detail from the sharp frames into the luminance of the full stack."""
+    base = image[1 if len(image) == 3 else 0].astype(np.float64)
+    h, w = base.shape
+    decay = -2 * np.pi**2 * scale**2 * (np.fft.fftfreq(h)[:, None]**2 + np.fft.rfftfreq(w)[None, :]**2)
+
+    def low_pass(data: np.ndarray, sigma: float) -> np.ndarray:
+        return np.fft.irfft2(np.fft.rfft2(data) * np.exp(sigma**2 * decay), s=(h, w), axes=(-2, -1))
+
+    def observed(signal: np.ndarray, weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        mean_weight = float(weight.mean())
+        relative = weight / max(mean_weight, 1e-12)
+        valid = relative > 0.12
+        plane = np.divide(signal, weight, out=raw_max * base.copy(), where=valid) / raw_max
+        return plane, np.clip((relative - 0.12) / 0.50, 0.0, 1.0)
+
+    anchor, anchor_weight = observed(numerator[0], weights[0])
+    support, support_weight = observed(numerator[1], weights[1])
+    lucky, lucky_weight = observed(numerator.sum(axis=0), weights.sum(axis=0))
+    if not np.any(anchor_weight * support_weight):
+        return False
+
+    def bands(data: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        middle = low_pass(data, 0.65)
+        return middle - low_pass(data, 3.0), low_pass(data, 0.425) - middle
+
+    base_middle, base_fine = bands(base)
+    lucky_middle, lucky_fine = bands(lucky)
+    anchor_middle, _ = bands(anchor)
+    support_middle, _ = bands(support)
+
+    # Prefer the best frame's mid-band structure where independently sampled frames agree.
+    agreement = low_pass(anchor_middle * support_middle, 2.5)
+    energy = low_pass(anchor_middle**2, 2.5) * low_pass(support_middle**2, 2.5)
+    coherence = agreement / np.sqrt(np.maximum(energy, 1e-12))
+    trust = np.clip((coherence - 0.25) / 0.55, 0.0, 1.0) * anchor_weight * support_weight
+    middle_delta = trust * (anchor_middle - base_middle) + (1.0 - trust) * lucky_weight * (lucky_middle - base_middle)
+    fine_delta = lucky_weight * (lucky_fine - base_fine)
+
+    luminance = low_pass(base, 1.1)
+    peak = float(luminance.max())
+    if peak <= 1e-8:
+        return False
+    foreground = np.clip((luminance / peak - 0.025) / 0.085, 0.0, 1.0)
+    yy, xx = np.ogrid[:h, :w]
+    edge_distance = np.minimum(np.minimum(xx, w - 1 - xx), np.minimum(yy, h - 1 - yy))
+    aperture = np.clip(edge_distance / max(4 * scale, 1.0), 0.0, 1.0)
+    delta = (middle_delta + fine_delta) * foreground * aperture
+    # Apply the luminance correction equally to the channel ratios of the full stack.
+    image *= np.maximum(0.0, 1.0 + delta / np.maximum(base, 0.02 * peak))[None, :, :]
+    return True
+
+
 def run_drizzle(
     dataset: ExtractedDataset,
     align_res: AlignmentResult,
@@ -1490,6 +1546,7 @@ def run_drizzle(
     cancel_flag: Optional[Callable[[], bool]] = None,
     *,
     lunar_plan: Optional[LunarSamplingPlan] = None,
+    preserve_transit_detail: bool = False,
 ) -> DrizzleResult:
     """
     Execute exact single-pass Bayer or Mono Drizzle reconstruction (supporting rectangular frames & Lunar Multi-AP).
@@ -1593,6 +1650,20 @@ def run_drizzle(
 
     num = np.zeros((n_ch, out_h, out_w), dtype=np.float32)
     den = np.zeros((n_ch, out_h, out_w), dtype=np.float32)
+    detail_layers: dict[int, int] = {}
+    detail_num = detail_den = None
+    detail_pad_y = max(0, (out_h - int(round(scale * min(ch, 224)))) // 2)
+    detail_pad_x = max(0, (out_w - int(round(scale * min(cw, 224)))) // 2)
+    if preserve_transit_detail and dataset.mode == "transit":
+        candidates = np.unique(idx_arr)
+        if candidates.size >= 3:
+            order = np.argsort(-align_res.quality_score[candidates], kind="stable")
+            detail_layers = {int(k): min(i, 1) for i, k in enumerate(candidates[order[:3]])}
+            detail_shape = (2, out_h - 2 * detail_pad_y, out_w - 2 * detail_pad_x)
+            detail_num = np.zeros(detail_shape, dtype=np.float32)
+            detail_den = np.zeros(detail_shape, dtype=np.float32)
+    detail_channel = 1 if color_output else 0
+    projected_detail: set[int] = set()
     ys_loc = np.arange(ch, dtype=np.float64)
     xs_loc = np.arange(cw, dtype=np.float64)
     stride = 2 if is_color else 1
@@ -1622,6 +1693,7 @@ def run_drizzle(
         else:
             patch = (patch * np.float32(1.0 / float(flux_scales[j]))).astype(np.float32)
         sm = dataset.static_masks[k] if dataset.static_masks is not None else None
+        detail_layer = detail_layers.get(int(k))
 
         for c in range(n_ch):
             dx_c, dy_c = rgb_shifts[c]
@@ -1645,6 +1717,22 @@ def run_drizzle(
                         num[c], den[c], values, weights if weights is not None else np.ones_like(values),
                         yc[sy_c::stride], xc[sx_c::stride], kernel, param, scale, fw,
                     )
+                if detail_layer is not None and c == detail_channel:
+                    assert detail_num is not None and detail_den is not None
+                    dy, dx = yc[sy_c::stride], xc[sx_c::stride]
+                    if has_rotation:
+                        used = _splat_rotated_2d(
+                            detail_num[detail_layer], detail_den[detail_layer], values, weights, dy, dx,
+                            ct, st, "gaussian", 0.40, scale, 1.0, cancel_flag,
+                        )
+                    else:
+                        used = _splat_separable_2d(
+                            detail_num[detail_layer], detail_den[detail_layer],
+                            values, weights if weights is not None else np.ones_like(values),
+                            dy - detail_pad_y, dx - detail_pad_x, "gaussian", 0.40, scale, 1.0,
+                        )
+                    if used:
+                        projected_detail.add(int(k))
 
         if (j + 1) % step_rep == 0 or j + 1 == len(idx_arr):
             report(10 + int(82 * (j + 1) / len(idx_arr)), f"{progress_text} {j + 1} / {len(idx_arr)} 帧...")
@@ -1653,6 +1741,14 @@ def run_drizzle(
     num[nz] /= den[nz]
     num[~nz] = 0.0
     num /= np.float32(max(dataset.raw_max, 1e-6))
+    detail_frames = 0
+    if detail_num is not None and detail_den is not None and len(projected_detail) >= 3:
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+        report(94, "正在融合清晰帧的亮度细节…")
+        roi = num[:, detail_pad_y:out_h - detail_pad_y, detail_pad_x:out_w - detail_pad_x]
+        if _blend_transit_detail(roi, detail_num, detail_den, scale, max(dataset.raw_max, 1e-6)):
+            detail_frames = len(projected_detail)
 
     # Weight statistics in central 75% region (avoiding outermost shift boundary)
     my = max(4, out_h // 8)
@@ -1693,4 +1789,5 @@ def run_drizzle(
         est_fwhm_detail=est_detail,
         out_h=int(out_h),
         out_w=int(out_w),
+        transit_detail_frames=detail_frames,
     )
