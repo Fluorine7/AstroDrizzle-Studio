@@ -429,7 +429,7 @@ class MainWindow(QMainWindow):
         self.chk_rgb_align.setToolTip("以 G 为基准校正 R/B 位移，月面 Bayer 模式也校正可测得的倍率差。")
         self.chk_rgb_align.setChecked(True)
         self.chk_transit_detail = QCheckBox("保留凌过细节")
-        self.chk_transit_detail.setToolTip("至少选中 3 帧时，融合清晰帧的亮度细节，并用全部选中帧叠加颜色和低频信号。")
+        self.chk_transit_detail.setToolTip("至少选中 3 帧时，融合多帧确认的边缘细节。平坦亮区使用全帧叠加的信号。")
         self.chk_transit_detail.setChecked(True)
         self.chk_transit_detail.setVisible(self.cb_target_mode.currentData() == "transit")
         g4_l.addWidget(self.chk_flux_norm)

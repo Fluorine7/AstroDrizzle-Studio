@@ -4,7 +4,9 @@ import unittest
 import numpy as np
 
 from core.derotation import estimate_field_rotation
-from core.drizzle import _measure_empirical_fwhm, recommend_drizzle_params, recommend_lunar_drizzle_params, run_drizzle
+from core.drizzle import (
+    _blend_transit_detail, _measure_empirical_fwhm, recommend_drizzle_params, recommend_lunar_drizzle_params, run_drizzle,
+)
 from core.extractor import ExtractedDataset
 from core.io_formats import bayer_channel_slices
 from core.lunar_sampling import build_lunar_sampling_plan
@@ -235,13 +237,43 @@ class TestReconstruction(unittest.TestCase):
                 args = (dataset, alignment, np.arange(len(frames)), True, "RGGB")
                 baseline = run_drizzle(*args, **options)
                 detail = run_drizzle(*args, **options, preserve_transit_detail=True)
-                self.assertEqual(detail.transit_detail_frames, 3)
+                self.assertEqual(detail.transit_detail_frames, 6)
                 self.assertEqual(detail.used_frames, len(frames))
                 np.testing.assert_array_equal(detail.weight_map, baseline.weight_map)
                 reference = baseline.image_0to1[64:192, 64:192, 1]
                 result = detail.image_0to1[64:192, 64:192, 1]
                 self.assertGreater(float(np.linalg.norm(np.diff(result, axis=0))),
                                    1.15 * float(np.linalg.norm(np.diff(reference, axis=0))))
+
+    def test_transit_detail_preserves_flat_panel_noise_with_independent_shot_noise(self):
+        rng = np.random.default_rng(69)
+        yy, xx = np.mgrid[:128, :128]
+        panel = 0.67 * ((xx >= 34) & (xx < 94) & (yy >= 29) & (yy < 99))
+        panel += 0.21 * ((xx >= 29) & (xx < 100) & (yy >= 108) & (yy < 113))
+        freqs = np.fft.fftfreq(128)[:, None]**2 + np.fft.rfftfreq(128)[None, :]**2
+        spectrum = np.fft.rfft2(panel)
+
+        def exposure(sigma, count):
+            blurred = np.fft.irfft2(spectrum * np.exp(-2 * np.pi**2 * sigma**2 * freqs),
+                                     s=panel.shape, axes=(-2, -1))
+            photons = 2600 * count
+            return rng.poisson(photons * (np.maximum(blurred, 0.0) + 0.018)) / photons - 0.018
+
+        base = exposure(2.65, 15)
+        anchor = exposure(0.72, 1)
+        support = exposure(0.72, 5)
+        anchor[56:61, 52:57] += 0.08  # A bright speck present in just one exposure.
+        weights = np.broadcast_to(np.array([1.0, 5.0])[:, None, None], (2, *panel.shape))
+        numerator = np.stack([anchor, support]) * weights
+        result = base[None].copy()
+        self.assertTrue(_blend_transit_detail(result, numerator, weights, scale=2.0, raw_max=1.0))
+
+        interior = np.s_[40:88, 44:85]
+        np.testing.assert_array_equal(result[0][interior], base[interior])
+        edge = np.s_[17:43, 49:80]
+        base_slope = np.diff(base[edge].mean(axis=1)).max()
+        detail_slope = np.diff(result[0][edge].mean(axis=1)).max()
+        self.assertGreater(detail_slope, 1.2 * base_slope)
 
     def test_lunar_cfa_alignment_estimates_translation_and_magnification(self):
         dataset, scales, offsets = synthetic_chromatic_bayer()

@@ -1476,10 +1476,12 @@ def _blend_transit_detail(
     """Fuse measured detail from the sharp frames into the luminance of the full stack."""
     base = image[1 if len(image) == 3 else 0].astype(np.float64)
     h, w = base.shape
+    if min(h, w) < 2:
+        return False
     decay = -2 * np.pi**2 * scale**2 * (np.fft.fftfreq(h)[:, None]**2 + np.fft.rfftfreq(w)[None, :]**2)
 
-    def low_pass(data: np.ndarray, sigma: float) -> np.ndarray:
-        return np.fft.irfft2(np.fft.rfft2(data) * np.exp(sigma**2 * decay), s=(h, w), axes=(-2, -1))
+    def filtered(data: np.ndarray, transfer: np.ndarray) -> np.ndarray:
+        return np.fft.irfft2(np.fft.rfft2(data) * transfer, s=(h, w), axes=(-2, -1))
 
     def observed(signal: np.ndarray, weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         mean_weight = float(weight.mean())
@@ -1491,35 +1493,43 @@ def _blend_transit_detail(
     anchor, anchor_weight = observed(numerator[0], weights[0])
     support, support_weight = observed(numerator[1], weights[1])
     lucky, lucky_weight = observed(numerator.sum(axis=0), weights.sum(axis=0))
-    if not np.any(anchor_weight * support_weight):
+    coverage = anchor_weight * support_weight * lucky_weight
+    if not np.any(coverage):
         return False
 
-    def bands(data: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        middle = low_pass(data, 0.65)
-        return middle - low_pass(data, 3.0), low_pass(data, 0.425) - middle
-
-    base_middle, base_fine = bands(base)
-    lucky_middle, lucky_fine = bands(lucky)
-    anchor_middle, _ = bands(anchor)
-    support_middle, _ = bands(support)
-
-    # Prefer the best frame's mid-band structure where independently sampled frames agree.
-    agreement = low_pass(anchor_middle * support_middle, 2.5)
-    energy = low_pass(anchor_middle**2, 2.5) * low_pass(support_middle**2, 2.5)
-    coherence = agreement / np.sqrt(np.maximum(energy, 1e-12))
-    trust = np.clip((coherence - 0.25) / 0.55, 0.0, 1.0) * anchor_weight * support_weight
-    middle_delta = trust * (anchor_middle - base_middle) + (1.0 - trust) * lucky_weight * (lucky_middle - base_middle)
-    fine_delta = lucky_weight * (lucky_fine - base_fine)
-
-    luminance = low_pass(base, 1.1)
+    luminance = filtered(base, np.exp(0.95**2 * decay))
     peak = float(luminance.max())
     if peak <= 1e-8:
         return False
+
+    # Measure the edges on the full stack, where shot noise is already averaged down.
+    gy, gx = np.gradient(luminance, 1.0 / scale)
+    gradient_power = (gx**2 + gy**2) / np.maximum(luminance, 0.095 * peak)**2
+    edge_strength = np.sqrt(np.maximum(filtered(gradient_power, np.exp(0.55**2 * decay)), 0.0))
+    edge = np.clip((edge_strength - 0.055) / 0.07, 0.0, 1.0)
+    if not np.any(edge * coverage):
+        return False
+
+    # The upper frequencies come from the full stack. In the recoverable band, use disagreement
+    # between separate exposures as a local estimate of noise and residual motion.
+    band = np.exp(0.82**2 * decay) - np.exp(3.0**2 * decay)
+    base_detail = filtered(base, band)
+    lucky_detail = filtered(lucky, band)
+    anchor_detail = filtered(anchor, band)
+    support_detail = filtered(support, band)
+    window = np.exp(1.5**2 * decay)
+    shared = np.maximum(filtered(anchor_detail * support_detail, window), 0.0)
+    disagreement = np.maximum(filtered((anchor_detail - support_detail)**2, window), 0.0)
+    trust = shared / np.maximum(shared + 0.70 * disagreement, 1e-12)
+    correction = trust * (lucky_detail - base_detail + trust * (anchor_detail - lucky_detail))
+
     foreground = np.clip((luminance / peak - 0.025) / 0.085, 0.0, 1.0)
     yy, xx = np.ogrid[:h, :w]
     edge_distance = np.minimum(np.minimum(xx, w - 1 - xx), np.minimum(yy, h - 1 - yy))
     aperture = np.clip(edge_distance / max(4 * scale, 1.0), 0.0, 1.0)
-    delta = (middle_delta + fine_delta) * foreground * aperture
+    delta = correction * coverage * foreground * edge * aperture
+    if not np.any(np.abs(delta) > 1e-8 * peak):
+        return False
     # Apply the luminance correction equally to the channel ratios of the full stack.
     image *= np.maximum(0.0, 1.0 + delta / np.maximum(base, 0.02 * peak))[None, :, :]
     return True
@@ -1658,7 +1668,7 @@ def run_drizzle(
         candidates = np.unique(idx_arr)
         if candidates.size >= 3:
             order = np.argsort(-align_res.quality_score[candidates], kind="stable")
-            detail_layers = {int(k): min(i, 1) for i, k in enumerate(candidates[order[:3]])}
+            detail_layers = {int(k): min(i, 1) for i, k in enumerate(candidates[order[:6]])}
             detail_shape = (2, out_h - 2 * detail_pad_y, out_w - 2 * detail_pad_x)
             detail_num = np.zeros(detail_shape, dtype=np.float32)
             detail_den = np.zeros(detail_shape, dtype=np.float32)
