@@ -32,10 +32,15 @@ class LunarSamplingPlan:
     scale: float
     is_color: bool
     bayer_pattern: str
-    rgb_offsets_raw: np.ndarray
+    channel_scales: np.ndarray      # forward chromatic magnification, relative to G
+    channel_offsets_xy: np.ndarray  # (channel, frame, xy), forward translation in crop coordinates
     crop_hw: tuple[int, int]
     ap_size: int
     key: tuple
+
+    @property
+    def requires_coverage_check(self) -> bool:
+        return self.has_rotation or bool(np.any(self.channel_scales != 1.0))
 
 
 def lunar_sampling_key(
@@ -57,10 +62,13 @@ def lunar_sampling_key(
     eligible = np.intersect1d(eligible_indices, np.flatnonzero(dataset.included)).tobytes()
     fraction = 1.0 if keep_frac is None else float(np.clip(keep_frac, 0.01, 1.0))
     timestamps = dataset.timestamps_sec.tobytes() if derot_rate_deg_per_min else b""
+    chromatic = ()
+    if is_color and use_rgb_align:
+        chromatic = tuple(tuple(alignment.rgb_offsets_2x[c]) for c in (0, 2)) + tuple(alignment.rgb_scales)
     return (
         id(dataset), id(alignment), dataset.crop_h, dataset.crop_w, included, eligible, timestamps,
         is_color, bayer_pattern.upper(), scale, fraction, use_quality_weights, use_rgb_align,
-        derot_rate_deg_per_min, epoch_offset_deg,
+        derot_rate_deg_per_min, epoch_offset_deg, chromatic,
     )
 
 
@@ -68,7 +76,8 @@ def _local_phases(
     centers_xy: np.ndarray,
     ap_offset: np.ndarray,
     channel_sites: np.ndarray,
-    dispersion: np.ndarray,
+    channel_scales: np.ndarray,
+    channel_offsets: np.ndarray,
     period: float,
     cosine: np.ndarray,
     sine: np.ndarray,
@@ -76,10 +85,11 @@ def _local_phases(
     """Locate the nearest CFA sample to the AP center after its actual transform."""
     ox, oy = ap_offset
     inverse_offset = np.column_stack((cosine * ox + sine * oy - ox, -sine * ox + cosine * oy - oy))
-    local_center = centers_xy[None, :, :] + inverse_offset[None, :, :] + dispersion[:, None, :]
-    # A whole period is an equivalent phase on the sensor. Rotate the nearest residue
-    # about this AP's center, rather than rotating a distant pixel at the sensor origin.
-    displacement = (channel_sites[:, None, :] - local_center + period / 2) % period - period / 2
+    green_center = centers_xy + inverse_offset
+    raw_center = green_center[None, :, :] * channel_scales[:, None, None] + channel_offsets
+    # Keep phases in units of the individual CFA lattice. Isotropic magnification
+    # commutes with rotation and is handled separately in the footprint.
+    displacement = (channel_sites[:, None, :] - raw_center + period / 2) % period - period / 2
     x, y = displacement[:, :, 0], displacement[:, :, 1]
     return np.stack((cosine * x - sine * y, sine * x + cosine * y), axis=-1) % period
 
@@ -146,17 +156,28 @@ def build_lunar_sampling_plan(
     radians = np.deg2rad(angles) if has_rotation else np.zeros_like(angles)
     cosine, sine = np.cos(radians), np.sin(radians)
 
-    sensor_size = np.array([dataset.crop_w, dataset.crop_h])
-    global_shift = alignment.shifts_xy - dataset.origins - sensor_size / 2
+    crop_size = np.array([dataset.crop_w, dataset.crop_h])
+    global_shift = alignment.shifts_xy - dataset.origins - crop_size / 2
     if is_color:
         sites = bayer_channel_slices(bayer_pattern)
         channel_sites = np.array([sites["R"][::-1], sites["B"][::-1]])
     else:
         channel_sites = np.zeros((1, 2))
-    rgb_offsets = np.zeros((3 if is_color else 1, 2))
+    channels = 3 if is_color else 1
+    phase_channels = [0, 2] if is_color else [0]
+    channel_scales = np.ones(channels)
+    channel_offsets = np.zeros((channels, len(dataset.crops), 2))
     if is_color and use_rgb_align:
-        rgb_offsets[[0, 2]] = np.array([alignment.rgb_offsets_2x[0], alignment.rgb_offsets_2x[2]]) / 2
-    dispersion = rgb_offsets[[0, 2]] if is_color else rgb_offsets
+        channel_scales[phase_channels] = np.asarray(alignment.rgb_scales)[phase_channels]
+        sensor_center = 0.5 * np.array([dataset.sensor_width, dataset.sensor_height])
+        # q_global - center = magnification * (p_global - center) + shift.
+        # Conjugate by the moving crop origin to express the same transform in its pixels.
+        shift = 0.5 * np.array([alignment.rgb_offsets_2x[c] for c in phase_channels])
+        channel_offsets[phase_channels] = (
+            shift[:, None, :] + (channel_scales[phase_channels, None, None] - 1.0) * (dataset.origins - sensor_center)
+        )
+    phase_scales = channel_scales[phase_channels]
+    phase_offsets = channel_offsets[phase_channels]
     period = 2.0 if is_color else 1.0
     bins = max(2, min(8, 2 * math.ceil(scale)))
 
@@ -168,18 +189,19 @@ def build_lunar_sampling_plan(
         centers = center + global_shift[cand] + lunar.ap_shifts[m, cand]
         # Use the same even window and bounds as reconstruction, including partial APs.
         upper_left = 2 * np.rint((centers - lunar.ap_size // 2) / 2)
-        visible = np.all((upper_left < sensor_size) & (upper_left + lunar.ap_size > 0), axis=1)
+        visible = np.all((upper_left < crop_size) & (upper_left + lunar.ap_size > 0), axis=1)
         cand, centers = cand[visible], centers[visible]
         origins = upper_left[visible].astype(np.intp)
         is_sky = bool(lunar.is_sky is not None and lunar.is_sky[m])
         phases = _local_phases(
-            centers, center - sensor_size / 2, channel_sites, dispersion, period, cosine[cand], sine[cand],
+            centers, center - crop_size / 2, channel_sites,
+            phase_scales, phase_offsets[:, cand], period, cosine[cand], sine[cand],
         )
         scores = np.where(np.isfinite(lunar.ap_quality[m, cand]), lunar.ap_quality[m, cand], -np.inf)
         n_keep = min(len(cand), max(1, int(round(len(cand) * fraction))))
         # A clipped Bayer window needs the full frame budget at the sensor edge:
         # some output-border pixels can only be reached by a few CFA samples.
-        touches_edge = is_color and np.any((origins <= 0) | (origins + lunar.ap_size >= sensor_size))
+        touches_edge = is_color and np.any((origins <= 0) | (origins + lunar.ap_size >= crop_size))
         if is_sky and n_keep and not touches_edge:
             n_sky = min(n_keep, max(4, int(round(3.0 * scale))))
             positions = np.linspace(0, len(cand) - 1, n_sky, dtype=int)
@@ -207,7 +229,7 @@ def build_lunar_sampling_plan(
             q25, median, q75 = np.percentile(kept_scores, [25, 50, 75])
             weights = np.clip(1.0 + 0.35 * (kept_scores - median) / max(float(q75 - q25), 1e-6), 0.4, 1.8)
         aps.append(LunarAPSelection(
-            cand[positions], weights, phases[:, positions], is_sky, center - sensor_size / 2,
+            cand[positions], weights, phases[:, positions], is_sky, center - crop_size / 2,
             centers[positions], origins[positions],
         ))
     key = lunar_sampling_key(
@@ -216,6 +238,6 @@ def build_lunar_sampling_plan(
         derot_rate_deg_per_min=derot_rate_deg_per_min, epoch_offset_deg=epoch_offset_deg,
     )
     return LunarSamplingPlan(
-        tuple(aps), angles, has_rotation, scale, is_color, bayer_pattern.upper(), rgb_offsets,
+        tuple(aps), angles, has_rotation, scale, is_color, bayer_pattern.upper(), channel_scales, channel_offsets,
         (dataset.crop_h, dataset.crop_w), lunar.ap_size, key,
     )

@@ -9,8 +9,9 @@ from typing import Callable, Optional, Tuple
 
 import numpy as np
 
+from .chromatic import estimate_bayer_chromatic_alignment
 from .extractor import ExtractedDataset, _phase_corr_2d
-from .io_formats import bayer_channel_slices, bayer_masks, quick_debayer
+from .io_formats import bayer_channel_slices, bayer_masks
 from .sky import border_connected
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
@@ -38,6 +39,7 @@ class AlignmentResult:
     rgb_offsets_2x: dict         # {0: (dx_r, dy_r), 1: (0, 0), 2: (dx_b, dy_b)} in 2x output pixels
     reference_model: np.ndarray  # (M, M, 3) or (M, M, 1)
     lunar_ap: Optional[LunarAPData] = None
+    rgb_scales: tuple[float, float, float] = (1.0, 1.0, 1.0)
 
 
 def subtract_bg_crop(
@@ -941,21 +943,12 @@ def _align_lunar_surface(
 
     quality_score = 0.65 * per_frame_ap_z + 0.35 * robust_z(dataset.lap_norm)
 
-    # 8. Measure atmospheric RGB dispersion on top textured AP(s) if color (crop BEFORE debayering!)
+    # 8. Measure sensor-fixed chromatic geometry on raw CFA samples.
     rgb_offsets = {0: (0.0, 0.0), 1: (0.0, 0.0), 2: (0.0, 0.0)}
-    if is_color and tex_indices.size > 0:
-        best_m = int(tex_indices[int(np.argmax(tex_arr[tex_indices]))])
-        ax_r, ay_r = int(round(ap_centers[best_m, 0])), int(round(ap_centers[best_m, 1]))
-        ay0_d = max(0, min(((ch - ap_sz) // 2) * 2, ((ay_r - half) // 2) * 2))
-        ax0_d = max(0, min(((cw - ap_sz) // 2) * 2, ((ax_r - half) // 2) * 2))
-        sub_raw = dataset.crops[k_ref, ay0_d : ay0_d + ap_sz, ax0_d : ax0_d + ap_sz]
-        p_deb = quick_debayer(sub_raw, bayer_pattern)
-        if p_deb.shape[0] >= 32 and p_deb.shape[1] >= 32:
-            dy_rg, dx_rg = _fft_shift_2d(p_deb[:, :, 1], p_deb[:, :, 0])
-            dy_bg, dx_bg = _fft_shift_2d(p_deb[:, :, 1], p_deb[:, :, 2])
-            # Convert 1x offset to 2x convention
-            rgb_offsets[0] = (float(np.clip(dx_rg * 2.0, -4.0, 4.0)), float(np.clip(dy_rg * 2.0, -4.0, 4.0)))
-            rgb_offsets[2] = (float(np.clip(dx_bg * 2.0, -4.0, 4.0)), float(np.clip(dy_bg * 2.0, -4.0, 4.0)))
+    rgb_scales = (1.0, 1.0, 1.0)
+    if is_color:
+        report(93, "用多帧 CFA 切片估计 RGB 位移与倍率...")
+        rgb_offsets, rgb_scales = estimate_bayer_chromatic_alignment(dataset, bayer_pattern, cancel_flag)
 
     lunar_data = LunarAPData(
         ap_centers=ap_centers,
@@ -978,6 +971,7 @@ def _align_lunar_surface(
         rgb_offsets_2x=rgb_offsets,
         reference_model=ref_out,
         lunar_ap=lunar_data,
+        rgb_scales=rgb_scales,
     )
 
 

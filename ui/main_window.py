@@ -425,7 +425,8 @@ class MainWindow(QMainWindow):
         self.chk_flux_norm.setChecked(True)
         self.chk_q_weight = QCheckBox("质量加权叠加")
         self.chk_q_weight.setChecked(False)
-        self.chk_rgb_align = QCheckBox("自动对齐 RGB 大气色散")
+        self.chk_rgb_align = QCheckBox("自动校正 RGB 色差")
+        self.chk_rgb_align.setToolTip("以 G 为基准校正 R/B 位移，月面 Bayer 模式也校正可测得的倍率差。")
         self.chk_rgb_align.setChecked(True)
         g4_l.addWidget(self.chk_flux_norm)
         g4_l.addWidget(self.chk_q_weight)
@@ -940,7 +941,7 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _verify_lunar_kernel(plan, kernel, out_hw, progress_cb=None, cancel_flag=None):
         if progress_cb is not None:
-            progress_cb(0, "正在核验消旋后的 AP 像素覆盖...")
+            progress_cb(0, "正在核验投影后的 AP 像素覆盖...")
         return recommend_lunar_drizzle_params(plan, kernel, out_hw=out_hw, cancel_flag=cancel_flag)
 
     def _lunar_kernel_is_current(self, plan, out_hw, selected_kernel) -> bool:
@@ -963,7 +964,7 @@ class MainWindow(QMainWindow):
             out_hw = self._resolve_out_hw(scale)
             request = (kernel, out_hw)
             if request not in recommendations:
-                if plan.has_rotation:
+                if plan.requires_coverage_check:
                     if self._active_worker is not None and self._active_worker.isRunning():
                         self._schedule_lunar_kernel()
                         return
@@ -975,7 +976,7 @@ class MainWindow(QMainWindow):
                                 self._show_kernel_recommendation(rec, log_it)
 
                     self._start_worker(
-                        self._verify_lunar_kernel, on_ready, "正在核验消旋后的 AP 像素覆盖...",
+                        self._verify_lunar_kernel, on_ready, "正在核验投影后的 AP 像素覆盖...",
                         plan, kernel, out_hw,
                     )
                     return
@@ -1151,7 +1152,10 @@ class MainWindow(QMainWindow):
         if self.dataset.is_color:
             rx, ry = ar.rgb_offsets_2x[0]
             bx, by = ar.rgb_offsets_2x[2]
-            self._log(f"亚像素配准完成。测得大气色散(2× px): R=({rx:+.3f}, {ry:+.3f}), B=({bx:+.3f}, {by:+.3f})")
+            self._log(f"亚像素配准完成。RGB 位移(2× px): R=({rx:+.3f}, {ry:+.3f}), B=({bx:+.3f}, {by:+.3f})")
+            if ar.lunar_ap is not None:
+                red, _, blue = ar.rgb_scales
+                self._log(f"相对 G 的倍率差: R={(red - 1) * 100:+.4f}%, B={(blue - 1) * 100:+.4f}%")
         elif self.dataset.rgb_crops is not None:
             self._log("RGB 视频的 G 通道配准完成，重建将保留三个通道。")
         else:
@@ -1245,7 +1249,7 @@ class MainWindow(QMainWindow):
             self._lunar_kernel_timer.stop()
             lunar_plan, recommendations = self._local_sampling()
             if self.chk_auto_kernel.isChecked() and (pending or request not in recommendations):
-                verify_before_projection = lunar_plan.has_rotation and request not in recommendations
+                verify_before_projection = lunar_plan.requires_coverage_check and request not in recommendations
                 if not verify_before_projection:
                     self._apply_auto_kernel_recommendation(pick_kernel=False)
         param = float(self.sp_param.value())

@@ -55,6 +55,37 @@ def fixed_alignment(dataset, lunar_ap=None):
     )
 
 
+def synthetic_chromatic_bayer():
+    rng = np.random.default_rng(415)
+    height, width = 256, 320
+    sensor_size = np.array([524, 408])
+    site_slices = bayer_channel_slices("GRBG")
+    scales = (1.0034, 1.0, 1.0)
+    offsets = np.array([[0.54, -0.26], [0.0, 0.0], [-0.38, 0.32]])
+    waves = rng.uniform(-0.30, 0.30, size=(14, 2))
+    phases = rng.uniform(-np.pi, np.pi, size=len(waves))
+    origins = np.array([[30, 24], [44, 30], [38, 28], [40, 26]])
+    yy, xx = np.mgrid[:height, :width]
+    frames = []
+    for origin in origins:
+        frame = np.empty((height, width), dtype=np.float32)
+        for name, channel in (("R", 0), ("G1", 1), ("G2", 1), ("B", 2)):
+            sy, sx = site_slices[name]
+            window = np.s_[sy::2, sx::2]
+            gx = (xx[window] + origin[0] - sensor_size[0] / 2 - offsets[channel, 0]) / scales[channel]
+            gy = (yy[window] + origin[1] - sensor_size[1] / 2 - offsets[channel, 1]) / scales[channel]
+            details = sum(np.sin(fx * gx + fy * gy + phase) for (fx, fy), phase in zip(waves, phases))
+            frame[window] = (0.44 + 0.023 * details) * (1.11, 1.0, 0.81)[channel]
+        frames.append(frame)
+    dataset = make_dataset(frames, "lunar")
+    dataset.is_color = True
+    dataset.bayer_pattern = "GRBG"
+    dataset.bg_vals = np.zeros((len(frames), 4))
+    dataset.origins = origins
+    dataset.sensor_width, dataset.sensor_height = sensor_size
+    return dataset, scales, offsets
+
+
 def single_ap(n, valid=True):
     return LunarAPData(
         ap_centers=np.array([[32.0, 32.0]]),
@@ -121,6 +152,49 @@ def rotating_bayer_fixture(rate):
 
 
 class TestReconstruction(unittest.TestCase):
+    def test_lunar_cfa_alignment_estimates_translation_and_magnification(self):
+        dataset, scales, offsets = synthetic_chromatic_bayer()
+        alignment = align_and_score(dataset, True, dataset.bayer_pattern)
+        np.testing.assert_allclose(alignment.rgb_scales, scales, atol=0.0001, rtol=0.0)
+        self.assertEqual(alignment.rgb_scales[2], 1.0)
+        shifts = [alignment.rgb_offsets_2x[channel] for channel in range(3)]
+        np.testing.assert_allclose(shifts, 2.0 * offsets, atol=0.04, rtol=0.0)
+
+    def test_chromatic_projection_inverts_the_sensor_transform_before_rotation(self):
+        dataset = make_dataset(np.zeros((1, 64, 64), dtype=np.float32), "lunar")
+        dataset.is_color = True
+        dataset.sensor_width, dataset.sensor_height = 224, 190
+        dataset.origins[0] = (94, 38)
+        dataset.centroids[0] += dataset.origins[0]
+        sensor_center = np.array([112, 95])
+        points = {0: (34, 20), 2: (49, 43)}
+        for x, y in points.values():
+            dataset.crops[0, y, x] = 1.0
+        alignment = fixed_alignment(dataset, single_ap(1))
+        alignment.rgb_scales = (1.006, 1.0, 0.994)
+        alignment.rgb_offsets_2x.update({0: (1.2, -0.5), 2: (-0.9, 0.6)})
+        yy, xx = np.mgrid[:128, :128]
+        for angle, enabled in ((0.0, True), (17.0, True), (17.0, False)):
+            with self.subTest(angle=angle, rgb_alignment=enabled):
+                result = run_drizzle(
+                    dataset, alignment, np.array([0]), True, "RGGB", scale=2.0, out_size=128,
+                    param=0.55, epoch_offset_deg=angle, use_rgb_align=enabled,
+                )
+                cos, sin = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+                rotation = np.array([[cos, -sin], [sin, cos]])
+                for channel, point in points.items():
+                    magnification = alignment.rgb_scales[channel] if enabled else 1.0
+                    shift = 0.5 * np.array(alignment.rgb_offsets_2x[channel]) if enabled else np.zeros(2)
+                    sensor_point = np.array(point) + dataset.origins[0]
+                    p = sensor_center + (sensor_point - sensor_center - shift) / magnification
+                    ox, oy = 64 + 2.0 * (rotation @ (p - dataset.centroids[0]))
+                    sigma = 2.0 * 0.55 / magnification
+                    dx, dy = xx - ox, yy - oy
+                    expected = np.exp(-0.5 * (dx**2 + dy**2) / sigma**2)
+                    expected[(np.abs(dx) > 2.5 * sigma) | (np.abs(dy) > 2.5 * sigma)] = 0.0
+                    actual = result.image_0to1[..., channel] * result.weight_map[..., channel]
+                    np.testing.assert_allclose(actual / actual.max(), expected / expected.max(), atol=2e-6)
+
     def test_rotated_quality_weighting_preserves_a_constant_image(self):
         for mode in ("planet", "lunar"):
             with self.subTest(mode=mode):
@@ -287,14 +361,19 @@ class TestReconstruction(unittest.TestCase):
         self.assertGreater(rec.param, global_rec.param)
 
     def test_rotated_lunar_kernel_checks_real_bayer_coverage(self):
-        for kernel, rate in (("square", 1.0), ("gaussian", 1.0), ("gaussian", 5.0)):
-            with self.subTest(kernel=kernel, rate=rate):
+        cases = (("square", 1.0, 1.0), ("gaussian", 1.0, 1.0), ("gaussian", 5.0, 1.0),
+                 ("gaussian", 0.0, 1.006), ("gaussian", 5.0, 1.006))
+        for kernel, rate, magnification in cases:
+            with self.subTest(kernel=kernel, rate=rate, magnification=magnification):
                 dataset, alignment = rotating_bayer_fixture(rate)
+                alignment.rgb_scales = (magnification, 1.0, 2.0 - magnification)
                 indices = np.flatnonzero(dataset.included)
                 plan = build_lunar_sampling_plan(
                     dataset, alignment, indices, True, "RGGB", 2.0, derot_rate_deg_per_min=rate,
                 )
                 rec = recommend_lunar_drizzle_params(plan, kernel)
+                if rate == 0.0:
+                    self.assertIn("色差校正后 AP 内区覆盖通过", rec.reason)
                 result = run_drizzle(
                     dataset, alignment, indices, True, "RGGB", scale=2.0, out_size=384,
                     kernel=rec.kernel, param=rec.param, lunar_plan=plan, derot_rate_deg_per_min=rate,

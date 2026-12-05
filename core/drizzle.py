@@ -186,24 +186,27 @@ def recommend_drizzle_params(
 def _ap_projection_geometry(
     plan: LunarSamplingPlan, ap: LunarAPSelection,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Get sensor bounds and the projected center bounds before channel offsets."""
+    """Get observed bounds and the projected bounds of each channel's sample centers."""
     sensor = np.array(plan.crop_hw[::-1])
     first = np.maximum(ap.origins_xy, 0)
     last = np.minimum(ap.origins_xy + plan.ap_size, sensor) - 1
     angles = np.deg2rad(plan.angles_deg[ap.indices]) if plan.has_rotation else np.zeros(len(ap.indices))
     c, s = np.cos(angles), np.sin(angles)
-    sx, sy = ((first + last) / 2 - ap.centers_xy + ap.offset_xy).T
-    hx, hy = ((last - first) / 2).T
-    center = np.column_stack((c * sx - s * sy, s * sx + c * sy))
-    extent = np.column_stack((np.abs(c) * hx + np.abs(s) * hy, np.abs(s) * hx + np.abs(c) * hy))
+    channel_scale = plan.channel_scales[:, None, None]
+    offsets = plan.channel_offsets_xy[:, ap.indices]
+    corrected = (0.5 * (first + last) - offsets) / channel_scale - ap.centers_xy + ap.offset_xy
+    sx, sy = np.moveaxis(corrected, -1, 0)
+    hx, hy = np.moveaxis(0.5 * (last - first) / channel_scale, -1, 0)
+    center = np.stack((c * sx - s * sy, s * sx + c * sy), axis=-1)
+    extent = np.stack((np.abs(c) * hx + np.abs(s) * hy, np.abs(s) * hx + np.abs(c) * hy), axis=-1)
     return first, last, c, s, center - extent, center + extent
 
 
-def _rotated_ap_has_holes(
+def _transformed_ap_has_holes(
     plan: LunarSamplingPlan, ap: LunarAPSelection, out_hw: tuple[int, int], kernel: str, param: float,
     cancel_flag: Optional[Callable[[], bool]],
 ) -> bool:
-    """Check real output-pixel centers inside the observed AP, using the rotated CFA sites."""
+    """Check real output-pixel centers against the corrected CFA lattices."""
     first, last, cs, sn, lower, upper = _ap_projection_geometry(plan, ap)
     out_wh = np.array(out_hw[::-1])
     out_center = out_wh / 2
@@ -211,20 +214,22 @@ def _rotated_ap_has_holes(
     if plan.is_color:
         bayer = bayer_channel_slices(plan.bayer_pattern)
         sites = np.array([bayer[name][::-1] for name in ("R", "B")])
-        dispersion = plan.rgb_offsets_raw[[0, 2]]
+        channels = [0, 2]
         pitch = 2
     else:
         sites = np.zeros((1, 2), dtype=int)
-        dispersion = plan.rgb_offsets_raw
+        channels = [0]
         pitch = 1
+    channel_scales = plan.channel_scales[channels]
+    offsets = plan.channel_offsets_xy[channels][:, ap.indices]
+    magnification = channel_scales[:, None, None]
 
     # Only test pixels reached by an observed AP interior. The margin guarantees that
     # each checked color has neighboring samples on its own lattice in at least one frame.
-    interior_first = first + pitch / 2 - dispersion.min(axis=0)
-    interior_last = last - pitch / 2 - dispersion.max(axis=0)
-    padding = float(np.max(np.linalg.norm(dispersion, axis=1)))
-    x0, y0 = np.maximum(0, np.floor((lower.min(axis=0) - padding) * scale + out_center)).astype(int)
-    x1, y1 = np.minimum(out_wh, np.ceil((upper.max(axis=0) + padding) * scale + out_center) + 1).astype(int)
+    interior_first = ((first + pitch / 2 - offsets) / magnification).max(axis=0)
+    interior_last = ((last - pitch / 2 - offsets) / magnification).min(axis=0)
+    x0, y0 = np.maximum(0, np.floor(lower.min(axis=(0, 1)) * scale + out_center)).astype(int)
+    x1, y1 = np.minimum(out_wh, np.ceil(upper.max(axis=(0, 1)) * scale + out_center) + 1).astype(int)
     if x1 <= x0 or y1 <= y0:
         return False
 
@@ -232,7 +237,7 @@ def _rotated_ap_has_holes(
     last_site = last[:, None, :] - (last[:, None, :] - sites) % pitch
     centers = ap.centers_xy - ap.offset_xy
     square = kernel == "square"
-    half_out = 0.5 / scale
+    half_out_raw = 0.5 * channel_scales / scale
     support = _GAUSSIAN_TRUNCATION * param - 1e-10
     rows_per_tile = max(1, 65536 // (x1 - x0))
 
@@ -248,23 +253,26 @@ def _rotated_ap_has_holes(
             if not active.size:
                 break
             xi, yi = x[active], y[active]
-            raw_x = c * xi + s * yi + centers[j, 0]
-            raw_y = -s * xi + c * yi + centers[j, 1]
+            green_x = c * xi + s * yi + centers[j, 0]
+            green_y = -s * xi + c * yi + centers[j, 1]
             lo, hi = interior_first[j], interior_last[j]
-            inside = (raw_x >= lo[0]) & (raw_x <= hi[0]) & (raw_y >= lo[1]) & (raw_y <= hi[1])
+            inside = (green_x >= lo[0]) & (green_x <= hi[0]) & (green_y >= lo[1]) & (green_y <= hi[1])
             interior[active] |= inside
             axis_extent = abs(c) + abs(s)
             if not square and support >= pitch / 2 * axis_extent:
                 remaining[:, active[inside]] = False
             # On a square drop the four separating axes give the same support as
             # polygon clipping. A near-touching drop is treated conservatively.
-            projected_limit = param / 2 * axis_extent + half_out - 1e-4 if square else support
-            raw_limit = param / 2 + half_out * axis_extent - 1e-4
-            for color, (site, shift) in enumerate(zip(sites, dispersion)):
+            for color, site in enumerate(sites):
                 check = remaining[color, active]
                 if not np.any(check) or np.any(first_site[j, color] > last_site[j, color]):
                     continue
-                px, py = raw_x[check] + shift[0], raw_y[check] + shift[1]
+                factor = channel_scales[color]
+                dx0, dy0 = offsets[color, j]
+                px, py = green_x[check] * factor + dx0, green_y[check] * factor + dy0
+                half_out = half_out_raw[color]
+                projected_limit = param / 2 * axis_extent + half_out - 1e-4 if square else support
+                raw_limit = param / 2 + half_out * axis_extent - 1e-4
                 lx, ly = first_site[j, color]
                 ux, uy = last_site[j, color]
                 x_left = np.floor((px - site[0]) / pitch) * pitch + site[0]
@@ -293,19 +301,19 @@ def recommend_lunar_drizzle_params(
     if out_hw is None:
         out_hw = tuple(max(64, int(round(length * plan.scale)) // 2 * 2) for length in plan.crop_hw)
     candidates = _kernel_candidates(kernel, plan.is_color, plan.scale)
-    if kernel == "square" and plan.has_rotation:
+    if kernel == "square" and plan.requires_coverage_check:
         candidates += [1.30, 1.50]
     out_half = np.array(out_hw[::-1]) / (2 * plan.scale)
     max_param = candidates[-1]
-    footprint = (_GAUSSIAN_TRUNCATION * max_param if kernel == "gaussian"
-                 else math.sqrt(2) * max_param / 2 + .5 / plan.scale)
-    padding = footprint + float(np.max(np.linalg.norm(plan.rgb_offsets_raw, axis=1)))
+    max_drop = max_param / float(plan.channel_scales.min())
+    padding = (_GAUSSIAN_TRUNCATION * max_drop if kernel == "gaussian"
+               else math.sqrt(2) * max_drop / 2 + .5 / plan.scale)
     contributing = []
     for ap in plan.aps:
         if not ap.indices.size:
             continue
         _, _, _, _, lower, upper = _ap_projection_geometry(plan, ap)
-        if np.any(np.all((lower <= out_half + padding) & (upper >= -out_half - padding), axis=1)):
+        if np.any(np.all((lower <= out_half + padding) & (upper >= -out_half - padding), axis=-1)):
             contributing.append(ap)
     aps = [ap for ap in contributing if not ap.is_sky] or contributing
     if not aps:
@@ -318,6 +326,8 @@ def recommend_lunar_drizzle_params(
     colors = 2 if plan.is_color else 1
     hist = np.zeros((len(aps), colors, grid, grid), dtype=np.float32)
     color_indices = np.arange(colors)[:, None]
+    phase_scales = plan.channel_scales[::2] if plan.is_color else plan.channel_scales
+    half_out = 0.5 * phase_scales[:, None] / plan.scale
     for m, ap in enumerate(aps):
         cells = np.floor(ap.phases_xy * (grid / period) + 0.5).astype(np.intp) % grid
         np.add.at(hist[m], (color_indices, cells[:, :, 1], cells[:, :, 0]), ap.weights)
@@ -334,19 +344,19 @@ def recommend_lunar_drizzle_params(
     def evaluate(param: float) -> tuple[int, float, float, float]:
         if cancel_flag and cancel_flag():
             raise InterruptedError("已取消")
-        limit = _GAUSSIAN_TRUNCATION * param if kernel == "gaussian" else 0.5 * (param + 1 / plan.scale)
+        limit = _GAUSSIAN_TRUNCATION * param if kernel == "gaussian" else 0.5 * param + float(half_out.max())
         wraps = math.ceil((limit + period / 2) / period)
-        axis_kernel = np.zeros(grid, dtype=np.float32)
+        axis_kernel = np.zeros((colors, grid), dtype=np.float32)
         for offset in range(-wraps, wraps + 1):
             delta = centered + offset * period
             if kernel == "gaussian":
                 axis_kernel += np.where(np.abs(delta) <= limit, np.exp(-0.5 * (delta / param)**2), 0.0)
             else:
-                half_drop, half_out = param / 2, 0.5 / plan.scale
+                half_drop = param / 2
                 axis_kernel += np.maximum(
                     0.0, np.minimum(half_drop, delta + half_out) - np.maximum(-half_drop, delta - half_out),
                 )
-        response = np.fft.fft(axis_kernel)[:, None] * np.fft.rfft(axis_kernel)[None, :]
+        response = np.fft.fft(axis_kernel)[:, :, None] * np.fft.rfft(axis_kernel)[:, None, :]
         minima, cvs = np.empty(len(aps)), np.empty(len(aps))
         for start in range(0, len(aps), 64):
             end = min(start + 64, len(aps))
@@ -375,11 +385,10 @@ def recommend_lunar_drizzle_params(
     name = "Gaussian σ" if kernel == "gaussian" else "Square pixfrac"
     channels = "R/B" if plan.is_color else "Mono"
     coverage = f"{holes} 块可能有空洞" if holes else "内部预计无空洞"
-    if plan.has_rotation:
-        # The phase grid proposes a width. Only the actual rotated lattice can
-        # determine whether the proposed footprint covers an AP's interior.
+    if plan.requires_coverage_check:
+        # The phase grid proposes a width. Validate it on the actual transformed lattices.
         def has_holes(width: float) -> bool:
-            return any(_rotated_ap_has_holes(plan, ap, out_hw, kernel, width, cancel_flag) for ap in aps)
+            return any(_transformed_ap_has_holes(plan, ap, out_hw, kernel, width, cancel_flag) for ap in aps)
 
         actual_holes = has_holes(param)
         if actual_holes and param < max_param:
@@ -394,7 +403,8 @@ def recommend_lunar_drizzle_params(
                         hi = mid
             param = candidates[hi]
             _, _, cv90, minimum = evaluate(param)
-        coverage = "消旋后 AP 内区检出空洞" if actual_holes else "消旋后 AP 内区覆盖通过"
+        transform = "消旋后" if plan.has_rotation else "色差校正后"
+        coverage = f"{transform} AP 内区" + ("检出空洞" if actual_holes else "覆盖通过")
         if actual_holes and kernel == "square":
             coverage += "，可尝试 Gaussian"
         if actual_holes:
@@ -1281,7 +1291,10 @@ def _run_lunar_multi_ap_drizzle(
     out_cy, out_cx = out_h / 2.0, out_w / 2.0
 
     eff_keep_frac = 1.0 if keep_frac is None else float(np.clip(keep_frac, 0.01, 1.0))
-    rgb_shifts = np.zeros((3, 2)) if rgb_input else plan.rgb_offsets_raw * scale
+    channel_steps = np.broadcast_to(scale / plan.channel_scales, (n_ch,))
+    crop_offsets = np.broadcast_to(plan.channel_offsets_xy, (n_ch, len(dataset.crops), 2))
+    shifts_out = crop_offsets * channel_steps[:, None, None]
+    step_delta = scale - channel_steps
     has_rotation = plan.has_rotation
 
     ap_sz = plan.ap_size
@@ -1316,7 +1329,11 @@ def _run_lunar_multi_ap_drizzle(
     den = np.zeros((n_ch, out_h, out_w), dtype=np.float32)
     used_frame_set: set[int] = set()
 
-    pad_out = int(math.ceil((half + 5.0) * scale + _GAUSSIAN_TRUNCATION * scale * max(param, 1.0) + 4.0))
+    # Bound the correction throughout the crop so the separable path keeps the full local footprint.
+    far_edge_shifts = shifts_out + step_delta[:, None, None] * np.array([cw, ch])
+    max_shift = max(float(np.max(np.abs(shifts_out))), float(np.max(np.abs(far_edge_shifts))))
+    max_drop = float(channel_steps.max()) * max(param, 1.0)
+    pad_out = int(math.ceil((half + 5.0) * scale + max_shift + _GAUSSIAN_TRUNCATION * max_drop + 4.0))
 
     criteria = "局部锐度与 R/B 相位" if is_color else "局部锐度"
     report(8, f"月面多点 AP Drizzle ({M} 个 AP, {criteria}选帧，局部保留 {int(round(eff_keep_frac * 100))}%)...")
@@ -1358,8 +1375,10 @@ def _run_lunar_multi_ap_drizzle(
             lx0, lx1 = x0 - px0, x1 - px0
             ly0, ly1 = y0 - py0, y1 - py0
             frame_used = False
-            x_in = ax + (px0 + ap_offs[lx0:lx1] - kx_k)
-            y_in = ay + (py0 + ap_offs[ly0:ly1] - ky_k)
+            x_raw = px0 + ap_offs[lx0:lx1]
+            y_raw = py0 + ap_offs[ly0:ly1]
+            x_in = (ax + (x_raw - kx_k)) * scale
+            y_in = (ay + (y_raw - ky_k)) * scale
             source = (dataset.rgb_crops[k, :, y0:y1, x0:x1] if rgb_input
                       else dataset.crops[k, y0:y1, x0:x1])
             if has_rotation:
@@ -1370,15 +1389,17 @@ def _run_lunar_multi_ap_drizzle(
                 patch_ap = source.astype(np.float32) * np.float32(1.0 / fs)
 
             for c in range(n_ch):
-                dx_c, dy_c = rgb_shifts[c]
+                dx_c, dy_c = shifts_out[c, k]
+                # Invert the channel transform in the original crop coordinates,
+                # before the common alignment and field rotation are projected.
+                xc = x_in - (dx_c + step_delta[c] * x_raw)
+                yc = y_in - (dy_c + step_delta[c] * y_raw)
                 plane = patch_ap[c] if rgb_input else patch_ap
                 if has_rotation:
-                    yc = y_in * scale - dy_c
-                    xc = x_in * scale - dx_c
                     num_c, den_c = num[c], den[c]
                 else:
-                    yc = y_in * scale + out_cy - dy_c - oy0
-                    xc = x_in * scale + out_cx - dx_c - ox0
+                    yc += out_cy - oy0
+                    xc += out_cx - ox0
                     num_c, den_c = num[c, oy0:oy1, ox0:ox1], den[c, oy0:oy1, ox0:ox1]
                 for sy_c, sx_c, w_sub in ch_slices[c]:
                     y_win = slice(ly0 // stride, (ly1 + stride - 1 - sy_c) // stride)
@@ -1388,11 +1409,12 @@ def _run_lunar_multi_ap_drizzle(
                     if has_rotation:
                         frame_used |= _splat_rotated_2d(
                             num_c, den_c, values, weights, yc[sy_c::stride], xc[sx_c::stride],
-                            ct, st, kernel, param, scale, fw, cancel_flag,
+                            ct, st, kernel, param, channel_steps[c], fw, cancel_flag,
                         )
                     else:
                         frame_used |= _splat_separable_2d(
-                            num_c, den_c, values, weights, yc[sy_c::stride], xc[sx_c::stride], kernel, param, scale, fw,
+                            num_c, den_c, values, weights, yc[sy_c::stride], xc[sx_c::stride],
+                            kernel, param, channel_steps[c], fw,
                         )
 
             if frame_used:
@@ -1475,7 +1497,7 @@ def run_drizzle(
     Coordinate convention:
       All crops and outputs are TOP-DOWN.
       Input pixel (y_loc, x_loc) relative to frame center (cy_l, cx_l):
-        1. Subtract sensor-fixed atmospheric RGB dispersion (if color & use_rgb_align)
+        1. Invert sensor-fixed RGB shifts and, for lunar Bayer, relative magnification
         2. Apply per-frame Alt-Az derotation + epoch rotation angle theta_k
         3. Scale by `scale` onto output pixel coordinates centered at (out_w/2, out_h/2)
 
