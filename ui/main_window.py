@@ -135,7 +135,8 @@ class MainWindow(QMainWindow):
         form1 = QFormLayout()
         self._style_form(form1)
         self.cb_target_mode = QComboBox()
-        self.cb_target_mode.addItem("行星 / 缓慢漂移 (土星/木星/月面)", "planet")
+        self.cb_target_mode.addItem("行星 / 缓慢漂移 (土星/木星/火星)", "planet")
+        self.cb_target_mode.addItem("月面 / 太阳表面 (多点地貌对齐 AP)", "lunar")
         self.cb_target_mode.addItem("空间站 / 高速凌过 (自动背景抠除)", "transit")
         self.cb_target_mode.currentIndexChanged.connect(self._on_target_mode_changed)
 
@@ -150,10 +151,12 @@ class MainWindow(QMainWindow):
         self.cb_bayer.currentIndexChanged.connect(self._on_sensor_changed)
 
         self.cb_crop_size = QComboBox()
+        self.cb_crop_size.addItem("原分辨率 (传感器全画幅)", -2)
         for sz in (128, 192, 256, 384, 512, 768, 1024):
             self.cb_crop_size.addItem(f"{sz} × {sz} px", sz)
         self.cb_crop_size.addItem("最大正方形 (传感器短边)", 0)
         self.cb_crop_size.addItem("自定义像素...", -1)
+        self.cb_crop_size.setCurrentIndex(1)  # 128 default for planet/compact preview; native remains index 0 in all modes
         self.cb_crop_size.currentIndexChanged.connect(self._on_crop_size_changed)
 
         self.sp_crop_custom = QSpinBox()
@@ -212,6 +215,23 @@ class MainWindow(QMainWindow):
         keep_row.addWidget(self.lbl_keep)
         keep_row.addWidget(self.btn_restore_all)
         g2_l.addLayout(keep_row)
+
+        self.lunar_ap_box = QWidget()
+        ap_l = QHBoxLayout(self.lunar_ap_box)
+        ap_l.setContentsMargins(0, 2, 0, 0)
+        ap_l.setSpacing(6)
+        ap_l.addWidget(QLabel("AP 区块:"))
+        self.cb_ap_size = QComboBox()
+        self.cb_ap_size.addItem("自动 (推荐)", 0)
+        for ap_s in (48, 64, 96, 128):
+            self.cb_ap_size.addItem(f"{ap_s} × {ap_s} px", ap_s)
+        self.chk_show_aps = QCheckBox("显示 AP 网格")
+        self.chk_show_aps.setChecked(True)
+        self.chk_show_aps.stateChanged.connect(self._refresh_viewer)
+        ap_l.addWidget(self.cb_ap_size, stretch=1)
+        ap_l.addWidget(self.chk_show_aps)
+        self.lunar_ap_box.setVisible(False)
+        g2_l.addWidget(self.lunar_ap_box)
 
         div2 = QFrame()
         div2.setProperty("role", "divider")
@@ -583,6 +603,7 @@ class MainWindow(QMainWindow):
             self.cb_cam_mode,
             self.cb_bayer,
             self.cb_crop_size,
+            self.cb_ap_size,
             self.cb_derot_mode,
             self.cb_scale,
             self.cb_out_size,
@@ -638,6 +659,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._stop_playback()
+        if self.dataset is not None:
+            self.dataset.close()
         super().closeEvent(event)
 
     # ---- Helpers & UI Callbacks ----
@@ -701,6 +724,8 @@ class MainWindow(QMainWindow):
             return
 
         self._stop_playback()
+        if self.dataset is not None:
+            self.dataset.close()
         self.seq = seq
         self.dataset = None
         self.align_res = None
@@ -709,6 +734,10 @@ class MainWindow(QMainWindow):
         self._play_indices = []
         self._current_frame_idx = 0
         self._rebuild_play_list(keep_current=False)
+
+        idx_native = self.cb_crop_size.findData(-2)
+        if idx_native >= 0:
+            self.cb_crop_size.setItemText(idx_native, f"原分辨率 ({seq.width}×{seq.height})")
 
         kind_str = "FITS 序列" if seq.kind == "fits_dir" else "SER 视频"
         bayer_hint = f" | 头文件 Bayer: {seq.detected_bayer}" if seq.detected_bayer else ""
@@ -724,11 +753,20 @@ class MainWindow(QMainWindow):
                 idx_b = BAYER_PATTERNS.index(seq.detected_bayer)
                 self.cb_bayer.setCurrentIndex(idx_b)
 
-        # Heuristic mode hint: short burst (< 150 frames) defaults to transit if name has iss, else keep user's choice
-        if len(seq) < 120 and "iss" in path.lower():
-            self.cb_target_mode.setCurrentIndex(1)
+        # Heuristic mode hint
+        low_p = path.lower()
+        if len(seq) < 120 and "iss" in low_p:
+            idx_m = self.cb_target_mode.findData("transit")
+            if idx_m >= 0:
+                self.cb_target_mode.setCurrentIndex(idx_m)
+        elif any(tag in low_p for tag in ("moon", "lunar", "sun", "solar", "月", "太阳")):
+            idx_m = self.cb_target_mode.findData("lunar")
+            if idx_m >= 0:
+                self.cb_target_mode.setCurrentIndex(idx_m)
         elif len(seq) >= 300:
-            self.cb_target_mode.setCurrentIndex(0)
+            idx_m = self.cb_target_mode.findData("planet")
+            if idx_m >= 0:
+                self.cb_target_mode.setCurrentIndex(idx_m)
 
         # Load frame 0 preview for immediate Bayer verification
         arr0, _ = seq.read_frame(0)
@@ -741,10 +779,18 @@ class MainWindow(QMainWindow):
 
     def _on_target_mode_changed(self) -> None:
         mode = self.cb_target_mode.currentData()
+        self.lunar_ap_box.setVisible(mode == "lunar")
         if mode == "transit":
             self.sl_keep.setValue(100)
             self.cb_derot_mode.setCurrentIndex(0)  # off for short transit
             self.sp_param.setValue(0.45 if self.cb_kernel.currentData() == "gaussian" else 0.90)
+        elif mode == "lunar":
+            self.sl_keep.setValue(40)
+            self.cb_derot_mode.setCurrentIndex(0)  # lunar drift typically untracked/short; user can enable alt-az if desired
+            self.sp_param.setValue(0.35 if self.cb_kernel.currentData() == "gaussian" else 0.65)
+            idx_nat = self.cb_crop_size.findData(-2)
+            if idx_nat >= 0:
+                self.cb_crop_size.setCurrentIndex(idx_nat)
         else:
             self.sl_keep.setValue(50)
             self.cb_derot_mode.setCurrentIndex(1)  # auto derotation
@@ -854,20 +900,25 @@ class MainWindow(QMainWindow):
 
     def _resolve_crop_size(self) -> int:
         val = int(self.cb_crop_size.currentData())
+        if val == -2:
+            return -2
         if val == 0:
             return 0
         if val == -1:
             return (int(self.sp_crop_custom.value()) // 2) * 2
         return val
 
-    def _resolve_out_size(self, scale: float) -> int:
+    def _resolve_out_hw(self, scale: float) -> Tuple[int, int]:
         assert self.dataset is not None
         val = int(self.cb_out_size.currentData())
         if val == 0:
-            return max(64, (int(round(self.dataset.crop_size * scale)) // 2) * 2)
+            oh = max(64, (int(round(self.dataset.crop_h * scale)) // 2) * 2)
+            ow = max(64, (int(round(self.dataset.crop_w * scale)) // 2) * 2)
+            return oh, ow
         if val == -1:
-            return max(64, (int(self.sp_out_custom.value()) // 2) * 2)
-        return val
+            sz = max(64, (int(self.sp_out_custom.value()) // 2) * 2)
+            return sz, sz
+        return val, val
 
     # ---- Step 1: Extract ----
     def run_extract(self) -> None:
@@ -889,14 +940,16 @@ class MainWindow(QMainWindow):
         )
 
     def _after_extract(self, ds: ExtractedDataset) -> None:
+        if self.dataset is not None and self.dataset is not ds:
+            self.dataset.close()
         self.dataset = ds
         self.align_res = None
         self.drizzle_res = None
         n_total = len(ds.crops)
         n_inc = int(ds.included.sum())
-        self._log(f"提取完成: 共 {n_total} 帧，自动保留有效帧 {n_inc} 帧 (裁剪 {ds.crop_size}×{ds.crop_size})")
+        self._log(f"提取完成: 共 {n_total} 帧，自动保留有效帧 {n_inc} 帧 (画幅 {ds.crop_w}×{ds.crop_h})")
         if ds.static_centers:
-            self._log(f"检测到静态背景天体于 ({ds.static_centers[0][0]:.1f}, {ds.static_centers[0][1]:.1f})，已在运动目标裁切框中建立自动掩膜。")
+            self._log(f"检测到静态天体于 ({ds.static_centers[0][0]:.1f}, {ds.static_centers[0][1]:.1f})，已在运动目标裁切框中建立自动掩膜。")
 
         self._current_frame_idx = 0
         self._rebuild_play_list(keep_current=False)
@@ -915,6 +968,7 @@ class MainWindow(QMainWindow):
             return
         is_color = bool(self.cb_cam_mode.currentData())
         pat = self.cb_bayer.currentData()
+        ap_sz = int(self.cb_ap_size.currentData() or 0)
         self._start_worker(
             align_and_score,
             self._after_align,
@@ -922,11 +976,16 @@ class MainWindow(QMainWindow):
             self.dataset,
             is_color=is_color,
             bayer_pattern=pat,
+            ap_size=ap_sz,
         )
 
     def _after_align(self, ar: AlignmentResult) -> None:
         self.align_res = ar
         assert self.dataset is not None
+        if ar.lunar_ap is not None:
+            n_ap = len(ar.lunar_ap.ap_centers)
+            n_tex = int(ar.lunar_ap.has_texture.sum())
+            self._log(f"月面多点 AP 配准完成：共 {n_ap} 个 AP 区块 ({ar.lunar_ap.ap_size}×{ar.lunar_ap.ap_size} px)，高纹理 {n_tex} 个。")
         if self.dataset.is_color:
             rx, ry = ar.rgb_offsets_2x[0]
             bx, by = ar.rgb_offsets_2x[2]
@@ -1002,7 +1061,7 @@ class MainWindow(QMainWindow):
         is_color = bool(self.cb_cam_mode.currentData())
         pat = self.cb_bayer.currentData()
         scale = float(self.cb_scale.currentData())
-        out_sz = self._resolve_out_size(scale)
+        out_h, out_w = self._resolve_out_hw(scale)
         kernel = self.cb_kernel.currentData()
         param = float(self.sp_param.value())
         rate = 0.0 if self.cb_derot_mode.currentData() == "off" else float(self.sp_derot_rate.value())
@@ -1018,7 +1077,7 @@ class MainWindow(QMainWindow):
             is_color,
             pat,
             scale=scale,
-            out_size=out_sz,
+            out_size=max(out_h, out_w),
             kernel=kernel,
             param=param,
             use_flux_norm=self.chk_flux_norm.isChecked(),
@@ -1026,6 +1085,8 @@ class MainWindow(QMainWindow):
             use_rgb_align=self.chk_rgb_align.isChecked(),
             derot_rate_deg_per_min=rate,
             epoch_offset_deg=epoch_off,
+            out_hw=(out_h, out_w),
+            keep_frac=self.sl_keep.value() / 100.0,
         )
 
     def _after_drizzle(self, res: DrizzleResult) -> None:
@@ -1045,7 +1106,7 @@ class MainWindow(QMainWindow):
 
         stats_txt = " | ".join(f"{k}: min={v['min']:.1f}, CV={v['cv']:.3f}, 空洞={v['zeros']}" for k, v in res.weight_stats.items())
         detail_sfx = f" | BXT PSF: {res.est_fwhm_px:.2f} px ({res.est_fwhm_detail})" if res.est_fwhm_detail else f" | BXT PSF: ~{res.est_fwhm_px:.2f} px"
-        self._log(f"Drizzle 重建完成 ({res.used_frames} 帧, {res.scale:.1f}×, {res.out_size}×{res.out_size}): {stats_txt}{detail_sfx}")
+        self._log(f"Drizzle 重建完成 ({res.used_frames} 帧, {res.scale:.1f}×, {res.out_w}×{res.out_h}): {stats_txt}{detail_sfx}")
         if res.est_fwhm_method == "point_source":
             self.lbl_bxt_badge.setText(f"BXT PSF 推荐: {res.est_fwhm_px:.1f} px (点源实测)")
         else:
@@ -1310,10 +1371,13 @@ class MainWindow(QMainWindow):
             return raw
         if self._preview_raw_frame is not None and self.seq is not None:
             raw = self._preview_raw_frame.astype(np.float64)
-            raw = np.maximum(raw - float(np.median(raw)), 0.0) / max(self.seq.raw_max, 1.0)
-            # Crop around brightest 2x2 peak for large frames so preview is centered on target
+            is_lunar = self.cb_target_mode.currentData() == "lunar"
+            if not is_lunar:
+                raw = np.maximum(raw - float(np.median(raw)), 0.0)
+            raw = raw / max(self.seq.raw_max, 1.0)
+            # Crop around brightest 2x2 peak for large frames in planet/transit mode so preview is centered on target
             h, w = raw.shape
-            if h > 320 or w > 320:
+            if (not is_lunar) and (h > 320 or w > 320):
                 eh, ew = (h // 2) * 2, (w // 2) * 2
                 b2 = raw[0:eh:2, 0:ew:2] + raw[0:eh:2, 1:ew:2] + raw[1:eh:2, 0:ew:2] + raw[1:eh:2, 1:ew:2]
                 by, bx = np.unravel_index(np.argmax(b2), b2.shape)
@@ -1325,6 +1389,28 @@ class MainWindow(QMainWindow):
                 return quick_debayer(raw, pat)
             return raw
         return None
+
+    def _get_ap_overlay_boxes(self, view_mode: str) -> Optional[list[Tuple[float, float, float, bool]]]:
+        if (
+            self.dataset is None
+            or self.dataset.mode != "lunar"
+            or self.align_res is None
+            or self.align_res.lunar_ap is None
+            or not self.chk_show_aps.isChecked()
+        ):
+            return None
+        lunar = self.align_res.lunar_ap
+        cw, ch = float(self.dataset.crop_w), float(self.dataset.crop_h)
+        k = int(np.clip(self._current_frame_idx, 0, len(self.dataset.crops) - 1))
+        if view_mode == "single":
+            dx_f = float(self.align_res.shifts_xy[k, 0] - self.dataset.origins[k, 0]) - (cw / 2.0)
+            dy_f = float(self.align_res.shifts_xy[k, 1] - self.dataset.origins[k, 1]) - (ch / 2.0)
+        elif view_mode == "aligned_single":
+            dx_f, dy_f = 0.0, 0.0
+        else:
+            return None
+        asz = float(lunar.ap_size)
+        return [(float(ax + dx_f), float(ay + dy_f), asz, bool(tex)) for (ax, ay), tex in zip(lunar.ap_centers, lunar.has_texture)]
 
     @staticmethod
     def _shift_preview_subpixel(img: np.ndarray, dx: float, dy: float) -> np.ndarray:
@@ -1381,22 +1467,31 @@ class MainWindow(QMainWindow):
             sf = self._get_aligned_single_frame_0to1()
             if sf is not None:
                 u8 = apply_display_stretch(sf, is_color, stretch_mode=stretch, wb_rgb=wb)
-                self.viewer.canvas.set_image(u8, sf, reset_view=reset_view, show_crosshair=(self.align_res is not None))
+                ap_boxes = self._get_ap_overlay_boxes("aligned_single")
+                self.viewer.canvas.set_image(u8, sf, reset_view=reset_view, show_crosshair=(self.align_res is not None), ap_boxes=ap_boxes)
         elif view_mode == "compare" and self.drizzle_res is not None:
             sf = self._get_aligned_single_frame_0to1() if self.align_res is not None else self._get_single_frame_0to1()
             if sf is not None:
-                # Upsample single frame nearest-neighbor to match drizzle out_size
+                # Upsample single frame nearest-neighbor to match drizzle out_h x out_w
                 sc = int(round(self.drizzle_res.scale))
                 sf_up = np.repeat(np.repeat(sf, max(1, sc), axis=0), max(1, sc), axis=1)
-                osz = self.drizzle_res.out_size
-                # Center-crop/pad sf_up to osz
-                if sf_up.shape[0] > osz:
-                    d0 = (sf_up.shape[0] - osz) // 2
-                    sf_up = sf_up[d0 : d0 + osz, d0 : d0 + osz]
-                elif sf_up.shape[0] < osz:
-                    pad_a = (osz - sf_up.shape[0]) // 2
-                    pad_b = osz - sf_up.shape[0] - pad_a
-                    pw = ((pad_a, pad_b), (pad_a, pad_b), (0, 0)) if sf_up.ndim == 3 else ((pad_a, pad_b), (pad_a, pad_b))
+                oh = self.drizzle_res.out_h or self.drizzle_res.out_size
+                ow = self.drizzle_res.out_w or self.drizzle_res.out_size
+                if sf_up.shape[0] > oh:
+                    d0 = (sf_up.shape[0] - oh) // 2
+                    sf_up = sf_up[d0 : d0 + oh, :]
+                elif sf_up.shape[0] < oh:
+                    pa = (oh - sf_up.shape[0]) // 2
+                    pb = oh - sf_up.shape[0] - pa
+                    pw = ((pa, pb), (0, 0), (0, 0)) if sf_up.ndim == 3 else ((pa, pb), (0, 0))
+                    sf_up = np.pad(sf_up, pw)
+                if sf_up.shape[1] > ow:
+                    d0 = (sf_up.shape[1] - ow) // 2
+                    sf_up = sf_up[:, d0 : d0 + ow]
+                elif sf_up.shape[1] < ow:
+                    pa = (ow - sf_up.shape[1]) // 2
+                    pb = ow - sf_up.shape[1] - pa
+                    pw = ((0, 0), (pa, pb), (0, 0)) if sf_up.ndim == 3 else ((0, 0), (pa, pb))
                     sf_up = np.pad(sf_up, pw)
                 u8_s = apply_display_stretch(sf_up, self.drizzle_res.is_color, stretch_mode=stretch, wb_rgb=wb)
                 u8_d = apply_display_stretch(self.drizzle_res.image_0to1, self.drizzle_res.is_color, stretch_mode=stretch, wb_rgb=wb)
@@ -1404,7 +1499,7 @@ class MainWindow(QMainWindow):
                     u8_s = np.repeat(u8_s[:, :, None], 3, axis=2)
                 if u8_d.ndim == 2:
                     u8_d = np.repeat(u8_d[:, :, None], 3, axis=2)
-                border = np.full((osz, 4, 3), 70, dtype=np.uint8)
+                border = np.full((oh, 4, 3), 70, dtype=np.uint8)
                 comb = np.hstack([u8_s, border, u8_d])
                 self.viewer.canvas.set_image(comb, None, reset_view=reset_view, show_crosshair=False)
                 return
@@ -1412,7 +1507,8 @@ class MainWindow(QMainWindow):
             sf = self._get_single_frame_0to1()
             if sf is not None:
                 u8 = apply_display_stretch(sf, is_color, stretch_mode=stretch, wb_rgb=wb)
-                self.viewer.canvas.set_image(u8, sf, reset_view=reset_view, show_crosshair=False)
+                ap_boxes = self._get_ap_overlay_boxes("single")
+                self.viewer.canvas.set_image(u8, sf, reset_view=reset_view, show_crosshair=False, ap_boxes=ap_boxes)
 
     # ---- Export ----
     def _on_export(self) -> None:

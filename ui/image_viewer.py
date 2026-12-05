@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, Tuple
 
 import numpy as np
 from PyQt6.QtCore import Qt, QPointF
@@ -22,6 +22,7 @@ class _CanvasWidget(QWidget):
         self._last_pos: QPointF = QPointF()
         self._auto_fit_next: bool = True
         self._show_crosshair: bool = False
+        self._ap_boxes: Optional[list[Tuple[float, float, float, bool]]] = None
         self.cursor_moved_cb = None
         self.zoom_changed_cb = None
 
@@ -31,8 +32,10 @@ class _CanvasWidget(QWidget):
         raw_float: Optional[np.ndarray] = None,
         reset_view: bool = False,
         show_crosshair: bool = False,
+        ap_boxes: Optional[list[Tuple[float, float, float, bool]]] = None,
     ) -> None:
         self._show_crosshair = bool(show_crosshair)
+        self._ap_boxes = ap_boxes
         if u8_rgb is None:
             self._pixmap = None
             self._raw_float = None
@@ -55,7 +58,7 @@ class _CanvasWidget(QWidget):
             self.update()
 
     def set_zoom(self, zoom: float) -> None:
-        self._zoom = max(0.4, min(20.0, float(zoom)))
+        self._zoom = max(0.1, min(20.0, float(zoom)))
         if self.zoom_changed_cb:
             self.zoom_changed_cb(self._zoom)
         self.update()
@@ -66,7 +69,7 @@ class _CanvasWidget(QWidget):
         pw, ph = self._pixmap.width(), self._pixmap.height()
         vw, vh = max(1, self.width() - 24), max(1, self.height() - 24)
         z = min(vw / max(pw, 1), vh / max(ph, 1))
-        self._zoom = max(0.5, min(8.0, z))
+        self._zoom = max(0.1, min(8.0, z))
         self._pan = QPointF(0.0, 0.0)
         if self.zoom_changed_cb:
             self.zoom_changed_cb(self._zoom)
@@ -113,13 +116,24 @@ class _CanvasWidget(QWidget):
             if icy + gap < iy1:
                 painter.drawLine(icx, icy + gap, icx, iy1)
 
+        # Optional Lunar Multi-AP boxes overlay
+        if self._ap_boxes:
+            pen_tex = QPen(QColor(80, 210, 235, 130), 1, Qt.PenStyle.SolidLine)
+            pen_smooth = QPen(QColor(210, 175, 110, 90), 1, Qt.PenStyle.DotLine)
+            for acx, acy, asz, has_tex in self._ap_boxes:
+                half = 0.5 * asz * self._zoom
+                px = x0 + acx * self._zoom
+                py = y0 + acy * self._zoom
+                painter.setPen(pen_tex if has_tex else pen_smooth)
+                painter.drawRect(int(round(px - half)), int(round(py - half)), int(round(2.0 * half)), int(round(2.0 * half)))
+
     def wheelEvent(self, event) -> None:
         if self._pixmap is None:
             return
         delta = event.angleDelta().y()
         factor = 1.18 if delta > 0 else 1.0 / 1.18
         old_z = self._zoom
-        new_z = max(0.4, min(20.0, old_z * factor))
+        new_z = max(0.1, min(20.0, old_z * factor))
         if abs(new_z - old_z) < 1e-4:
             return
         # Zoom around cursor

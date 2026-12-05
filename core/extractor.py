@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -18,13 +19,13 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 @dataclass
 class ExtractedDataset:
     source_path: str
-    mode: str                    # "planet" or "transit"
+    mode: str                    # "planet", "lunar", or "transit"
     is_color: bool
     bayer_pattern: str
     crop_size: int
     raw_max: float
     frame_names: list[str]
-    crops: np.ndarray            # (N, C, C) raw pixel dtype (uint8 / uint16 / float32), TOP-DOWN, even origin
+    crops: np.ndarray            # (N, H, W) raw pixel dtype (uint8 / uint16 / float32), TOP-DOWN, even origin
     origins: np.ndarray          # (N, 2) even global (x0, y0)
     centroids: np.ndarray        # (N, 2) global initial (cx, cy)
     timestamps_sec: np.ndarray   # (N,) relative seconds from frame 0
@@ -36,10 +37,35 @@ class ExtractedDataset:
     included: np.ndarray         # (N,) bool
     exclude_reasons: list[str]   # (N,) "" if included else reason
     bg_vals: np.ndarray          # (N, 4) for Bayer (R, G1, G2, B) or (N, 1) for Mono
-    static_masks: Optional[np.ndarray]  # (N, C, C) bool (True=valid, False=masked static object) or None
+    static_masks: Optional[np.ndarray]  # (N, H, W) bool (True=valid, False=masked static object) or None
     static_centers: list[Tuple[float, float]]
     sensor_width: int
     sensor_height: int
+    crop_h: int = 0
+    crop_w: int = 0
+    _memmap_path: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.crop_h <= 0:
+            self.crop_h = self.crops.shape[1] if self.crops.ndim == 3 else self.crop_size
+        if self.crop_w <= 0:
+            self.crop_w = self.crops.shape[2] if self.crops.ndim == 3 else self.crop_size
+
+    def close(self) -> None:
+        """Release temporary memmap backing file if used."""
+        mm = getattr(self, "_memmap_path", None)
+        if mm:
+            try:
+                if isinstance(self.crops, np.memmap):
+                    self.crops._mmap.close()
+            except Exception:
+                pass
+            try:
+                if os.path.exists(mm):
+                    os.unlink(mm)
+            except Exception:
+                pass
+            self._memmap_path = None
 
 
 def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
@@ -57,6 +83,34 @@ def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
     return out
 
 
+def _phase_corr_2d(ref: np.ndarray, mov: np.ndarray) -> Tuple[float, float]:
+    """Subpixel FFT phase correlation returning (dx, dy) displacement of `mov` relative to `ref`."""
+    h, w = ref.shape
+    if h < 8 or w < 8:
+        return 0.0, 0.0
+    win = np.hanning(h)[:, None] * np.hanning(w)[None, :]
+    r0 = (ref - float(np.mean(ref))) * win
+    m0 = (mov - float(np.mean(mov))) * win
+    f1 = np.fft.rfft2(r0)
+    f2 = np.fft.rfft2(m0)
+    cp = f2 * np.conj(f1)
+    mag = np.abs(cp)
+    fy = np.fft.fftfreq(h)[:, None]
+    fx = np.fft.rfft_freq(w)[None, :] if hasattr(np.fft, "rfft_freq") else np.fft.rfftfreq(w)[None, :]
+    lp = np.exp(-0.5 * (fy * fy + fx * fx) / (0.28 ** 2))
+    cc = np.fft.irfft2((cp / np.maximum(mag, 1e-9)) * lp, s=(h, w))
+    iy, ix = np.unravel_index(np.argmax(cc), cc.shape)
+    ym, y0, yp = float(cc[(iy - 1) % h, ix]), float(cc[iy, ix]), float(cc[(iy + 1) % h, ix])
+    xm, x0, xp = float(cc[iy, (ix - 1) % w]), float(cc[iy, ix]), float(cc[iy, (ix + 1) % w])
+    denom_y = ym - 2.0 * y0 + yp
+    denom_x = xm - 2.0 * x0 + xp
+    dy_sub = float(np.clip(0.5 * (ym - yp) / denom_y, -0.5, 0.5)) if abs(denom_y) > 1e-12 else 0.0
+    dx_sub = float(np.clip(0.5 * (xm - xp) / denom_x, -0.5, 0.5)) if abs(denom_x) > 1e-12 else 0.0
+    sy = (iy - h if iy > h // 2 else iy) + dy_sub
+    sx = (ix - w if ix > w // 2 else ix) + dx_sub
+    return float(sx), float(sy)
+
+
 def _compute_sharpness_and_bg(
     crop: np.ndarray,
     lcy: int,
@@ -65,68 +119,83 @@ def _compute_sharpness_and_bg(
     bayer_pattern: str,
     static_mask: Optional[np.ndarray],
     raw_max: float,
+    mode: str = "planet",
 ) -> Tuple[float, float, float, np.ndarray]:
     """
     Compute Bayer-safe (or Mono) sharpness metrics and outer-border sky medians.
     For color: uses diagonal adjacent Green pixels (exact distance sqrt(2) px, zero Bayer bias).
+    For lunar mode: sets bg=0 (no sky subtraction on illuminated surface) and scores interior terrain.
     """
-    cs = crop.shape[0]
+    ch, cw = crop.shape
     f_crop = crop.astype(np.float64)
 
-    # Outer 12-px border sky background per channel
-    border = np.zeros((cs, cs), dtype=bool)
-    m_b = min(12, cs // 6)
-    border[:m_b, :] = True
-    border[-m_b:, :] = True
-    border[:, :m_b] = True
-    border[:, -m_b:] = True
-    if static_mask is not None:
-        b_valid = border & static_mask
-        if np.sum(b_valid) < 40:
+    if mode == "lunar":
+        bg = np.zeros(4 if is_color else 1, dtype=np.float64)
+        mean_bg = 0.0
+        # Measure interior surface sharpness across up to central 640x640 (fast & Bayer-even aligned)
+        bh = min(640, max(16, (((ch * 7) // 10) // 2) * 2))
+        bw = min(640, max(16, (((cw * 7) // 10) // 2) * 2))
+        by0 = max(0, ((ch - bh) // 4) * 2)
+        bx0 = max(0, ((cw - bw) // 4) * 2)
+        by1 = min(ch, by0 + bh)
+        bx1 = min(cw, bx0 + bw)
+        s = np.maximum(f_crop[by0:by1, bx0:bx1], 0.0)
+    else:
+        # Outer 12-px border sky background per channel
+        border = np.zeros((ch, cw), dtype=bool)
+        mb_y = min(12, ch // 6)
+        mb_x = min(12, cw // 6)
+        border[:mb_y, :] = True
+        border[-mb_y:, :] = True
+        border[:, :mb_x] = True
+        border[:, -mb_x:] = True
+        if static_mask is not None:
+            b_valid = border & static_mask
+            if np.sum(b_valid) < 40:
+                b_valid = border
+        else:
             b_valid = border
-    else:
-        b_valid = border
 
-    if is_color:
-        slices = bayer_channel_slices(bayer_pattern)
-        bg = np.zeros(4, dtype=np.float64)
-        for idx_c, key in enumerate(("R", "G1", "G2", "B")):
-            dy, dx = slices[key]
-            sub_b = f_crop[dy::2, dx::2]
-            sub_m = b_valid[dy::2, dx::2]
-            vals = sub_b[sub_m]
-            bg[idx_c] = float(np.median(vals)) if vals.size > 0 else float(np.median(sub_b))
-        mean_bg = float(np.mean(bg))
-    else:
-        vals = f_crop[b_valid]
-        bg0 = float(np.median(vals)) if vals.size > 0 else float(np.median(f_crop))
-        bg = np.array([bg0], dtype=np.float64)
-        mean_bg = bg0
+        if is_color:
+            slices = bayer_channel_slices(bayer_pattern)
+            bg = np.zeros(4, dtype=np.float64)
+            for idx_c, key in enumerate(("R", "G1", "G2", "B")):
+                dy, dx = slices[key]
+                sub_b = f_crop[dy::2, dx::2]
+                sub_m = b_valid[dy::2, dx::2]
+                vals = sub_b[sub_m]
+                bg[idx_c] = float(np.median(vals)) if vals.size > 0 else float(np.median(sub_b))
+            mean_bg = float(np.mean(bg))
+        else:
+            vals = f_crop[b_valid]
+            bg0 = float(np.median(vals)) if vals.size > 0 else float(np.median(f_crop))
+            bg = np.array([bg0], dtype=np.float64)
+            mean_bg = bg0
 
-    # Central 56x56 (or smaller if crop_size < 64) even-aligned sharpness box around local peak
-    half_box = min(28, (cs // 2) - 4)
-    half_box = max(8, (half_box // 2) * 2)
-    by0 = max(0, min(cs - 2 * half_box, ((lcy - half_box) // 2) * 2))
-    bx0 = max(0, min(cs - 2 * half_box, ((lcx - half_box) // 2) * 2))
-    by1 = by0 + 2 * half_box
-    bx1 = bx0 + 2 * half_box
-    s = np.maximum(f_crop[by0:by1, bx0:bx1] - mean_bg, 0.0)
+        # Central 56x56 (or smaller) even-aligned sharpness box around local peak
+        half_by = max(8, (min(28, (ch // 2) - 4) // 2) * 2)
+        half_bx = max(8, (min(28, (cw // 2) - 4) // 2) * 2)
+        by0 = max(0, min(ch - 2 * half_by, ((lcy - half_by) // 2) * 2))
+        bx0 = max(0, min(cw - 2 * half_bx, ((lcx - half_bx) // 2) * 2))
+        by1 = min(ch, by0 + 2 * half_by)
+        bx1 = min(cw, bx0 + 2 * half_bx)
+        s = np.maximum(f_crop[by0:by1, bx0:bx1] - mean_bg, 0.0)
 
     if is_color:
         slices = bayer_channel_slices(bayer_pattern)
         g1 = s[slices["G1"][0] :: 2, slices["G1"][1] :: 2]
         g2 = s[slices["G2"][0] :: 2, slices["G2"][1] :: 2]
-        # Adjacent diagonal G1-G2 differences (invariant to checkerboard pattern)
+        gh = min(g1.shape[0], g2.shape[0])
+        gw = min(g1.shape[1], g2.shape[1])
+        g1 = g1[:gh, :gw]
+        g2 = g2[:gh, :gw]
         if slices["G1"] == (0, 1):
-            # G1 at (2r, 2c+1), G2 at (2r+1, 2c)
             dg_a = g1 - g2
             dg_b = g1[:, :-1] - g2[:, 1:]
             dg_c = g1[1:, :] - g2[:-1, :]
             dg_d = g1[1:, :-1] - g2[:-1, 1:]
             lap_g = 4.0 * g2[:-1, 1:] - (g1[:-1, 1:] + g1[:-1, :-1] + g1[1:, 1:] + g1[1:, :-1])
         else:
-            # RGGB/BGGR: G1 at (0,0)? No, in RGGB: G1=(0,1), G2=(1,0). In GRBG/GBRG: G1=(0,0), G2=(1,1)!
-            # G1 at (2r, 2c), G2 at (2r+1, 2c+1)
             dg_a = g1 - g2
             dg_b = g1[:, 1:] - g2[:, :-1]
             dg_c = g1[1:, :] - g2[:-1, :]
@@ -155,30 +224,38 @@ def extract_sequence(
     mode: str,
     is_color: bool,
     bayer_pattern: str,
-    crop_size: int = 128,
+    crop_size: int = -2,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> ExtractedDataset:
     """
-    Extract centered even-origin crops from all frames in `seq`.
-    mode: "planet" (stationary/slow-drift target) or "transit" (fast-moving target like ISS).
+    Extract centered even-origin crops (or full native sensor frames when crop_size == -2).
+    mode: "planet" (compact target), "lunar" (extended surface + drift), or "transit" (fast burst like ISS).
+    crop_size: -2 = native rectangular resolution, 0 = max even square, >0 = square pixels.
     """
     n_frames = len(seq)
     h, w = seq.height, seq.width
-    max_even = min((h // 2) * 2, (w // 2) * 2)
-    if int(crop_size) <= 0:
-        crop_size = max_even
+    h_even = (h // 2) * 2
+    w_even = (w // 2) * 2
+    max_sq = min(h_even, w_even)
+    if int(crop_size) == -2:
+        crop_h, crop_w = h_even, w_even
+    elif int(crop_size) <= 0:
+        crop_h = crop_w = max_sq
     else:
-        crop_size = (int(crop_size) // 2) * 2
-        crop_size = max(32, min(crop_size, max_even))
-    half_crop = crop_size // 2
+        cs = max(32, min((int(crop_size) // 2) * 2, max_sq))
+        crop_h = crop_w = cs
+    is_native_full = (crop_h == h_even) and (crop_w == w_even)
+    half_crop_y = crop_h // 2
+    half_crop_x = crop_w // 2
+    crop_size_out = max(crop_h, crop_w)
     raw_max = seq.raw_max
 
     def report(pct: int, msg: str) -> None:
         if progress_cb is not None:
             progress_cb(pct, msg)
 
-    report(2, f"准备提取 {n_frames} 帧 ({w}×{h})...")
+    report(2, f"准备提取 {n_frames} 帧 ({w}×{h} -> {crop_w}×{crop_h})...")
 
     # Pre-scan for transit mode (temporal median) or planet mode (Y-band optimization)
     med_bg: Optional[np.ndarray] = None
@@ -202,16 +279,15 @@ def extract_sequence(
         thresh_static = max(10.0 * sky_mad, 0.004 * raw_max)
         raw_static = (med_bg - sky_med) > thresh_static
         if np.any(raw_static):
-            # Find connected-ish bbox center for reporting
             sy, sx = np.where(raw_static)
             static_centers.append((float(np.mean(sx)), float(np.mean(sy))))
             static_dilated = _dilate_mask(raw_static, radius=14)
             report(12, f"检测到静态天体（例如背景行星）于 ({static_centers[0][0]:.1f}, {static_centers[0][1]:.1f})，已建立自动掩膜")
         else:
             static_dilated = None
-    else:
-        # Planet mode: sample 15 frames to bound Y-band when sensor is tall
-        if h > crop_size * 2 + 120:
+    elif mode == "planet" and not is_native_full:
+        # Planet mode: sample 15 frames to bound Y-band when sensor is tall and not extracting native full frame
+        if h > crop_h * 2 + 120:
             s_idx = np.linspace(0, n_frames - 1, min(n_frames, 15), dtype=int)
             ys_s = []
             for idx in s_idx:
@@ -219,10 +295,10 @@ def extract_sequence(
                     raise InterruptedError("已取消")
                 arr, _ = seq.read_frame(int(idx))
                 arr_f = arr.astype(np.float64)
-                b2 = arr_f[0::2, 0::2] + arr_f[0::2, 1::2] + arr_f[1::2, 0::2] + arr_f[1::2, 1::2]
+                b2 = arr_f[0:h_even:2, 0:w_even:2] + arr_f[0:h_even:2, 1:w_even:2] + arr_f[1:h_even:2, 0:w_even:2] + arr_f[1:h_even:2, 1:w_even:2]
                 by, _ = np.unravel_index(np.argmax(b2), b2.shape)
                 ys_s.append(by * 2)
-            margin = crop_size + 48
+            margin = crop_h + 48
             yb0 = max(0, ((min(ys_s) - margin) // 2) * 2)
             yb1 = min(h, ((max(ys_s) + margin) // 2) * 2)
             if yb1 - yb0 < h - 40:
@@ -232,7 +308,16 @@ def extract_sequence(
     arr0, _ = seq.read_frame(0)
     crop_dtype = arr0.dtype
 
-    crops = np.empty((n_frames, crop_size, crop_size), dtype=crop_dtype)
+    n_bytes = int(n_frames) * int(crop_h) * int(crop_w) * int(crop_dtype.itemsize)
+    memmap_path: Optional[str] = None
+    if n_bytes > 1_200_000_000:
+        tmp_f = tempfile.NamedTemporaryFile(prefix="astrodrizzle_", suffix=".mmap", delete=False)
+        memmap_path = tmp_f.name
+        tmp_f.close()
+        crops: np.ndarray = np.memmap(memmap_path, dtype=crop_dtype, mode="w+", shape=(n_frames, crop_h, crop_w))
+    else:
+        crops = np.empty((n_frames, crop_h, crop_w), dtype=crop_dtype)
+
     origins = np.empty((n_frames, 2), dtype=np.int32)
     centroids = np.empty((n_frames, 2), dtype=np.float64)
     timestamps = np.full(n_frames, np.nan, dtype=np.float64)
@@ -244,7 +329,7 @@ def extract_sequence(
     included = np.ones(n_frames, dtype=bool)
     exclude_reasons = [""] * n_frames
     bg_vals = np.empty((n_frames, 4 if is_color else 1), dtype=np.float64)
-    static_masks = np.ones((n_frames, crop_size, crop_size), dtype=bool) if static_dilated is not None else None
+    static_masks = np.ones((n_frames, crop_h, crop_w), dtype=bool) if static_dilated is not None else None
 
     def process_one(k: int) -> None:
         if cancel_flag and cancel_flag():
@@ -269,7 +354,7 @@ def extract_sequence(
 
         # 2x2 binned peak detection (Bayer-invariant!)
         eh = (bh // 2) * 2
-        ew = (w // 2) * 2
+        ew = w_even
         b2 = (
             det[0:eh:2, 0:ew:2]
             + det[0:eh:2, 1:ew:2]
@@ -282,44 +367,47 @@ def extract_sequence(
         gx_p = lx
 
         # Fallback to full frame if planet drifted near y_band border
-        if y_band is not None and (ly < half_crop + 12 or ly > bh - half_crop - 12):
+        if y_band is not None and (ly < half_crop_y + 12 or ly > bh - half_crop_y - 12):
             band, ts = seq.read_frame(k, y_band_td=None)
             y_off = 0
             bh = h
             arr_f = band.astype(np.float64)
             det = arr_f
             b2 = (
-                det[0 : (h // 2) * 2 : 2, 0 : ew : 2]
-                + det[0 : (h // 2) * 2 : 2, 1 : ew : 2]
-                + det[1 : (h // 2) * 2 : 2, 0 : ew : 2]
-                + det[1 : (h // 2) * 2 : 2, 1 : ew : 2]
+                det[0:h_even:2, 0:ew:2]
+                + det[0:h_even:2, 1:ew:2]
+                + det[1:h_even:2, 0:ew:2]
+                + det[1:h_even:2, 1:ew:2]
             )
             by, bx = np.unravel_index(np.argmax(b2), b2.shape)
             gy_p, gx_p = by * 2, bx * 2
 
-        x0 = ((gx_p - half_crop) // 2) * 2
-        y0 = ((gy_p - half_crop) // 2) * 2
-        x0 = max(0, min(((w - crop_size) // 2) * 2, x0))
-        y0 = max(0, min(((h - crop_size) // 2) * 2, y0))
-        x0 = (x0 // 2) * 2
-        y0 = (y0 // 2) * 2
+        if is_native_full:
+            x0, y0 = 0, 0
+        else:
+            x0 = ((gx_p - half_crop_x) // 2) * 2
+            y0 = ((gy_p - half_crop_y) // 2) * 2
+            x0 = max(0, min(((w_even - crop_w) // 2) * 2, x0))
+            y0 = max(0, min(((h_even - crop_h) // 2) * 2, y0))
+            x0 = (x0 // 2) * 2
+            y0 = (y0 // 2) * 2
 
-        crop = band[y0 - y_off : y0 - y_off + crop_size, x0 : x0 + crop_size]
+        crop = band[y0 - y_off : y0 - y_off + crop_h, x0 : x0 + crop_w]
         crops[k] = crop
         origins[k, 0] = x0
         origins[k, 1] = y0
 
-        det_crop = det[y0 - y_off : y0 - y_off + crop_size, x0 : x0 + crop_size]
+        det_crop = det[y0 - y_off : y0 - y_off + crop_h, x0 : x0 + crop_w]
         sm_crop = None
         if static_masks is not None and static_dilated is not None:
-            sm_crop = ~static_dilated[y0 : y0 + crop_size, x0 : x0 + crop_size]
+            sm_crop = ~static_dilated[y0 : y0 + crop_h, x0 : x0 + crop_w]
             static_masks[k] = sm_crop
 
         lcx = gx_p - x0
         lcy = gy_p - y0
 
         sr, sn, ln, bg = _compute_sharpness_and_bg(
-            crop, lcy, lcx, is_color, bayer_pattern, sm_crop, raw_max
+            crop, lcy, lcx, is_color, bayer_pattern, sm_crop, raw_max, mode=mode
         )
         sharp_raw[k] = sr
         sharp_norm[k] = sn
@@ -333,8 +421,8 @@ def extract_sequence(
             sig_patch = crop.astype(np.float64) - mean_bg
 
         # Centroid and flux in 64x64 box around peak
-        cy0, cy1 = max(0, lcy - 32), min(crop_size, lcy + 32)
-        cx0, cx1 = max(0, lcx - 32), min(crop_size, lcx + 32)
+        cy0, cy1 = max(0, lcy - 32), min(crop_h, lcy + 32)
+        cx0, cx1 = max(0, lcx - 32), min(crop_w, lcx + 32)
         p_box = sig_patch[cy0:cy1, cx0:cx1]
         noise_floor = max(0.008 * raw_max, 3.0) if raw_max <= 300 else max(0.0015 * raw_max, 25.0)
         w_box = np.maximum(p_box - noise_floor, 0.0)
@@ -350,48 +438,145 @@ def extract_sequence(
             centroids[k, 0] = float(gx_p)
             centroids[k, 1] = float(gy_p)
 
-        # Edge-clipping detection in transit mode
-        if mode == "transit":
+        # Edge-clipping detection in transit mode (skip outer clamp false-positives when native full frame edges are empty)
+        if mode == "transit" and not is_native_full:
             edge_thresh = max(0.05 * pk, 0.01 * raw_max)
             clipped = False
             if y0 == 0 and np.max(det_crop[:2, :]) > edge_thresh:
                 clipped = True
-            elif y0 + crop_size >= h - 1 and np.max(det_crop[-2:, :]) > edge_thresh:
+            elif y0 + crop_h >= h - 1 and np.max(det_crop[-2:, :]) > edge_thresh:
                 clipped = True
             elif x0 == 0 and np.max(det_crop[:, :2]) > edge_thresh:
                 clipped = True
-            elif x0 + crop_size >= w - 1 and np.max(det_crop[:, -2:]) > edge_thresh:
+            elif x0 + crop_w >= w - 1 and np.max(det_crop[:, -2:]) > edge_thresh:
                 clipped = True
             if clipped:
                 included[k] = False
                 exclude_reasons[k] = "画面边缘截断"
+        elif mode == "transit" and is_native_full:
+            edge_thresh = max(0.05 * pk, 0.01 * raw_max)
+            if (
+                np.max(det_crop[:2, :]) > edge_thresh
+                or np.max(det_crop[-2:, :]) > edge_thresh
+                or np.max(det_crop[:, :2]) > edge_thresh
+                or np.max(det_crop[:, -2:]) > edge_thresh
+            ):
+                included[k] = False
+                exclude_reasons[k] = "画面边缘截断"
 
-    # Parallel extraction using ThreadPool (NumPy releases GIL + fast parallel disk read)
-    n_workers = min(8, os.cpu_count() or 4)
-    batch = max(1, min(100, n_frames // 20 or 1))
-    with ThreadPoolExecutor(max_workers=n_workers) as ex:
-        done = 0
-        for s0 in range(0, n_frames, batch):
+    if mode == "lunar":
+        # Sequential anchor-chained FFT surface drift tracking (handles large untracked Moon drift)
+        report(8, "月面模式：启动全画幅连续地貌漂移追踪...")
+        step_bin = 4 if max(h_even, w_even) > 1024 else 2
+        anc_img: Optional[np.ndarray] = None
+        anc_dx = 0.0
+        anc_dy = 0.0
+
+        def _bin_lum(arr_f: np.ndarray) -> np.ndarray:
+            b2 = (
+                arr_f[0:h_even:2, 0:w_even:2]
+                + arr_f[0:h_even:2, 1:w_even:2]
+                + arr_f[1:h_even:2, 0:w_even:2]
+                + arr_f[1:h_even:2, 1:w_even:2]
+            ) * 0.25
+            if step_bin == 4:
+                bh2, bw2 = (b2.shape[0] // 2) * 2, (b2.shape[1] // 2) * 2
+                b2 = (
+                    b2[0:bh2:2, 0:bw2:2]
+                    + b2[0:bh2:2, 1:bw2:2]
+                    + b2[1:bh2:2, 0:bw2:2]
+                    + b2[1:bh2:2, 1:bw2:2]
+                ) * 0.25
+            return b2
+
+        step_rep = max(1, n_frames // 25)
+        for k in range(n_frames):
             if cancel_flag and cancel_flag():
                 raise InterruptedError("已取消")
-            s1 = min(n_frames, s0 + batch)
-            list(ex.map(process_one, range(s0, s1)))
-            done = s1
-            pct = 15 + int(75 * done / n_frames)
-            report(pct, f"已提取 {done} / {n_frames} 帧...")
+            band, ts = seq.read_frame(k, y_band_td=None)
+            if ts is not None:
+                timestamps[k] = ts
+            arr_f = band.astype(np.float64)
+            cur_bin = _bin_lum(arr_f)
+            if anc_img is None:
+                anc_img = cur_bin
+                cur_dx = 0.0
+                cur_dy = 0.0
+            else:
+                rdx, rdy = _phase_corr_2d(anc_img, cur_bin)
+                cur_dx = anc_dx + rdx * step_bin
+                cur_dy = anc_dy + rdy * step_bin
+                if (rdx * rdx + rdy * rdy) ** 0.5 > 0.20 * min(cur_bin.shape[0], cur_bin.shape[1]):
+                    anc_img = cur_bin
+                    anc_dx, anc_dy = cur_dx, cur_dy
 
-    if cancel_flag and cancel_flag():
-        raise InterruptedError("已取消")
+            cx_g = w_even / 2.0 + cur_dx
+            cy_g = h_even / 2.0 + cur_dy
+            centroids[k, 0] = cx_g
+            centroids[k, 1] = cy_g
 
-    # Transit mode: auto-exclude empty/no-target frames based on flux median
-    if mode == "transit" and n_frames >= 3:
-        pos_fl = fluxes[included]
-        if pos_fl.size > 0:
-            med_fl = float(np.median(pos_fl))
-            for k in range(n_frames):
-                if included[k] and fluxes[k] < 0.20 * med_fl:
+            if is_native_full:
+                x0, y0 = 0, 0
+            else:
+                des_x0 = int(round((cx_g - half_crop_x) / 2.0)) * 2
+                des_y0 = int(round((cy_g - half_crop_y) / 2.0)) * 2
+                x0 = max(0, min(((w_even - crop_w) // 2) * 2, des_x0))
+                y0 = max(0, min(((h_even - crop_h) // 2) * 2, des_y0))
+                if (
+                    cx_g < half_crop_x * 0.5
+                    or cx_g > w_even - half_crop_x * 0.5
+                    or cy_g < half_crop_y * 0.5
+                    or cy_g > h_even - half_crop_y * 0.5
+                    or abs(x0 - des_x0) > crop_w // 4
+                    or abs(y0 - des_y0) > crop_h // 4
+                ):
                     included[k] = False
-                    exclude_reasons[k] = "无目标/过暗"
+                    exclude_reasons[k] = "目标漂出画面"
+
+            crop = band[y0 : y0 + crop_h, x0 : x0 + crop_w]
+            crops[k] = crop
+            origins[k, 0] = x0
+            origins[k, 1] = y0
+
+            sr, sn, ln, bg = _compute_sharpness_and_bg(
+                crop, crop_h // 2, crop_w // 2, is_color, bayer_pattern, None, raw_max, mode="lunar"
+            )
+            sharp_raw[k] = sr
+            sharp_norm[k] = sn
+            lap_norm[k] = ln
+            bg_vals[k] = bg
+            fluxes[k] = float(np.mean(crop))
+            peaks[k] = float(np.max(crop))
+
+            if (k + 1) % step_rep == 0 or (k + 1) == n_frames:
+                report(12 + int(80 * (k + 1) / n_frames), f"月面提取与追踪 {k + 1} / {n_frames} 帧...")
+    else:
+        # Parallel extraction using ThreadPool (NumPy releases GIL + fast parallel disk read)
+        n_workers = min(8, os.cpu_count() or 4)
+        batch = max(1, min(100, n_frames // 20 or 1))
+        with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            done = 0
+            for s0 in range(0, n_frames, batch):
+                if cancel_flag and cancel_flag():
+                    raise InterruptedError("已取消")
+                s1 = min(n_frames, s0 + batch)
+                list(ex.map(process_one, range(s0, s1)))
+                done = s1
+                pct = 15 + int(75 * done / n_frames)
+                report(pct, f"已提取 {done} / {n_frames} 帧...")
+
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+
+        # Transit mode: auto-exclude empty/no-target frames based on flux median
+        if mode == "transit" and n_frames >= 3:
+            pos_fl = fluxes[included]
+            if pos_fl.size > 0:
+                med_fl = float(np.median(pos_fl))
+                for k in range(n_frames):
+                    if included[k] and fluxes[k] < 0.20 * med_fl:
+                        included[k] = False
+                        exclude_reasons[k] = "无目标/过暗"
 
     # Normalize timestamps cleanly
     if seq.kind == "ser" and seq.ser_info is not None:
@@ -414,7 +599,7 @@ def extract_sequence(
         mode=mode,
         is_color=is_color,
         bayer_pattern=bayer_pattern,
-        crop_size=crop_size,
+        crop_size=crop_size_out,
         raw_max=raw_max,
         frame_names=list(seq.frame_names),
         crops=crops,
@@ -433,4 +618,7 @@ def extract_sequence(
         static_centers=static_centers,
         sensor_width=w,
         sensor_height=h,
+        crop_h=crop_h,
+        crop_w=crop_w,
+        _memmap_path=memmap_path,
     )

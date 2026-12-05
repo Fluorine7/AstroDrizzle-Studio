@@ -30,6 +30,14 @@ class DrizzleResult:
     is_color: bool
     est_fwhm_method: str = "edge_normal"
     est_fwhm_detail: str = ""
+    out_h: int = 0
+    out_w: int = 0
+
+    def __post_init__(self) -> None:
+        if self.out_h <= 0:
+            self.out_h = self.image_0to1.shape[0]
+        if self.out_w <= 0:
+            self.out_w = self.image_0to1.shape[1]
 
 
 @dataclass
@@ -407,8 +415,9 @@ def _measure_edge_normal_fwhm(L: np.ndarray, scale: float) -> Optional[Tuple[flo
     in_m = max(4, min(8, min(h, w) // 8))
     L_in = L[in_m : h - in_m, in_m : w - in_m]
     bg_med = float(np.median(L_in))
+    dark_floor = min(bg_med, float(np.percentile(L_in, 5)))
     pk_global = float(L_in.max())
-    if pk_global <= bg_med + 1e-12:
+    if pk_global <= dark_floor + 1e-12:
         return None
 
     gy = 0.5 * (L[2:, 1:-1] - L[:-2, 1:-1])
@@ -446,7 +455,7 @@ def _measure_edge_normal_fwhm(L: np.ndarray, scale: float) -> Optional[Tuple[flo
             continue
 
         prof = _bicubic_sample_2d(L, ey + s_grid * ny, ex + s_grid * nx)
-        if float(prof[:bg_samples].min()) > bg_med + 0.08 * (pk_global - bg_med):
+        if float(prof[:bg_samples].min()) > dark_floor + 0.08 * (pk_global - dark_floor):
             continue
 
         dprof = (prof[2:] - prof[:-2]) / (2.0 * ds)
@@ -510,6 +519,262 @@ def _measure_empirical_fwhm(
     return est, "theoretical", "理论像元+核下限估算"
 
 
+def _run_lunar_multi_ap_drizzle(
+    dataset: ExtractedDataset,
+    align_res: AlignmentResult,
+    selected_indices: np.ndarray,
+    is_color: bool,
+    bayer_pattern: str,
+    scale: float,
+    out_h: int,
+    out_w: int,
+    kernel: str,
+    param: float,
+    use_flux_norm: bool,
+    use_quality_weights: bool,
+    use_rgb_align: bool,
+    derot_rate_deg_per_min: float,
+    epoch_offset_deg: float,
+    keep_frac: Optional[float],
+    report: Callable[[int, str], None],
+    cancel_flag: Optional[Callable[[], bool]],
+) -> DrizzleResult:
+    """Multi-AP seamless Hann-blended Bayer/Mono Drizzle for lunar/solar surfaces."""
+    lunar = align_res.lunar_ap
+    assert lunar is not None
+
+    n_ch = 3 if is_color else 1
+    ch, cw = dataset.crop_h, dataset.crop_w
+    out_cy, out_cx = out_h / 2.0, out_w / 2.0
+
+    inc_idx = np.where(dataset.included)[0]
+    if keep_frac is None:
+        eff_keep_frac = float(len(selected_indices)) / max(float(inc_idx.size), 1.0)
+    else:
+        eff_keep_frac = float(np.clip(keep_frac, 0.01, 1.0))
+
+    if is_color and use_rgb_align:
+        disp_scale = scale / 2.0
+        rgb_shifts = {
+            0: (align_res.rgb_offsets_2x[0][0] * disp_scale, align_res.rgb_offsets_2x[0][1] * disp_scale),
+            1: (0.0, 0.0),
+            2: (align_res.rgb_offsets_2x[2][0] * disp_scale, align_res.rgb_offsets_2x[2][1] * disp_scale),
+        }
+    else:
+        rgb_shifts = {c: (0.0, 0.0) for c in range(n_ch)}
+
+    inc_ts = dataset.timestamps_sec[dataset.included]
+    t_mid = 0.5 * (float(inc_ts.min()) + float(inc_ts.max())) if inc_ts.size > 0 else 0.0
+    rate_per_sec = derot_rate_deg_per_min / 60.0
+    thetas_all = -rate_per_sec * (dataset.timestamps_sec - t_mid) + epoch_offset_deg
+    has_rotation = bool(np.any(np.abs(thetas_all[inc_idx]) > 1e-4))
+
+    ap_sz = lunar.ap_size
+    half = ap_sz // 2
+    M = len(lunar.ap_centers)
+
+    # 2D sin^2 Hann blending weight so 50%-overlapping APs sum cleanly without seams
+    h1d = np.sin(math.pi * (np.arange(ap_sz, dtype=np.float64) + 0.5) / ap_sz) ** 2
+    W_ap = np.maximum(0.02, np.outer(h1d, h1d))
+
+    if is_color:
+        r_m, g_m, b_m = bayer_masks(ap_sz, ap_sz, bayer_pattern)
+        ch_masks_ap = [r_m.astype(np.float64) * W_ap, g_m.astype(np.float64) * W_ap, b_m.astype(np.float64) * W_ap]
+    else:
+        ch_masks_ap = [W_ap]
+
+    dx_frame = (align_res.shifts_xy[:, 0] - dataset.origins[:, 0]) - (cw / 2.0)
+    dy_frame = (align_res.shifts_xy[:, 1] - dataset.origins[:, 1]) - (ch / 2.0)
+    ap_offs = np.arange(ap_sz, dtype=np.float64)
+
+    num = np.zeros((out_h, out_w, n_ch), dtype=np.float64)
+    den = np.zeros((out_h, out_w, n_ch), dtype=np.float64)
+    used_frame_set: set[int] = set()
+
+    half_drop = 0.5 * scale * param
+    sig_out = scale * param
+    pad_out = int(math.ceil((half + 5.0) * scale + 2.5 * scale * max(param, 1.0) + 4.0))
+
+    if has_rotation:
+        yy_ap, xx_ap = np.mgrid[0:ap_sz, 0:ap_sz]
+        if is_color:
+            r_m, g_m, b_m = bayer_masks(ap_sz, ap_sz, bayer_pattern)
+            masks_bool = [r_m, g_m, b_m]
+        else:
+            masks_bool = [np.ones((ap_sz, ap_sz), dtype=bool)]
+        ch_coords = [(yy_ap[mb].astype(np.float64), xx_ap[mb].astype(np.float64), W_ap[mb], mb) for mb in masks_bool]
+        num_flat = np.zeros((n_ch, out_h * out_w), dtype=np.float64)
+        den_flat = np.zeros((n_ch, out_h * out_w), dtype=np.float64)
+        if kernel == "gaussian":
+            inv_2sig2 = 0.5 / (sig_out * sig_out)
+            rad_px = int(math.ceil(2.5 * sig_out))
+            r_lim2 = (2.5 * sig_out) ** 2
+        else:
+            rad_px = int(math.ceil(half_drop * math.sqrt(2.0) + 0.5))
+        offsets = [(dy, dx) for dy in range(-rad_px, rad_px + 1) for dx in range(-rad_px, rad_px + 1)]
+
+    report(8, f"月面多点 AP Drizzle ({M} 个 AP, 局部保留 Top {int(round(eff_keep_frac * 100))}% )...")
+
+    for m in range(M):
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+        cand = inc_idx[lunar.ap_valid[m, inc_idx]]
+        if cand.size == 0:
+            continue
+        n_keep_ap = max(1, int(round(cand.size * eff_keep_frac)))
+        if n_keep_ap < cand.size:
+            q_cand = lunar.ap_quality[m, cand]
+            top_pos = np.argsort(q_cand)[-n_keep_ap:]
+            top_cand = cand[np.sort(top_pos)]
+        else:
+            top_cand = cand
+        for k in top_cand:
+            used_frame_set.add(int(k))
+
+        ax, ay = float(lunar.ap_centers[m, 0]), float(lunar.ap_centers[m, 1])
+        if use_quality_weights:
+            qs = lunar.ap_quality[m, top_cand]
+            iqr_q = max(float(np.percentile(qs, 75) - np.percentile(qs, 25)), 1e-6)
+            fw_arr = np.clip(1.0 + 0.35 * ((qs - float(np.median(qs))) / iqr_q), 0.4, 1.8)
+        else:
+            fw_arr = np.ones(len(top_cand), dtype=np.float64)
+
+        fs_arr = align_res.alphas[top_cand] if use_flux_norm else np.ones(len(top_cand), dtype=np.float64)
+        fs_arr = np.maximum(fs_arr, 1e-3)
+
+        if not has_rotation:
+            out_ap_x = (ax - cw / 2.0) * scale + out_cx
+            out_ap_y = (ay - ch / 2.0) * scale + out_cy
+            ox0 = max(0, int(math.floor(out_ap_x)) - pad_out)
+            ox1 = min(out_w, int(math.ceil(out_ap_x)) + pad_out + 1)
+            oy0 = max(0, int(math.floor(out_ap_y)) - pad_out)
+            oy1 = min(out_h, int(math.ceil(out_ap_y)) + pad_out + 1)
+            if ox1 <= ox0 or oy1 <= oy0:
+                continue
+
+            Y_grid = np.arange(oy0, oy1, dtype=np.float64)[None, :]
+            X_grid = np.arange(ox0, ox1, dtype=np.float64)[None, :]
+
+            for j, k in enumerate(top_cand):
+                fw = float(fw_arr[j])
+                fs = float(fs_arr[j])
+                kx_k = ax + float(dx_frame[k]) + float(lunar.ap_shifts[m, k, 0])
+                ky_k = ay + float(dy_frame[k]) + float(lunar.ap_shifts[m, k, 1])
+                px0 = max(0, min(cw - ap_sz, int(round((kx_k - half) / 2.0)) * 2))
+                py0 = max(0, min(ch - ap_sz, int(round((ky_k - half) / 2.0)) * 2))
+                patch_ap = dataset.crops[k, py0 : py0 + ap_sz, px0 : px0 + ap_sz].astype(np.float64) / fs
+
+                x_in = (ax - cw / 2.0) + (px0 + ap_offs - kx_k)
+                y_in = (ay - ch / 2.0) + (py0 + ap_offs - ky_k)
+
+                for c in range(n_ch):
+                    dx_c, dy_c = rgb_shifts[c]
+                    yc_out = y_in * scale + out_cy - dy_c
+                    xc_out = x_in * scale + out_cx - dx_c
+                    if kernel == "square":
+                        Oy = np.maximum(0.0, np.minimum(yc_out[:, None] + half_drop, Y_grid + 0.5) - np.maximum(yc_out[:, None] - half_drop, Y_grid - 0.5))
+                        Ox = np.maximum(0.0, np.minimum(xc_out[:, None] + half_drop, X_grid + 0.5) - np.maximum(xc_out[:, None] - half_drop, X_grid - 0.5))
+                    else:
+                        dy_m = np.abs(Y_grid - yc_out[:, None])
+                        dx_m = np.abs(X_grid - xc_out[:, None])
+                        Oy = np.where(dy_m <= 2.5 * sig_out, np.exp(-0.5 * (dy_m / sig_out) ** 2), 0.0)
+                        Ox = np.where(dx_m <= 2.5 * sig_out, np.exp(-0.5 * (dx_m / sig_out) ** 2), 0.0)
+
+                    m_w = ch_masks_ap[c]
+                    num[oy0:oy1, ox0:ox1, c] += fw * (Oy.T @ (patch_ap * m_w) @ Ox)
+                    den[oy0:oy1, ox0:ox1, c] += fw * (Oy.T @ m_w @ Ox)
+        else:
+            for j, k in enumerate(top_cand):
+                fw = float(fw_arr[j])
+                fs = float(fs_arr[j])
+                kx_k = ax + float(dx_frame[k]) + float(lunar.ap_shifts[m, k, 0])
+                ky_k = ay + float(dy_frame[k]) + float(lunar.ap_shifts[m, k, 1])
+                px0 = max(0, min(cw - ap_sz, int(round((kx_k - half) / 2.0)) * 2))
+                py0 = max(0, min(ch - ap_sz, int(round((ky_k - half) / 2.0)) * 2))
+                patch_ap = dataset.crops[k, py0 : py0 + ap_sz, px0 : px0 + ap_sz].astype(np.float64) / fs
+                th = math.radians(float(thetas_all[k]))
+                ct, st = math.cos(th), math.sin(th)
+                for c in range(n_ch):
+                    ys_c, xs_c, w_c, mb = ch_coords[c]
+                    vals = patch_ap[mb] * fw
+                    wv = w_c * fw
+                    dx_disp, dy_disp = rgb_shifts[c]
+                    dx_in = (ax - cw / 2.0) + (px0 + xs_c - kx_k) - (dx_disp / scale)
+                    dy_in = (ay - ch / 2.0) + (py0 + ys_c - ky_k) - (dy_disp / scale)
+                    xc = (ct * dx_in - st * dy_in) * scale + out_cx
+                    yc = (st * dx_in + ct * dy_in) * scale + out_cy
+                    ix0 = np.rint(xc).astype(np.int32)
+                    iy0 = np.rint(yc).astype(np.int32)
+                    for ody, odx in offsets:
+                        tx = ix0 + odx
+                        ty = iy0 + ody
+                        inb = (tx >= 0) & (tx < out_w) & (ty >= 0) & (ty < out_h)
+                        if not np.any(inb):
+                            continue
+                        ddx = tx[inb] - xc[inb]
+                        ddy = ty[inb] - yc[inb]
+                        if kernel == "gaussian":
+                            r2 = ddx * ddx + ddy * ddy
+                            w = np.where(r2 <= r_lim2, np.exp(-r2 * inv_2sig2), 0.0) * wv[inb]
+                        else:
+                            u = ct * ddx + st * ddy
+                            v = -st * ddx + ct * ddy
+                            wx = np.maximum(0.0, np.minimum(u + half_drop, 0.5) - np.maximum(u - half_drop, -0.5))
+                            wy = np.maximum(0.0, np.minimum(v + half_drop, 0.5) - np.maximum(v - half_drop, -0.5))
+                            w = wx * wy * wv[inb]
+                        flat = ty[inb] * out_w + tx[inb]
+                        num_flat[c] += np.bincount(flat, weights=w * vals[inb], minlength=out_h * out_w)
+                        den_flat[c] += np.bincount(flat, weights=w, minlength=out_h * out_w)
+
+        if (m + 1) % max(1, M // 15) == 0 or (m + 1) == M:
+            report(12 + int(80 * (m + 1) / M), f"月面 AP 重建进度 {m + 1} / {M} 区块...")
+
+    if has_rotation:
+        num = num_flat.reshape((n_ch, out_h, out_w)).transpose(1, 2, 0)
+        den = den_flat.reshape((n_ch, out_h, out_w)).transpose(1, 2, 0)
+
+    out_adu = np.zeros_like(num)
+    nz = den > 1e-12
+    out_adu[nz] = num[nz] / den[nz]
+    img_0to1 = out_adu / max(dataset.raw_max, 1e-6)
+
+    my = max(4, out_h // 8)
+    mx = max(4, out_w // 8)
+    c_den = den[my : out_h - my, mx : out_w - mx]
+    ch_names = ("R", "G", "B") if is_color else ("Mono",)
+    stats: Dict[str, dict] = {}
+    for c, cname in enumerate(ch_names):
+        w_c = c_den[:, :, c]
+        stats[cname] = {
+            "min": float(w_c.min()),
+            "mean": float(w_c.mean()),
+            "cv": float(w_c.std() / max(w_c.mean(), 1e-9)),
+            "zeros": int(np.sum(w_c <= 1e-12)),
+        }
+
+    img_out = img_0to1[:, :, 0] if not is_color else img_0to1
+    den_out = den[:, :, 0] if not is_color else den
+    est_fwhm, est_method, est_detail = _measure_empirical_fwhm(img_out, is_color, scale, kernel, param)
+    n_used = max(len(used_frame_set), int(len(selected_indices)))
+    report(100, f"月面多点 AP Drizzle 完成 ({M} 区块)，PSF ≈ {est_fwhm:.2f} px ({est_detail})")
+    return DrizzleResult(
+        image_0to1=img_out,
+        weight_map=den_out,
+        weight_stats=stats,
+        est_fwhm_px=est_fwhm,
+        used_frames=int(n_used),
+        scale=float(scale),
+        out_size=int(max(out_h, out_w)),
+        kernel=kernel,
+        param=float(param),
+        is_color=is_color,
+        est_fwhm_method=est_method,
+        est_fwhm_detail=est_detail,
+        out_h=int(out_h),
+        out_w=int(out_w),
+    )
+
+
 def run_drizzle(
     dataset: ExtractedDataset,
     align_res: AlignmentResult,
@@ -525,18 +790,20 @@ def run_drizzle(
     use_rgb_align: bool = True,
     derot_rate_deg_per_min: float = 0.0,
     epoch_offset_deg: float = 0.0,
+    out_hw: Optional[Tuple[int, int]] = None,
+    keep_frac: Optional[float] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> DrizzleResult:
     """
-    Execute exact single-pass Bayer or Mono Drizzle reconstruction.
+    Execute exact single-pass Bayer or Mono Drizzle reconstruction (supporting rectangular frames & Lunar Multi-AP).
 
     Coordinate convention:
       All crops and outputs are TOP-DOWN.
       Input pixel (y_loc, x_loc) relative to frame center (cy_l, cx_l):
         1. Subtract sensor-fixed atmospheric RGB dispersion (if color & use_rgb_align)
         2. Apply per-frame Alt-Az derotation + epoch rotation angle theta_k
-        3. Scale by `scale` onto output pixel coordinates centered at (out_size/2, out_size/2)
+        3. Scale by `scale` onto output pixel coordinates centered at (out_w/2, out_h/2)
     """
     idx_arr = np.asarray(selected_indices, dtype=np.int32)
     if idx_arr.size == 0:
@@ -546,9 +813,38 @@ def run_drizzle(
         if progress_cb is not None:
             progress_cb(pct, msg)
 
+    if out_hw is not None:
+        out_h, out_w = int(out_hw[0]), int(out_hw[1])
+    else:
+        out_h, out_w = int(out_size), int(out_size)
+
+    if align_res.lunar_ap is not None:
+        return _run_lunar_multi_ap_drizzle(
+            dataset,
+            align_res,
+            idx_arr,
+            is_color,
+            bayer_pattern,
+            scale=scale,
+            out_h=out_h,
+            out_w=out_w,
+            kernel=kernel,
+            param=param,
+            use_flux_norm=use_flux_norm,
+            use_quality_weights=use_quality_weights,
+            use_rgb_align=use_rgb_align,
+            derot_rate_deg_per_min=derot_rate_deg_per_min,
+            epoch_offset_deg=epoch_offset_deg,
+            keep_frac=keep_frac,
+            report=report,
+            cancel_flag=cancel_flag,
+        )
+
     n_ch = 3 if is_color else 1
-    cs = dataset.crop_size
-    out_center = out_size / 2.0
+    ch = dataset.crop_h
+    cw = dataset.crop_w
+    out_cy = out_h / 2.0
+    out_cx = out_w / 2.0
 
     # Per-frame weights
     if use_quality_weights:
@@ -581,25 +877,25 @@ def run_drizzle(
     thetas_deg = -rate_per_sec * (dataset.timestamps_sec[idx_arr] - t_mid) + epoch_offset_deg
     has_rotation = bool(np.any(np.abs(thetas_deg) > 1e-4))
 
-    report(5, f"开始 {'Bayer' if is_color else 'Mono'} {scale:.1f}× Drizzle ({len(idx_arr)} 帧, {kernel}, param={param:.2f})...")
+    report(5, f"开始 {'Bayer' if is_color else 'Mono'} {scale:.1f}× Drizzle ({len(idx_arr)} 帧, {out_w}×{out_h}, {kernel}, param={param:.2f})...")
 
     if not has_rotation:
         # Ultra-fast separable outer-product path (Oy.T @ val @ Ox)
-        num = np.zeros((out_size, out_size, n_ch), dtype=np.float64)
-        den = np.zeros((out_size, out_size, n_ch), dtype=np.float64)
+        num = np.zeros((out_h, out_w, n_ch), dtype=np.float64)
+        den = np.zeros((out_h, out_w, n_ch), dtype=np.float64)
 
-        ys_loc = np.arange(cs, dtype=np.float64)
-        xs_loc = np.arange(cs, dtype=np.float64)
-        Y_grid = np.arange(out_size, dtype=np.float64)[None, :]
-        X_grid = np.arange(out_size, dtype=np.float64)[None, :]
+        ys_loc = np.arange(ch, dtype=np.float64)
+        xs_loc = np.arange(cw, dtype=np.float64)
+        Y_grid = np.arange(out_h, dtype=np.float64)[None, :]
+        X_grid = np.arange(out_w, dtype=np.float64)[None, :]
         half_drop = 0.5 * scale * param
         sig_out = scale * param
 
         if is_color:
-            r_m, g_m, b_m = bayer_masks(cs, cs, bayer_pattern)
+            r_m, g_m, b_m = bayer_masks(ch, cw, bayer_pattern)
             ch_masks_f = [r_m.astype(np.float64), g_m.astype(np.float64), b_m.astype(np.float64)]
         else:
-            ch_masks_f = [np.ones((cs, cs), dtype=np.float64)]
+            ch_masks_f = [np.ones((ch, cw), dtype=np.float64)]
 
         step_rep = max(1, len(idx_arr) // 20)
         for j, k in enumerate(idx_arr):
@@ -615,8 +911,8 @@ def run_drizzle(
 
             for c in range(n_ch):
                 dx_c, dy_c = rgb_shifts[c]
-                yc_out = (ys_loc - cy_l) * scale + out_center - dy_c
-                xc_out = (xs_loc - cx_l) * scale + out_center - dx_c
+                yc_out = (ys_loc - cy_l) * scale + out_cy - dy_c
+                xc_out = (xs_loc - cx_l) * scale + out_cx - dx_c
                 if kernel == "square":
                     Oy = np.maximum(0.0, np.minimum(yc_out[:, None] + half_drop, Y_grid + 0.5) - np.maximum(yc_out[:, None] - half_drop, Y_grid - 0.5))
                     Ox = np.maximum(0.0, np.minimum(xc_out[:, None] + half_drop, X_grid + 0.5) - np.maximum(xc_out[:, None] - half_drop, X_grid - 0.5))
@@ -636,16 +932,16 @@ def run_drizzle(
                 report(10 + int(82 * (j + 1) / len(idx_arr)), f"Drizzle 投影进度 {j + 1} / {len(idx_arr)} 帧...")
     else:
         # Full 2D rotated vectorized splatting path (handles arbitrary per-frame Alt-Az derotation!)
-        yy_l, xx_l = np.mgrid[0:cs, 0:cs]
+        yy_l, xx_l = np.mgrid[0:ch, 0:cw]
         if is_color:
-            r_m, g_m, b_m = bayer_masks(cs, cs, bayer_pattern)
+            r_m, g_m, b_m = bayer_masks(ch, cw, bayer_pattern)
             masks_bool = [r_m, g_m, b_m]
         else:
-            masks_bool = [np.ones((cs, cs), dtype=bool)]
+            masks_bool = [np.ones((ch, cw), dtype=bool)]
 
         ch_coords = [(yy_l[m].astype(np.float64), xx_l[m].astype(np.float64), m) for m in masks_bool]
-        num_flat = np.zeros((n_ch, out_size * out_size), dtype=np.float64)
-        den_flat = np.zeros((n_ch, out_size * out_size), dtype=np.float64)
+        num_flat = np.zeros((n_ch, out_h * out_w), dtype=np.float64)
+        den_flat = np.zeros((n_ch, out_h * out_w), dtype=np.float64)
 
         if kernel == "gaussian":
             sig_out = scale * param
@@ -653,7 +949,6 @@ def run_drizzle(
             rad_px = int(math.ceil(2.5 * sig_out))
             r_lim2 = (2.5 * sig_out) ** 2
             offsets = [(dy, dx) for dy in range(-rad_px, rad_px + 1) for dx in range(-rad_px, rad_px + 1)]
-            # For square kernel with rotation, also support exact rotated square via 2x2 sub-point quadrature or rotated box!
         elif kernel == "square":
             half_drop = 0.5 * scale * param
             rad_px = int(math.ceil(half_drop * math.sqrt(2.0) + 0.5))
@@ -661,13 +956,12 @@ def run_drizzle(
         else:
             raise ValueError(f"Unsupported kernel: {kernel}")
 
-        batch_sz = max(4, min(96, int(96 * (128.0 / max(cs, 64)) ** 2)))
+        batch_sz = max(2, min(96, int(96 * (128.0 / max(ch, cw, 64)) ** 2)))
         for b0 in range(0, len(idx_arr), batch_sz):
             if cancel_flag and cancel_flag():
                 raise InterruptedError("已取消")
             b1 = min(len(idx_arr), b0 + batch_sz)
             b_idx = idx_arr[b0:b1]
-            M = len(b_idx)
 
             patches = subtract_bg_batch(dataset.crops[b_idx], dataset.bg_vals[b_idx], is_color, bayer_pattern)
             patches /= flux_scales[b0:b1, None, None]
@@ -691,12 +985,11 @@ def run_drizzle(
                 dy_in = (ys_c[None, :] - cy_l) - (dy_disp / scale)
                 x_rot = ct * dx_in - st * dy_in
                 y_rot = st * dx_in + ct * dy_in
-                xc = x_rot * scale + out_center
-                yc = y_rot * scale + out_center
+                xc = x_rot * scale + out_cx
+                yc = y_rot * scale + out_cy
 
-                # Cull drops clearly outside output canvas
                 margin = rad_px + 1.5
-                in_view = (xc >= -margin) & (xc < out_size + margin) & (yc >= -margin) & (yc < out_size + margin)
+                in_view = (xc >= -margin) & (xc < out_w + margin) & (yc >= -margin) & (yc < out_h + margin)
                 if not np.any(in_view):
                     continue
 
@@ -714,7 +1007,7 @@ def run_drizzle(
                 for ody, odx in offsets:
                     tx = ix0_f + odx
                     ty = iy0_f + ody
-                    inb = (tx >= 0) & (tx < out_size) & (ty >= 0) & (ty < out_size)
+                    inb = (tx >= 0) & (tx < out_w) & (ty >= 0) & (ty < out_h)
                     if not np.any(inb):
                         continue
                     tx_i = tx[inb]
@@ -725,21 +1018,20 @@ def run_drizzle(
                         r2 = ddx * ddx + ddy * ddy
                         w = np.where(r2 <= r_lim2, np.exp(-r2 * inv_2sig2), 0.0) * wv_f[inb]
                     else:
-                        # Rotated drop-axis coordinates for rotated square overlap approximation (exact separable along rotated drop axes)
                         u = ct_f[inb] * ddx + st_f[inb] * ddy
                         v = -st_f[inb] * ddx + ct_f[inb] * ddy
                         wx = np.maximum(0.0, np.minimum(u + half_drop, 0.5) - np.maximum(u - half_drop, -0.5))
                         wy = np.maximum(0.0, np.minimum(v + half_drop, 0.5) - np.maximum(v - half_drop, -0.5))
                         w = wx * wy * wv_f[inb]
 
-                    flat = ty_i * out_size + tx_i
-                    num_flat[c] += np.bincount(flat, weights=w * val_f[inb], minlength=out_size * out_size)
-                    den_flat[c] += np.bincount(flat, weights=w, minlength=out_size * out_size)
+                    flat = ty_i * out_w + tx_i
+                    num_flat[c] += np.bincount(flat, weights=w * val_f[inb], minlength=out_h * out_w)
+                    den_flat[c] += np.bincount(flat, weights=w, minlength=out_h * out_w)
 
             report(10 + int(82 * b1 / len(idx_arr)), f"消场旋 Drizzle 投影 {b1} / {len(idx_arr)} 帧...")
 
-        num = num_flat.reshape((n_ch, out_size, out_size)).transpose(1, 2, 0)
-        den = den_flat.reshape((n_ch, out_size, out_size)).transpose(1, 2, 0)
+        num = num_flat.reshape((n_ch, out_h, out_w)).transpose(1, 2, 0)
+        den = den_flat.reshape((n_ch, out_h, out_w)).transpose(1, 2, 0)
 
     out_adu = np.zeros_like(num)
     nz = den > 1e-12
@@ -747,8 +1039,9 @@ def run_drizzle(
     img_0to1 = out_adu / max(dataset.raw_max, 1e-6)
 
     # Weight statistics in central 75% region (avoiding outermost shift boundary)
-    m_b = max(4, out_size // 8)
-    c_den = den[m_b : out_size - m_b, m_b : out_size - m_b]
+    my = max(4, out_h // 8)
+    mx = max(4, out_w // 8)
+    c_den = den[my : out_h - my, mx : out_w - mx]
     ch_names = ("R", "G", "B") if is_color else ("Mono",)
     stats: Dict[str, dict] = {}
     for c, cname in enumerate(ch_names):
@@ -776,10 +1069,12 @@ def run_drizzle(
         est_fwhm_px=est_fwhm,
         used_frames=int(len(idx_arr)),
         scale=float(scale),
-        out_size=int(out_size),
+        out_size=int(max(out_h, out_w)),
         kernel=kernel,
         param=float(param),
         is_color=is_color,
         est_fwhm_method=est_method,
         est_fwhm_detail=est_detail,
+        out_h=int(out_h),
+        out_w=int(out_w),
     )
