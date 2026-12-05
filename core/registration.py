@@ -1034,7 +1034,7 @@ def _align_compact_roi(
     return align_and_score(roi_ds, is_color, bayer_pattern, progress_cb=progress_cb, cancel_flag=cancel_flag)
 
 
-def _transit_signal(dataset: ExtractedDataset, k: int, is_color: bool, bayer_pattern: str) -> np.ndarray:
+def _compact_target_signal(dataset: ExtractedDataset, k: int, is_color: bool, bayer_pattern: str) -> np.ndarray:
     source = _extract_green_1x(dataset.crops[k], is_color, bayer_pattern)
     bg = dataset.bg_vals[k, 1:3].mean() if is_color else dataset.bg_vals[k, 0]
     source = source - np.float32(bg)
@@ -1043,7 +1043,7 @@ def _transit_signal(dataset: ExtractedDataset, k: int, is_color: bool, bayer_pat
     return source
 
 
-def _center_transit_signal(
+def _center_target_signal(
     signal: np.ndarray, center: np.ndarray, yy: np.ndarray, xx: np.ndarray,
 ) -> np.ndarray:
     h, w = signal.shape
@@ -1065,10 +1065,10 @@ def _seed_transit_shifts(
     yy, xx = yy - h / 2, xx - w / 2
 
     def centered(k: int) -> np.ndarray:
-        source = _transit_signal(dataset, k, is_color, bayer_pattern)
+        source = _compact_target_signal(dataset, k, is_color, bayer_pattern)
         floor = max(0.015 * dataset.raw_max, 0.06 * float(source.max()))
         signal = np.sqrt(np.maximum(source - floor, 0.0))
-        return _center_transit_signal(signal, shifts[k] - dataset.origins[k], yy, xx)
+        return _center_target_signal(signal, shifts[k] - dataset.origins[k], yy, xx)
 
     middle = indices[indices.size // 4 : indices.size - indices.size // 4]
     ref_idx = int(middle[np.argmax(dataset.lap_norm[middle])])
@@ -1086,17 +1086,18 @@ def _seed_transit_shifts(
     return shifts
 
 
-def _refine_transit_structure(
+def _refine_shared_target_structure(
     dataset: ExtractedDataset, indices: np.ndarray, shifts: np.ndarray, is_color: bool, bayer_pattern: str,
     cancel_flag: Optional[Callable[[], bool]],
 ) -> None:
-    """Refine relative shifts against structure shared by several centered transit frames."""
-    if indices.size < 3:
-        return
-
+    """Refine relative shifts against structure shared by several centered frames."""
     h, w = dataset.crop_h, dataset.crop_w
     yy, xx = np.mgrid[:h, :w]
     yy, xx = yy - h / 2, xx - w / 2
+    is_planet = dataset.mode == "planet"
+    # Distant sky and companions should have less influence on the planet's alignment.
+    window = np.exp(-(xx**2 + yy**2) / (2 * (0.15 * min(h, w))**2)) if is_planet else None
+    max_correction = 4.5 if is_planet else 2.0
     frequency_sq = np.fft.fftfreq(h)[:, None] ** 2 + np.fft.rfftfreq(w)[None, :] ** 2
     decay = -2 * np.pi ** 2 * frequency_sq
     # Suppress pixel-scale noise and diffuse glow while retaining the target's structure.
@@ -1105,10 +1106,17 @@ def _refine_transit_structure(
     def features(k: int) -> np.ndarray:
         if cancel_flag and cancel_flag():
             raise InterruptedError("已取消")
-        source = _transit_signal(dataset, k, is_color, bayer_pattern)
-        signal = np.log1p(8.0 * np.maximum(source / dataset.raw_max - 0.015, 0.0))
-        centered = _center_transit_signal(signal, shifts[k] - dataset.origins[k], yy, xx)
+        source = _compact_target_signal(dataset, k, is_color, bayer_pattern)
+        center = shifts[k] - dataset.origins[k]
+        if is_planet:
+            centered = _center_target_signal(source, center, yy, xx)
+            centered = np.sqrt(np.maximum(centered / dataset.raw_max - 0.015, 0.0))
+        else:
+            signal = np.log1p(8.0 * np.maximum(source / dataset.raw_max - 0.015, 0.0))
+            centered = _center_target_signal(signal, center, yy, xx)
         detail = np.fft.irfft2(np.fft.rfft2(centered) * bandpass, s=(h, w))
+        if window is not None:
+            detail *= window
         return detail / max(float(np.sqrt(np.sum(detail ** 2))), 1e-12)
 
     reference_indices = indices[np.linspace(0, indices.size - 1, min(indices.size, 16), dtype=int)]
@@ -1130,7 +1138,7 @@ def _refine_transit_structure(
         # Keep the previous estimate when a frame does not share the reference's structure.
         if np.sum(reference * moving) >= 0.65:
             dy, dx = _fft_shift_2d(reference, moving, upsample=24)
-            if math.hypot(dx, dy) <= 2.0:
+            if math.hypot(dx, dy) <= max_correction:
                 accepted.append(k)
                 corrections.append((dx, dy))
     if len(accepted) >= 3:
@@ -1219,9 +1227,9 @@ def align_and_score(
     if cancel_flag and cancel_flag():
         raise InterruptedError("已取消")
 
-    if dataset.mode == "transit" and inc_idx.size >= 3:
-        report(78, "凌过模式：用多帧共有结构精修亚像素位移...")
-        _refine_transit_structure(dataset, inc_idx, shifts_xy, is_color, bayer_pattern, cancel_flag)
+    if dataset.mode in ("planet", "transit") and inc_idx.size >= 3:
+        report(78, "正在用多帧共有结构精修亚像素位移…")
+        _refine_shared_target_structure(dataset, inc_idx, shifts_xy, is_color, bayer_pattern, cancel_flag)
 
     report(80, "构建高精度参考模型并计算无噪偏锐度评分...")
     ref_model = _quick_drizzle_model(dataset, shifts_xy, alphas, model_sub_late, is_color, bayer_pattern, out_size, pixfrac=0.70)

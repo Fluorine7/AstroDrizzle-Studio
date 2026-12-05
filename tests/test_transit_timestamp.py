@@ -25,6 +25,44 @@ class TransitSequence:
 
 
 class TestTransitTimestamp(unittest.TestCase):
+    def test_planet_stays_selected_when_a_brighter_target_crosses_the_field(self):
+        yy, xx = np.mgrid[:416, :832]
+        centers = np.column_stack((np.arange(411, 420), [178, 179, 177, 181, 180, 178, 181, 182, 180]))
+        passes = np.arange(80, 801, 90)
+        frames = []
+        for (cx, cy), crossing_x in zip(centers, passes):
+            planet = 10200 * np.exp(-((xx - cx) / 12)**2 - ((yy - cy) / 10)**2)
+            intruder = 59000 * np.exp(-((xx - crossing_x) / 11)**2 - ((yy - 226) / 7)**2)
+            frames.append((1400 + planet + intruder).astype(np.uint16))
+
+        for crop_size in (128, -2):
+            with self.subTest(crop_size=crop_size):
+                extracted = extract_sequence(TransitSequence(np.asarray(frames)), "planet", True, "RGGB", crop_size)
+                try:
+                    self.assertTrue(extracted.included.all())
+                    np.testing.assert_allclose(extracted.centroids, centers, atol=0.9)
+                    x0, y0 = extracted.origins[4]
+                    self.assertGreater(extracted.crops[4, 226 - y0, passes[4] - x0], 50000)
+                    self.assertFalse(extracted.static_masks[4, 226 - y0, passes[4] - x0])
+                    self.assertTrue(extracted.static_masks[4, 180 - y0, centers[4, 0] - x0])
+                    self.assertTrue(np.all(extracted.origins % 2 == 0))
+                finally:
+                    extracted.close()
+
+    def test_planet_can_drift_across_a_wide_sensor(self):
+        yy, xx = np.mgrid[:416, :832]
+        centers = np.array([[105, 190], [178, 192], [251, 194], [324, 196], [397, 198], [470, 200]])
+        frames = np.array([
+            1200 + 17000 * np.exp(-((xx - cx)**2 + (yy - cy)**2) / 100)
+            for cx, cy in centers
+        ], dtype=np.uint16)
+        extracted = extract_sequence(TransitSequence(frames), "planet", True, "RGGB", 128)
+        try:
+            self.assertTrue(extracted.included.all())
+            np.testing.assert_allclose(extracted.centroids, centers, atol=0.5)
+        finally:
+            extracted.close()
+
     def test_planet_y_band_and_native_extraction_skip_burned_in_timestamp(self):
         yy, xx = np.mgrid[:512, :560]
         centers = np.array([[344, 337], [346, 340], [348, 341], [352, 343]])

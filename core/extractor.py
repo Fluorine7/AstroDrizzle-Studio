@@ -38,7 +38,7 @@ class ExtractedDataset:
     included: np.ndarray         # (N,) bool
     exclude_reasons: list[str]   # (N,) "" if included else reason
     bg_vals: np.ndarray          # (N, 4) for Bayer (R, G1, G2, B) or (N, 1) for Mono
-    static_masks: Optional[np.ndarray]  # (N, H, W) bool (True=valid, False=masked static object) or None
+    static_masks: Optional[np.ndarray]  # (N, H, W) bool (True=valid input sample) or None
     static_centers: list[Tuple[float, float]]
     sensor_width: int
     sensor_height: int
@@ -119,24 +119,118 @@ def find_timestamp_regions(image: np.ndarray, raw_max: float) -> list[tuple[slic
     return regions
 
 
-def brightest_binned_pixel(
-    image: np.ndarray, excluded: Sequence[tuple[slice, slice]] = (), *, y_offset: int = 0,
-) -> tuple[int, int]:
-    """Locate a Bayer-invariant peak in (y, x) sensor coordinates, ignoring overlay boxes."""
+def _binned_2x2_sum(image: np.ndarray) -> np.ndarray:
     image = np.asarray(image, dtype=np.float64)
     h, w = image.shape
     eh, ew = (h // 2) * 2, (w // 2) * 2
-    binned = (
+    return (
         image[0:eh:2, 0:ew:2] + image[0:eh:2, 1:ew:2]
         + image[1:eh:2, 0:ew:2] + image[1:eh:2, 1:ew:2]
     )
+
+
+def brightest_binned_pixel(
+    image: np.ndarray, excluded: Sequence[tuple[slice, slice]] = (), *, y_offset: int = 0, x_offset: int = 0,
+) -> tuple[int, int]:
+    """Locate a Bayer-invariant peak in (y, x) sensor coordinates, ignoring overlay boxes."""
+    binned = _binned_2x2_sum(image)
+    eh, ew = 2 * binned.shape[0], 2 * binned.shape[1]
     for rows, cols in excluded:
         top = max(0, rows.start - y_offset)
         bottom = min(eh, rows.stop - y_offset)
-        if bottom > top:
-            binned[top // 2:(bottom + 1) // 2, cols.start // 2:(cols.stop + 1) // 2] = -np.inf
+        left = max(0, cols.start - x_offset)
+        right = min(ew, cols.stop - x_offset)
+        if bottom > top and right > left:
+            binned[top // 2:(bottom + 1) // 2, left // 2:(right + 1) // 2] = -np.inf
     y, x = np.unravel_index(np.argmax(binned), binned.shape)
-    return y_offset + 2 * int(y), 2 * int(x)
+    return y_offset + 2 * int(y), x_offset + 2 * int(x)
+
+
+@dataclass(frozen=True)
+class _PlanetGuide:
+    rows: slice
+    cols: slice
+    peak_y: int
+    peak_x: int
+    reference: np.ndarray
+    peak_signal: float
+
+
+def _bin_planet_signal(
+    image: np.ndarray, excluded: Sequence[tuple[slice, slice]], *, y_offset: int = 0, x_offset: int = 0,
+) -> np.ndarray:
+    """Average each 4x4 block so the guide samples all Bayer colors with equal phase coverage."""
+    h, w = image.shape[0] // 4, image.shape[1] // 4
+    blocks = image[:4 * h, :4 * w].reshape(h, 4, w, 4)
+    binned = blocks.mean(axis=(1, 3), dtype=np.float32)
+    binned -= np.median(binned)
+    for rows, cols in excluded:
+        top, bottom = max(0, rows.start - y_offset), min(4 * h, rows.stop - y_offset)
+        left, right = max(0, cols.start - x_offset), min(4 * w, cols.stop - x_offset)
+        if bottom > top and right > left:
+            binned[top // 4:(bottom + 3) // 4, left // 4:(right + 3) // 4] = 0.0
+    return binned
+
+
+def _planet_tracking_guide(
+    samples: np.ndarray, raw_max: float, radius: int,
+) -> Optional[_PlanetGuide]:
+    """Locate a source that remains in the same neighborhood across the sequence."""
+    # Use the lower middle sample so a source must persist through more than half the frames.
+    midpoint = (len(samples) - 1) // 2
+    persistent = np.partition(samples, midpoint, axis=0)[midpoint]
+    h, w = persistent.shape
+    padded = np.pad(persistent, 1, mode="edge")
+    smoothed = sum(padded[dy:dy + h, dx:dx + w] for dy in range(3) for dx in range(3)) / 9.0
+    y, x = np.unravel_index(np.argmax(smoothed), smoothed.shape)
+    signal = float(smoothed[y, x])
+    noise = float(np.median(np.abs(persistent[::2, ::2])))
+    if signal < max(6.0 * noise, 0.004 * raw_max):
+        return None
+    left, right = max(0, x - radius), min(w, x + radius + 1)
+    top, bottom = max(0, y - radius), min(h, y + radius + 1)
+    peaks = samples[:, top:bottom, left:right].max(axis=(1, 2))
+    # Keep the unrestricted search for long drift that carries the target out of this window.
+    if float(peaks.min()) < 0.35 * signal:
+        return None
+
+    template = persistent[top:bottom, left:right]
+    peak_signal = float(template.max())
+    reference = np.sqrt(np.maximum(template - 0.08 * peak_signal, 0.0))
+    return _PlanetGuide(slice(4 * top, 4 * bottom), slice(4 * left, 4 * right),
+                        4 * y + 2, 4 * x + 2, reference, peak_signal)
+
+
+def _locate_planet(
+    signal: np.ndarray, y_offset: int, guide: _PlanetGuide, excluded: Sequence[tuple[slice, slice]],
+) -> tuple[int, int]:
+    rows, cols = guide.rows, guide.cols
+    patch = signal[rows.start - y_offset:rows.stop - y_offset, cols]
+    current = _bin_planet_signal(patch, excluded, y_offset=rows.start, x_offset=cols.start)
+    # A bright crossing object may enter the window. Limit its leverage and match the planet's shape.
+    current = np.minimum(current, 1.6 * guide.peak_signal)
+    current = np.sqrt(np.maximum(current - 0.08 * guide.peak_signal, 0.0))
+    dx, dy = _phase_corr_2d(guide.reference, current)
+    py, px = guide.peak_y, guide.peak_x
+    if math.hypot(dx, dy) < min(current.shape) / 3:
+        py += 2 * round(2 * dy)
+        px += 2 * round(2 * dx)
+    py = min(max(py, rows.start), rows.stop - 2)
+    px = min(max(px, cols.start), cols.stop - 2)
+    y0, y1 = max(rows.start, py - 10), min(rows.stop, py + 12)
+    x0, x1 = max(cols.start, px - 10), min(cols.stop, px + 12)
+    return brightest_binned_pixel(signal[y0 - y_offset:y1 - y_offset, x0:x1], excluded,
+                                   y_offset=y0, x_offset=x0)
+
+
+def _planet_intruder_mask(crop: np.ndarray, peak: float) -> Optional[np.ndarray]:
+    """Mask a second, much brighter source in a crop of the tracked planet."""
+    bright = _binned_2x2_sum(crop) > 8.0 * peak
+    if not np.any(bright):
+        return None
+    # Also mask the immediate halo of the brighter source.
+    bright = _dilate_mask(bright, radius=7)
+    return bright.repeat(2, axis=0).repeat(2, axis=1)
 
 
 def _transit_center(signal: np.ndarray, x: int, y: int, crop_w: int, crop_h: int) -> tuple[float, float]:
@@ -342,12 +436,13 @@ def extract_sequence(
     report(2, f"准备提取 {n_frames} 帧 ({w}×{h} -> {crop_w}×{crop_h})...")
     arr0, _ = seq.read_frame(0)
 
-    # Pre-scan for transit mode (temporal median) or planet mode (Y-band optimization)
+    # Sample the sequence before extracting either compact target.
     med_bg: Optional[np.ndarray] = None
     blocked_pixels: Optional[np.ndarray] = None
     static_centers: list[Tuple[float, float]] = []
     timestamp_regions = find_timestamp_regions(tracking_plane(arr0), raw_max) if mode == "planet" else []
     y_band: Optional[Tuple[int, int]] = None
+    planet_guide: Optional[_PlanetGuide] = None
 
     if mode == "transit":
         n_sample = min(n_frames, 31)
@@ -382,20 +477,32 @@ def extract_sequence(
                 sy, sx = np.where(extended)
                 static_centers.append((float(np.mean(sx)), float(np.mean(sy))))
                 report(12, f"检测到静态天体（例如背景行星）于 ({static_centers[0][0]:.1f}, {static_centers[0][1]:.1f})，已建立自动掩膜")
-    elif mode == "planet" and not is_native_full and seq.kind != "avi":
-        # Planet mode: sample 15 frames to bound Y-band when sensor is tall and not extracting native full frame
-        if h > crop_h * 2 + 120:
-            s_idx = np.linspace(0, n_frames - 1, min(n_frames, 15), dtype=int)
-            ys_s = []
-            for idx in s_idx:
-                if cancel_flag and cancel_flag():
-                    raise InterruptedError("已取消")
-                arr = arr0 if idx == 0 else seq.read_frame(int(idx))[0]
-                py, _ = brightest_binned_pixel(tracking_plane(arr), timestamp_regions)
-                ys_s.append(py)
-            margin = crop_h + 48
-            yb0 = max(0, ((min(ys_s) - margin) // 2) * 2)
-            yb1 = min(h, ((max(ys_s) + margin) // 2) * 2)
+    elif mode == "planet" and n_frames > 1 and min(h, w) >= 4:
+        s_idx = np.linspace(0, n_frames - 1, min(n_frames, 15), dtype=int)
+        sample_h, sample_w = h // 4, w // 4
+        samples = np.empty((len(s_idx), sample_h, sample_w), dtype=np.float32)
+        use_y_band = not is_native_full and seq.kind != "avi" and h > crop_h * 2 + 120
+        sample_rows = []
+        report(5, f"行星模式正在用 {len(s_idx)} 帧寻找位置持续的目标…")
+        for j, idx in enumerate(s_idx):
+            if cancel_flag and cancel_flag():
+                raise InterruptedError("已取消")
+            plane = tracking_plane(arr0 if idx == 0 else seq.read_frame(int(idx))[0])
+            samples[j] = _bin_planet_signal(plane, timestamp_regions)
+            if use_y_band:
+                y, _ = brightest_binned_pixel(plane, timestamp_regions)
+                sample_rows.append(y)
+        radius = max(6, min(12, min(crop_h, crop_w) // 24))
+        planet_guide = _planet_tracking_guide(samples, raw_max, radius)
+        del samples
+        if planet_guide is not None:
+            rows, cols = planet_guide.rows, planet_guide.cols
+            report(11, f"已锁定行星搜索区域（X {cols.start}–{cols.stop}，Y {rows.start}–{rows.stop}）")
+            sample_rows = [rows.start, rows.stop]
+        if use_y_band:
+            margin = half_crop_y + 16 if planet_guide is not None else crop_h + 48
+            yb0 = max(0, ((min(sample_rows) - margin) // 2) * 2)
+            yb1 = min(h, ((max(sample_rows) + margin) // 2) * 2)
             if yb1 - yb0 < h - 40:
                 y_band = (yb0, yb1)
 
@@ -442,6 +549,12 @@ def extract_sequence(
     exclude_reasons = [""] * n_frames
     bg_vals = np.empty((n_frames, 4 if is_color else 1), dtype=np.float64)
     static_masks = np.ones((n_frames, crop_h, crop_w), dtype=bool) if blocked_pixels is not None else None
+    planet_masks = [None] * n_frames if planet_guide is not None and static_masks is None else None
+
+    def locate(signal: np.ndarray, y_offset: int) -> tuple[int, int]:
+        if planet_guide is None:
+            return brightest_binned_pixel(signal, timestamp_regions, y_offset=y_offset)
+        return _locate_planet(signal, y_offset, planet_guide, timestamp_regions)
 
     def process_one(k: int) -> None:
         if cancel_flag and cancel_flag():
@@ -466,7 +579,7 @@ def extract_sequence(
         else:
             det = arr_f
 
-        gy_p, gx_p = brightest_binned_pixel(det, timestamp_regions, y_offset=y_off)
+        gy_p, gx_p = locate(det, y_off)
         ly = gy_p - y_off
 
         # Fallback to full frame if planet drifted near y_band border
@@ -474,7 +587,7 @@ def extract_sequence(
             frame, ts = seq.read_frame(k)
             y_off = 0
             det = tracking_plane(frame).astype(np.float64)
-            gy_p, gx_p = brightest_binned_pixel(det, timestamp_regions)
+            gy_p, gx_p = locate(det, 0)
 
         if mode == "transit":
             cx_seed, cy_seed = _transit_center(det, gx_p, gy_p, crop_w, crop_h)
@@ -499,6 +612,15 @@ def extract_sequence(
         sm_crop = None
         if static_masks is not None and blocked_pixels is not None:
             sm_crop = ~blocked_pixels[y0 : y0 + crop_h, x0 : x0 + crop_w]
+        if planet_guide is not None:
+            py = gy_p - y_off
+            peak = float(det[py:py + 2, gx_p:gx_p + 2].mean())
+            intruder = _planet_intruder_mask(crop, peak) if peak > 0.0 else None
+            if intruder is not None:
+                sm_crop = ~intruder if sm_crop is None else sm_crop & ~intruder
+                if planet_masks is not None:
+                    planet_masks[k] = sm_crop
+        if static_masks is not None and sm_crop is not None:
             static_masks[k] = sm_crop
 
         lcx = cx_near - x0
@@ -684,6 +806,12 @@ def extract_sequence(
                     if included[k] and fluxes[k] < 0.20 * med_fl:
                         included[k] = False
                         exclude_reasons[k] = "无目标/过暗"
+
+    if planet_masks is not None and any(mask is not None for mask in planet_masks):
+        static_masks = np.ones((n_frames, crop_h, crop_w), dtype=bool)
+        for k, mask in enumerate(planet_masks):
+            if mask is not None:
+                static_masks[k] = mask
 
     # Normalize timestamps cleanly
     if seq.kind == "ser" and seq.ser_info is not None:

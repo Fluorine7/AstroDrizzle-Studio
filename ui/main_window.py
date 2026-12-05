@@ -711,6 +711,7 @@ class MainWindow(QMainWindow):
             self.btn_align, self.btn_auto_derot, self.btn_auto_kernel, self.btn_drizzle, self.btn_export,
         ):
             w.setEnabled(not busy)
+        self.cb_target_mode.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
         if not busy:
             self._update_button_states()
@@ -784,23 +785,12 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "读取失败", str(exc))
             return
 
-        self._stop_playback()
-        if self.dataset is not None:
-            self.dataset.close()
         if self.seq is not None:
             self.seq.close()
         self.seq = seq
         self._preview_raw_frame = arr0
-        self.dataset = None
-        self.align_res = None
-        self._lunar_sampling_cache = None
-        self._lunar_kernel_timer.stop()
-        self.drizzle_res = None
-        self._set_psf_badge(None)
         self._auto_wb = None
-        self._play_indices = []
-        self._current_frame_idx = 0
-        self._rebuild_play_list(keep_current=False)
+        self._clear_extraction()
 
         idx_native = self.cb_crop_size.findData(-2)
         if idx_native >= 0:
@@ -855,8 +845,27 @@ class MainWindow(QMainWindow):
         self._refresh_viewer(reset_view=True)
         self._update_button_states()
 
+    def _clear_extraction(self) -> None:
+        if self.dataset is not None:
+            self.dataset.close()
+        self.dataset = None
+        self.align_res = None
+        self.drizzle_res = None
+        self._lunar_sampling_cache = None
+        self._lunar_kernel_timer.stop()
+        self._set_psf_badge(None)
+        self._rebuild_play_list(keep_current=False)
+        self.quality_plot.set_data(None, None, None, self.sl_keep.value())
+        self.table_frames.setRowCount(0)
+        self.lbl_kernel_hint.setText("提示：完成第 2 步亚像素配准后将根据亚像素覆盖密度自动推荐。")
+        self._on_keep_changed()
+
     def _on_target_mode_changed(self) -> None:
         mode = self.cb_target_mode.currentData()
+        if self.dataset is not None and self.dataset.mode != mode:
+            self._clear_extraction()
+            self.cb_view_mode.setCurrentIndex(self.cb_view_mode.findData("single"))
+            self.lbl_status.setText("模式已切换，请扫描并提取帧")
         self.lunar_ap_box.setVisible(mode == "lunar")
         if mode == "transit":
             self.sl_keep.setValue(100)
@@ -876,6 +885,7 @@ class MainWindow(QMainWindow):
         self._on_keep_changed()
         if self._preview_raw_frame is not None and self.dataset is None:
             self._refresh_viewer(reset_view=True)
+        self._update_button_states()
 
     def _on_sensor_changed(self) -> None:
         is_color = self.cb_cam_mode.currentData() is True
