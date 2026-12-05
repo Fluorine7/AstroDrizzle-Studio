@@ -53,7 +53,7 @@ from core.drizzle import (
     recommend_lunar_drizzle_params,
     run_drizzle,
 )
-from core.extractor import ExtractedDataset, extract_sequence
+from core.extractor import ExtractedDataset, brightest_binned_pixel, extract_sequence, find_timestamp_regions
 from core.io_formats import (
     BAYER_PATTERNS,
     FrameSequence,
@@ -1596,12 +1596,11 @@ class MainWindow(QMainWindow):
             # A transit needs a sequence to distinguish the target from its background.
             h, w = raw.shape[:2]
             if mode == "planet" and (h > 320 or w > 320):
-                eh, ew = (h // 2) * 2, (w // 2) * 2
+                original = self._preview_raw_frame
+                sensor_plane = original[..., 1] if original.ndim == 3 else original
+                regions = find_timestamp_regions(sensor_plane, self.seq.raw_max)
                 tracking = raw[..., 1] if raw.ndim == 3 else raw
-                b2 = (tracking[0:eh:2, 0:ew:2] + tracking[0:eh:2, 1:ew:2]
-                      + tracking[1:eh:2, 0:ew:2] + tracking[1:eh:2, 1:ew:2])
-                by, bx = np.unravel_index(np.argmax(b2), b2.shape)
-                py, px = by * 2, bx * 2
+                py, px = brightest_binned_pixel(tracking, regions)
                 y0 = max(0, min(((h - 192) // 2) * 2, ((py - 96) // 2) * 2))
                 x0 = max(0, min(((w - 192) // 2) * 2, ((px - 96) // 2) * 2))
                 raw = raw[y0 : y0 + 192, x0 : x0 + 192]
@@ -1666,6 +1665,9 @@ class MainWindow(QMainWindow):
         if sf is None or self.dataset is None or self.align_res is None:
             return sf
         k = int(np.clip(self._current_frame_idx, 0, len(self.dataset.crops) - 1))
+        if self.dataset.static_masks is not None:
+            valid = self.dataset.static_masks[k]
+            sf = np.where(valid[..., None] if sf.ndim == 3 else valid, sf, 0.0)
         cx_l = float(self.align_res.shifts_xy[k, 0] - self.dataset.origins[k, 0])
         cy_l = float(self.align_res.shifts_xy[k, 1] - self.dataset.origins[k, 1])
         h, w = sf.shape[:2]

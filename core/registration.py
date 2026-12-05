@@ -1034,6 +1034,47 @@ def _align_compact_roi(
     return align_and_score(roi_ds, is_color, bayer_pattern, progress_cb=progress_cb, cancel_flag=cancel_flag)
 
 
+def _seed_transit_shifts(
+    dataset: ExtractedDataset, indices: np.ndarray, is_color: bool, bayer_pattern: str,
+    cancel_flag: Optional[Callable[[], bool]],
+) -> np.ndarray:
+    """Match centered silhouettes before the local Bayer refinement."""
+    shifts = dataset.centroids.copy()
+    if indices.size < 2:
+        return shifts
+    h, w = dataset.crop_h, dataset.crop_w
+    yy, xx = np.mgrid[:h, :w]
+    yy, xx = yy - h / 2, xx - w / 2
+
+    def centered(k: int) -> np.ndarray:
+        source = _extract_green_1x(dataset.crops[k], is_color, bayer_pattern)
+        bg = dataset.bg_vals[k, 1:3].mean() if is_color else dataset.bg_vals[k, 0]
+        source = source - np.float32(bg)
+        if dataset.static_masks is not None:
+            source[~dataset.static_masks[k]] = 0.0
+        floor = max(0.015 * dataset.raw_max, 0.06 * float(source.max()))
+        signal = np.sqrt(np.maximum(source - floor, 0.0))
+        cx, cy = dataset.centroids[k] - dataset.origins[k]
+        x, y = xx + cx, yy + cy
+        inside = (x >= 0) & (x <= w - 1) & (y >= 0) & (y <= h - 1)
+        return np.where(inside, _sample_bilinear_batch(signal, y, x), 0.0)
+
+    middle = indices[indices.size // 4 : indices.size - indices.size // 4]
+    ref_idx = int(middle[np.argmax(dataset.lap_norm[middle])])
+    reference = centered(ref_idx)
+    if not np.any(reference):
+        return shifts
+    for k in indices[indices != ref_idx]:
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+        moving = centered(int(k))
+        if np.any(moving):
+            dy, dx = _fft_shift_2d(reference, moving, upsample=12)
+            if math.hypot(dx, dy) <= min(h, w) / 3:
+                shifts[k] += (dx, dy)
+    return shifts
+
+
 def align_and_score(
     dataset: ExtractedDataset,
     is_color: bool,
@@ -1063,6 +1104,9 @@ def align_and_score(
             progress_cb(pct, msg)
 
     shifts_xy = dataset.centroids.copy()
+    if dataset.mode == "transit":
+        report(8, "凌过模式：匹配完整目标轮廓...")
+        shifts_xy = _seed_transit_shifts(dataset, inc_idx, is_color, bayer_pattern, cancel_flag)
     med_fl = max(float(np.median(dataset.fluxes[inc_idx])), 1.0)
     alphas = np.clip(dataset.fluxes / med_fl, 0.25, 3.0)
 
@@ -1086,8 +1130,11 @@ def align_and_score(
         use_idx = model_sub_early if it < 2 else model_sub_late
         pf = 0.85 if it < 2 else 0.72
         model = _quick_drizzle_model(dataset, shifts_xy, alphas, use_idx, is_color, bayer_pattern, out_size, pixfrac=pf)
+        shifts_xy, alphas, max_move = _refine_shifts_batch(
+            dataset, shifts_xy, alphas, model, is_color, bayer_pattern, out_size, inc_idx
+        )
 
-        # Re-center target in model canvas
+        # Re-center only after consuming this model in its original coordinate system.
         lum = model.mean(axis=-1)
         mc = lum > thresh_c
         if np.any(mc):
@@ -1098,9 +1145,6 @@ def align_and_score(
             shifts_xy[inc_idx, 0] += dx_rec
             shifts_xy[inc_idx, 1] += dy_rec
 
-        shifts_xy, alphas, max_move = _refine_shifts_batch(
-            dataset, shifts_xy, alphas, model, is_color, bayer_pattern, out_size, inc_idx
-        )
         med_al = max(float(np.median(alphas[inc_idx])), 1e-3)
         alphas /= med_al
         pct = 10 + int(65 * (it + 1) / n_passes)

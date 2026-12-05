@@ -152,6 +152,24 @@ def rotating_bayer_fixture(rate):
 
 
 class TestReconstruction(unittest.TestCase):
+    def test_transit_alignment_recovers_large_errors_in_the_extraction_center(self):
+        yy, xx = np.mgrid[:192, :192]
+        motion = np.array([[-17.4, 13.5], [0.0, 0.0], [25.6, -11.1], [8.7, 15.2]])
+        seed_error = np.array([[21.0, -19.0], [-13.0, 14.0], [-24.0, 14.0], [11.0, -18.0]])
+        images = []
+        for dx, dy in motion:
+            x, y = xx - 96 - dx, yy - 96 - dy
+            body = 0.72 * np.exp(-(x / 5)**2 - (y / 32)**2)
+            top = 0.42 * np.exp(-((x - 6) / 22)**2 - ((y + 33) / 5)**2)
+            middle = 0.54 * np.exp(-((x + 13) / 17)**2 - ((y - 5) / 6)**2)
+            bottom = 0.38 * np.exp(-((x - 13) / 15)**2 - ((y - 27) / 4)**2)
+            images.append((body + top + middle + bottom).astype(np.float32))
+        dataset = make_dataset(images, "transit")
+        dataset.centroids += motion + seed_error
+        alignment = align_and_score(dataset, False, "RGGB")
+        measured = alignment.shifts_xy - alignment.shifts_xy[1]
+        np.testing.assert_allclose(measured, motion, atol=0.5)
+
     def test_lunar_cfa_alignment_estimates_translation_and_magnification(self):
         dataset, scales, offsets = synthetic_chromatic_bayer()
         alignment = align_and_score(dataset, True, dataset.bayer_pattern)

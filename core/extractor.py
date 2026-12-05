@@ -8,7 +8,7 @@ import tempfile
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Callable, Optional, Tuple
+from typing import Callable, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -86,7 +86,7 @@ def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
     return out
 
 
-def _timestamp_regions(image: np.ndarray, raw_max: float) -> list[tuple[slice, slice]]:
+def find_timestamp_regions(image: np.ndarray, raw_max: float) -> list[tuple[slice, slice]]:
     """Locate opaque black timestamp strips with bright glyphs at a horizontal sensor edge."""
     h = image.shape[0]
     depth = min(96, h // 6)
@@ -117,6 +117,43 @@ def _timestamp_regions(image: np.ndarray, raw_max: float) -> list[tuple[slice, s
             rows = slice(h - height, h) if bottom else slice(0, height)
             regions.append((rows, slice(x0, x1)))
     return regions
+
+
+def brightest_binned_pixel(
+    image: np.ndarray, excluded: Sequence[tuple[slice, slice]] = (), *, y_offset: int = 0,
+) -> tuple[int, int]:
+    """Locate a Bayer-invariant peak in (y, x) sensor coordinates, ignoring overlay boxes."""
+    image = np.asarray(image, dtype=np.float64)
+    h, w = image.shape
+    eh, ew = (h // 2) * 2, (w // 2) * 2
+    binned = (
+        image[0:eh:2, 0:ew:2] + image[0:eh:2, 1:ew:2]
+        + image[1:eh:2, 0:ew:2] + image[1:eh:2, 1:ew:2]
+    )
+    for rows, cols in excluded:
+        top = max(0, rows.start - y_offset)
+        bottom = min(eh, rows.stop - y_offset)
+        if bottom > top:
+            binned[top // 2:(bottom + 1) // 2, cols.start // 2:(cols.stop + 1) // 2] = -np.inf
+    y, x = np.unravel_index(np.argmax(binned), binned.shape)
+    return y_offset + 2 * int(y), 2 * int(x)
+
+
+def _transit_center(signal: np.ndarray, x: int, y: int, crop_w: int, crop_h: int) -> tuple[float, float]:
+    """Get a coarse center from the moving silhouette surrounding its initial peak."""
+    rx, ry = min(256, crop_w), min(256, crop_h)
+    x0, x1 = max(0, x - rx), min(signal.shape[1], x + rx + 1)
+    y0, y1 = max(0, y - ry), min(signal.shape[0], y + ry + 1)
+    patch = signal[y0:y1, x0:x1]
+    # Compress the brighter features so a single saturated panel cannot set the center.
+    weights = np.sqrt(np.maximum(patch - 0.10 * float(patch.max()), 0.0))
+    total = float(weights.sum())
+    if total <= 0.0:
+        return float(x), float(y)
+    return (
+        float(weights.sum(axis=0) @ np.arange(x0, x1) / total),
+        float(weights.sum(axis=1) @ np.arange(y0, y1) / total),
+    )
 
 
 def _phase_corr_2d(ref: np.ndarray, mov: np.ndarray) -> Tuple[float, float]:
@@ -303,12 +340,13 @@ def extract_sequence(
         return frame[..., 1] if rgb_input else frame
 
     report(2, f"准备提取 {n_frames} 帧 ({w}×{h} -> {crop_w}×{crop_h})...")
+    arr0, _ = seq.read_frame(0)
 
     # Pre-scan for transit mode (temporal median) or planet mode (Y-band optimization)
     med_bg: Optional[np.ndarray] = None
-    static_dilated: Optional[np.ndarray] = None
+    blocked_pixels: Optional[np.ndarray] = None
     static_centers: list[Tuple[float, float]] = []
-    timestamp_regions: list[tuple[slice, slice]] = []
+    timestamp_regions = find_timestamp_regions(tracking_plane(arr0), raw_max) if mode == "planet" else []
     y_band: Optional[Tuple[int, int]] = None
 
     if mode == "transit":
@@ -319,13 +357,11 @@ def extract_sequence(
         for j, idx in enumerate(s_idx):
             if cancel_flag and cancel_flag():
                 raise InterruptedError("已取消")
-            arr, _ = seq.read_frame(int(idx))
+            arr = arr0 if idx == 0 else seq.read_frame(int(idx))[0]
             sample_stack[j] = tracking_plane(arr)
         med_bg = np.median(sample_stack, axis=0)
         del sample_stack
-        timestamp_regions = _timestamp_regions(med_bg, raw_max)
-        if timestamp_regions:
-            report(10, f"已识别 {len(timestamp_regions)} 处画面时间码，并排除叠字区域")
+        timestamp_regions = find_timestamp_regions(med_bg, raw_max)
         sky_med = float(np.median(med_bg))
         sky_mad = float(np.median(np.abs(med_bg - sky_med)))
         thresh_static = max(10.0 * sky_mad, 0.004 * raw_max)
@@ -333,15 +369,19 @@ def extract_sequence(
         for region in timestamp_regions:
             raw_static[region] = False
         if np.any(raw_static):
-            sy, sx = np.where(raw_static)
-            static_centers.append((float(np.mean(sx)), float(np.mean(sy))))
-            static_dilated = _dilate_mask(raw_static, radius=14)
-            report(12, f"检测到静态天体（例如背景行星）于 ({static_centers[0][0]:.1f}, {static_centers[0][1]:.1f})，已建立自动掩膜")
-        if timestamp_regions:
-            if static_dilated is None:
-                static_dilated = np.zeros((h, w), dtype=bool)
-            for region in timestamp_regions:
-                static_dilated[region] = True
+            # A single persistent hot pixel needs its own mask, but only spatially
+            # coherent sources warrant an expanded mask around the entire object.
+            padded = np.pad(raw_static, 1)
+            neighbors = np.zeros((h, w), dtype=np.uint8)
+            for dy in range(3):
+                for dx in range(3):
+                    neighbors += padded[dy:dy + h, dx:dx + w]
+            extended = raw_static & (neighbors >= 5)
+            blocked_pixels = raw_static | _dilate_mask(extended, radius=14)
+            if np.any(extended):
+                sy, sx = np.where(extended)
+                static_centers.append((float(np.mean(sx)), float(np.mean(sy))))
+                report(12, f"检测到静态天体（例如背景行星）于 ({static_centers[0][0]:.1f}, {static_centers[0][1]:.1f})，已建立自动掩膜")
     elif mode == "planet" and not is_native_full and seq.kind != "avi":
         # Planet mode: sample 15 frames to bound Y-band when sensor is tall and not extracting native full frame
         if h > crop_h * 2 + 120:
@@ -350,20 +390,23 @@ def extract_sequence(
             for idx in s_idx:
                 if cancel_flag and cancel_flag():
                     raise InterruptedError("已取消")
-                arr, _ = seq.read_frame(int(idx))
-                arr_f = arr.astype(np.float64)
-                b2 = arr_f[0:h_even:2, 0:w_even:2] + arr_f[0:h_even:2, 1:w_even:2] + arr_f[1:h_even:2, 0:w_even:2] + arr_f[1:h_even:2, 1:w_even:2]
-                by, _ = np.unravel_index(np.argmax(b2), b2.shape)
-                ys_s.append(by * 2)
+                arr = arr0 if idx == 0 else seq.read_frame(int(idx))[0]
+                py, _ = brightest_binned_pixel(tracking_plane(arr), timestamp_regions)
+                ys_s.append(py)
             margin = crop_h + 48
             yb0 = max(0, ((min(ys_s) - margin) // 2) * 2)
             yb1 = min(h, ((max(ys_s) + margin) // 2) * 2)
             if yb1 - yb0 < h - 40:
                 y_band = (yb0, yb1)
 
-    # Probe frame 0 dtype
-    arr0, _ = seq.read_frame(0)
+    if timestamp_regions:
+        report(13, f"已识别 {len(timestamp_regions)} 处画面时间码，并排除叠字区域")
+        if blocked_pixels is None:
+            blocked_pixels = np.zeros((h, w), dtype=bool)
+        for region in timestamp_regions:
+            blocked_pixels[region] = True
     crop_dtype = arr0.dtype
+    del arr0
 
     storage_shape = (n_frames, 3, crop_h, crop_w) if rgb_input else (n_frames, crop_h, crop_w)
     n_bytes = math.prod(storage_shape) * crop_dtype.itemsize
@@ -398,7 +441,7 @@ def extract_sequence(
     included = np.ones(n_frames, dtype=bool)
     exclude_reasons = [""] * n_frames
     bg_vals = np.empty((n_frames, 4 if is_color else 1), dtype=np.float64)
-    static_masks = np.ones((n_frames, crop_h, crop_w), dtype=bool) if static_dilated is not None else None
+    static_masks = np.ones((n_frames, crop_h, crop_w), dtype=bool) if blocked_pixels is not None else None
 
     def process_one(k: int) -> None:
         if cancel_flag and cancel_flag():
@@ -423,43 +466,26 @@ def extract_sequence(
         else:
             det = arr_f
 
-        # 2x2 binned peak detection (Bayer-invariant!)
-        eh = (bh // 2) * 2
-        ew = w_even
-        b2 = (
-            det[0:eh:2, 0:ew:2]
-            + det[0:eh:2, 1:ew:2]
-            + det[1:eh:2, 0:ew:2]
-            + det[1:eh:2, 1:ew:2]
-        )
-        for rows, cols in timestamp_regions:
-            b2[rows.start // 2 : (rows.stop + 1) // 2, cols.start // 2 : (cols.stop + 1) // 2] = -np.inf
-        by, bx = np.unravel_index(np.argmax(b2), b2.shape)
-        ly, lx = by * 2, bx * 2
-        gy_p = y_off + ly
-        gx_p = lx
+        gy_p, gx_p = brightest_binned_pixel(det, timestamp_regions, y_offset=y_off)
+        ly = gy_p - y_off
 
         # Fallback to full frame if planet drifted near y_band border
         if y_band is not None and (ly < half_crop_y + 12 or ly > bh - half_crop_y - 12):
             frame, ts = seq.read_frame(k)
             y_off = 0
-            bh = h
-            arr_f = tracking_plane(frame).astype(np.float64)
-            det = arr_f
-            b2 = (
-                det[0:h_even:2, 0:ew:2]
-                + det[0:h_even:2, 1:ew:2]
-                + det[1:h_even:2, 0:ew:2]
-                + det[1:h_even:2, 1:ew:2]
-            )
-            by, bx = np.unravel_index(np.argmax(b2), b2.shape)
-            gy_p, gx_p = by * 2, bx * 2
+            det = tracking_plane(frame).astype(np.float64)
+            gy_p, gx_p = brightest_binned_pixel(det, timestamp_regions)
 
+        if mode == "transit":
+            cx_seed, cy_seed = _transit_center(det, gx_p, gy_p, crop_w, crop_h)
+        else:
+            cx_seed, cy_seed = float(gx_p), float(gy_p)
+        cx_near, cy_near = int(round(cx_seed)), int(round(cy_seed))
         if is_native_full:
             x0, y0 = 0, 0
         else:
-            x0 = ((gx_p - half_crop_x) // 2) * 2
-            y0 = ((gy_p - half_crop_y) // 2) * 2
+            x0 = ((cx_near - half_crop_x) // 2) * 2
+            y0 = ((cy_near - half_crop_y) // 2) * 2
             x0 = max(0, min(((w_even - crop_w) // 2) * 2, x0))
             y0 = max(0, min(((h_even - crop_h) // 2) * 2, y0))
             x0 = (x0 // 2) * 2
@@ -471,12 +497,12 @@ def extract_sequence(
 
         det_crop = det[y0 - y_off : y0 - y_off + crop_h, x0 : x0 + crop_w]
         sm_crop = None
-        if static_masks is not None and static_dilated is not None:
-            sm_crop = ~static_dilated[y0 : y0 + crop_h, x0 : x0 + crop_w]
+        if static_masks is not None and blocked_pixels is not None:
+            sm_crop = ~blocked_pixels[y0 : y0 + crop_h, x0 : x0 + crop_w]
             static_masks[k] = sm_crop
 
-        lcx = gx_p - x0
-        lcy = gy_p - y0
+        lcx = cx_near - x0
+        lcy = cy_near - y0
 
         sr, sn, ln, bg = _compute_sharpness_and_bg(
             crop, lcy, lcx, is_color, bayer_pattern, sm_crop, raw_max, mode=mode
@@ -493,6 +519,8 @@ def extract_sequence(
             sig_patch = det_crop
         else:
             sig_patch = crop.astype(np.float64) - mean_bg
+            if sm_crop is not None:
+                sig_patch[~sm_crop] = 0.0
 
         # Centroid and flux in 64x64 box around peak
         cy0, cy1 = max(0, lcy - 32), min(crop_h, lcy + 32)
@@ -504,7 +532,9 @@ def extract_sequence(
         pk = float(p_box.max())
         fluxes[k] = fl
         peaks[k] = pk
-        if fl > 0.0:
+        if mode == "transit":
+            centroids[k] = (cx_seed, cy_seed)
+        elif fl > 0.0:
             yy, xx = np.mgrid[cy0:cy1, cx0:cx1]
             centroids[k, 0] = x0 + float((w_box * xx).sum() / fl)
             centroids[k, 1] = y0 + float((w_box * yy).sum() / fl)
