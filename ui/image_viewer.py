@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Optional, Tuple
 
 import numpy as np
@@ -131,6 +132,9 @@ class _CanvasWidget(QWidget):
         if self._pixmap is None:
             return
         delta = event.angleDelta().y()
+        if delta == 0:
+            event.ignore()
+            return
         factor = 1.18 if delta > 0 else 1.0 / 1.18
         old_z = self._zoom
         new_z = max(0.1, min(20.0, old_z * factor))
@@ -163,8 +167,8 @@ class _CanvasWidget(QWidget):
             ph = self._pixmap.height() * self._zoom
             x0 = self.width() / 2.0 + self._pan.x() - pw / 2.0
             y0 = self.height() / 2.0 + self._pan.y() - ph / 2.0
-            ix = int((pos.x() - x0) / self._zoom)
-            iy = int((pos.y() - y0) / self._zoom)
+            ix = math.floor((pos.x() - x0) / self._zoom)
+            iy = math.floor((pos.y() - y0) / self._zoom)
             if 0 <= ix < self._pixmap.width() and 0 <= iy < self._pixmap.height():
                 val_str = ""
                 if self._raw_float is not None and iy < self._raw_float.shape[0] and ix < self._raw_float.shape[1]:

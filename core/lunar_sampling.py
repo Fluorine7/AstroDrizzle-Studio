@@ -58,6 +58,7 @@ def lunar_sampling_key(
     epoch_offset_deg: float,
 ) -> tuple:
     """Identify the inputs that affect the shared AP selection and projection geometry."""
+    is_color = is_color and dataset.rgb_crops is None
     included = dataset.included.tobytes()
     eligible = np.intersect1d(eligible_indices, np.flatnonzero(dataset.included)).tobytes()
     fraction = 1.0 if keep_frac is None else float(np.clip(keep_frac, 0.01, 1.0))
@@ -143,6 +144,7 @@ def build_lunar_sampling_plan(
     cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> LunarSamplingPlan:
     """Pick the actual per-AP frames once for both projection and kernel estimation."""
+    is_color = is_color and dataset.rgb_crops is None
     lunar = alignment.lunar_ap
     if lunar is None:
         raise ValueError("需要月面 AP 配准结果")

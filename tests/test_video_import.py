@@ -3,6 +3,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -101,6 +102,38 @@ class TestAviImport(unittest.TestCase):
                     finally:
                         sequence.close()
 
+    def test_native_bayer_avi_preserves_pixel_depth_and_samples(self):
+        import av
+
+        pattern = np.arange(24 * 32).reshape(24, 32) * 83
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "bayer.avi"
+            path.touch()
+            for bits, byte_order in ((8, ""), (16, "le"), (16, "be")):
+                with self.subTest(bits=bits, byte_order=byte_order):
+                    samples = pattern.astype({"": "u1", "le": "<u2", "be": ">u2"}[byte_order])
+                    frame = av.VideoFrame(32, 24, f"bayer_rggb{bits}{byte_order}")
+                    plane = frame.planes[0]
+                    data = np.zeros((24, plane.line_size), dtype=np.uint8)
+                    data[:, :32 * samples.itemsize] = samples.view(np.uint8)
+                    plane.update(data.tobytes())
+                    stream = SimpleNamespace(average_rate=30, base_rate=30, frames=1)
+                    container = SimpleNamespace(
+                        format=SimpleNamespace(name="avi"),
+                        streams=SimpleNamespace(video=[stream]),
+                        decode=lambda _: iter([frame]),
+                        close=lambda: None,
+                    )
+                    with patch.object(av, "open", return_value=container):
+                        sequence = FrameSequence(str(path))
+                        try:
+                            self.assertEqual(sequence.bitpix, bits)
+                            self.assertEqual(sequence.raw_max, 2**bits - 1)
+                            self.assertEqual(sequence.detected_bayer, "RGGB")
+                            np.testing.assert_array_equal(sequence.read_frame(0)[0], samples)
+                        finally:
+                            sequence.close()
+
     def test_rgb_avi_reconstruction_preserves_three_distinct_channels(self):
         y, x = np.mgrid[:64, :64] - 32
         texture = np.rint(58 * np.exp(-((x - 2)**2 + (y + 1)**2) / 70) + 10 * np.exp(-((x + 12)**2 + y**2) / 10))
@@ -117,7 +150,7 @@ class TestAviImport(unittest.TestCase):
                         np.testing.assert_array_equal(dataset.rgb_crops[0], np.moveaxis(frame, -1, 0))
                         self.assertTrue(np.shares_memory(dataset.crops, dataset.rgb_crops))
                         np.testing.assert_allclose(dataset.timestamps_sec, np.arange(5) / 24)
-                        alignment = align_and_score(dataset, False, "RGGB")
+                        alignment = align_and_score(dataset, True, "RGGB")
                         result = run_drizzle(dataset, alignment, np.arange(5), False, "RGGB",
                                              scale=1.0, out_size=64, kernel="square", param=1.0,
                                              use_flux_norm=False)

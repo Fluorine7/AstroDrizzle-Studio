@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import glob
 import math
 import os
 import struct
 import warnings
+from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -19,6 +20,7 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 BAYER_PATTERNS = ("GBRG", "RGGB", "GRBG", "BGGR")
 FITS_EXPORT_CREATOR = "AstroDrizzle Studio"
+_FITS_DTYPES = {8: np.dtype("u1"), 16: np.dtype(">i2"), 32: np.dtype(">i4"), -32: np.dtype(">f4")}
 
 # Top-left 2x2 mapping in TOP-DOWN image coordinates (y%2, x%2) -> channel index (0=R, 1=G, 2=B)
 _BAYER_MAP = {
@@ -139,17 +141,38 @@ def parse_fits_header(fp) -> Tuple[Dict[str, str], int]:
 
 
 def parse_date_obs_seconds(date_str: Optional[str]) -> Optional[float]:
-    """Parse ISO DATE-OBS string to seconds-of-day (handles midnight rollover later)."""
+    """Parse a FITS DATE-OBS date and time into UTC seconds."""
     if not date_str:
         return None
-    try:
-        if "T" in date_str:
-            t_part = date_str.split("T", 1)[1]
-            h, m, s = t_part.split(":")
-            return int(h) * 3600.0 + int(m) * 60.0 + float(s)
-    except Exception:
+    date_str = date_str.strip()
+    if "T" not in date_str and "t" not in date_str and " " not in date_str:
         return None
-    return None
+    try:
+        instant = datetime.fromisoformat(date_str[:-1] + "+00:00" if date_str.endswith(("Z", "z")) else date_str)
+        if instant.tzinfo is None:
+            instant = instant.replace(tzinfo=timezone.utc)
+        return instant.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _fits_float(value: str) -> float:
+    return float(value.upper().replace("D", "E"))
+
+
+def _fits_layout(header: Dict[str, str]) -> Tuple[int, int, int, float, float]:
+    if int(header.get("NAXIS", 2)) != 2:
+        raise ValueError("仅支持未 Debayer 的二维原始 FITS 帧 (NAXIS=2)")
+    width, height, bitpix = (int(header[key]) for key in ("NAXIS1", "NAXIS2", "BITPIX"))
+    if width <= 0 or height <= 0:
+        raise ValueError("FITS 像素尺寸必须为正数")
+    if bitpix not in _FITS_DTYPES:
+        raise ValueError(f"不支持 FITS BITPIX={bitpix}")
+    bzero = _fits_float(header.get("BZERO", "0"))
+    bscale = _fits_float(header.get("BSCALE", "1"))
+    if not math.isfinite(bzero) or not math.isfinite(bscale) or bscale == 0:
+        raise ValueError("FITS 像素标度无效")
+    return width, height, bitpix, bzero, bscale
 
 
 def read_fits_frame_topdown(path: str, y_band_td: Optional[Tuple[int, int]] = None) -> Tuple[Dict[str, str], np.ndarray]:
@@ -159,27 +182,10 @@ def read_fits_frame_topdown(path: str, y_band_td: Optional[Tuple[int, int]] = No
     """
     with open(path, "rb") as f:
         header, data_offset = parse_fits_header(f)
-        if int(header.get("NAXIS", 2)) != 2:
-            raise ValueError("仅支持未 Debayer 的二维原始 FITS 帧 (NAXIS=2)")
-        w = int(header["NAXIS1"])
-        h = int(header["NAXIS2"])
-        bitpix = int(header["BITPIX"])
-        bzero = float(header.get("BZERO", 0.0))
-        bscale = float(header.get("BSCALE", 1.0))
+        w, h, bitpix, bzero, bscale = _fits_layout(header)
         roworder = header.get("ROWORDER", "BOTTOM-UP").upper()
         is_bottom_up = roworder != "TOP-DOWN"
-
-        if bitpix == 8:
-            dt = np.dtype(np.uint8)
-        elif bitpix == 16:
-            dt = np.dtype(">i2")
-        elif bitpix == -32:
-            dt = np.dtype(">f4")
-        elif bitpix == 32:
-            dt = np.dtype(">i4")
-        else:
-            raise ValueError(f"Unsupported FITS BITPIX={bitpix} in {path}")
-
+        dt = _FITS_DTYPES[bitpix]
         bpp = dt.itemsize
         if y_band_td is None:
             raw = f.read(w * h * bpp)
@@ -280,51 +286,12 @@ class FrameSequence:
         self.is_bottom_up_fits: bool = False
         self.detected_bayer: Optional[str] = None
         self.frame_names: List[str] = []
+        self.skipped_fits: List[Tuple[str, str]] = []
         self._timestamps_cache: Optional[np.ndarray] = None
 
         if os.path.isdir(source_path):
             self.kind = "fits_dir"
-            pats = ("*.fit", "*.fits", "*.FIT", "*.FITS")
-            found: List[str] = []
-            for p in pats:
-                found.extend(glob.glob(os.path.join(source_path, p)))
-            dedup = {os.path.normcase(os.path.abspath(p)): p for p in found}
-            raw_fits: List[str] = []
-            prefixed_fits: List[str] = []
-            hdr = None
-            for path in sorted(dedup.values()):
-                with open(path, "rb") as f:
-                    header, _ = parse_fits_header(f)
-                if header.get("SWCREATE") == FITS_EXPORT_CREATOR:
-                    continue
-                if os.path.basename(path).startswith("AstroDrizzle_"):
-                    prefixed_fits.append(path)
-                    if hdr is None:
-                        hdr = header
-                else:
-                    if not raw_fits:
-                        hdr = header
-                    raw_fits.append(path)
-            self.files = raw_fits or prefixed_fits
-            if hdr is None:
-                raise NoFitsFramesError(f"文件夹中未找到原始 .fit / .fits 帧: {source_path}")
-            self.frame_names = [os.path.basename(p) for p in self.files]
-
-            if int(hdr.get("NAXIS", 2)) != 2:
-                raise ValueError("仅支持未 Debayer 的二维原始 FITS 帧 (NAXIS=2)")
-            self.width = int(hdr["NAXIS1"])
-            self.height = int(hdr["NAXIS2"])
-            self.bitpix = int(hdr["BITPIX"])
-            self.is_bottom_up_fits = hdr.get("ROWORDER", "BOTTOM-UP").upper() != "TOP-DOWN"
-            bayer_kw = hdr.get("BAYERPAT", "").upper()
-            if bayer_kw in BAYER_PATTERNS:
-                self.detected_bayer = bayer_kw
-            if self.bitpix == 8:
-                self.raw_max = float(hdr.get("DATAMAX", 255.0))
-            elif self.bitpix == 16:
-                self.raw_max = float(hdr.get("DATAMAX", 65535.0))
-            else:
-                self.raw_max = 1.0
+            self._load_fits_directory()
 
         elif os.path.isfile(source_path) and source_path.lower().endswith(".ser"):
             self.kind = "ser"
@@ -350,6 +317,69 @@ class FrameSequence:
         else:
             raise ValueError(f"不支持的输入源: {source_path}")
 
+    def _load_fits_directory(self) -> None:
+        with os.scandir(self.source_path) as entries:
+            paths = sorted(e.path for e in entries if e.name.lower().endswith((".fit", ".fits", ".fts")) and e.is_file())
+        candidates = []
+        for path in paths:
+            try:
+                with open(path, "rb") as fd:
+                    header, offset = parse_fits_header(fd)
+                    if header.get("SWCREATE") == FITS_EXPORT_CREATOR:
+                        continue
+                    layout = _fits_layout(header)
+                    width, height, bitpix, _, _ = layout
+                    if os.fstat(fd.fileno()).st_size < offset + width * height * _FITS_DTYPES[bitpix].itemsize:
+                        raise ValueError("FITS 像素数据不完整")
+                sequence_fields = {key: header[key] for key in ("ROWORDER", "BAYERPAT", "DATAMAX") if key in header}
+                candidates.append((path, sequence_fields, layout))
+            except (OSError, ValueError, KeyError) as exc:
+                self.skipped_fits.append((path, str(exc)))
+        if not candidates:
+            message = f"文件夹中未找到可用的原始 FITS 帧: {self.source_path}"
+            if self.skipped_fits:
+                path, reason = self.skipped_fits[0]
+                message += f"\n{os.path.basename(path)}: {reason}"
+            raise NoFitsFramesError(message)
+
+        # Older exports may have only the filename prefix, without SWCREATE.
+        raw = [item for item in candidates if not os.path.basename(item[0]).startswith("AstroDrizzle_")]
+        candidates = raw or candidates
+        layout = Counter(item[2] for item in candidates).most_common(1)[0][0]
+        self.width, self.height, self.bitpix, _, _ = layout
+        matching = [(p, h) for p, h, key in candidates if key == layout]
+        self.skipped_fits.extend((p, "尺寸、位深或像素标度与主要序列不同") for p, _, key in candidates if key != layout)
+
+        bayers = [header.get("BAYERPAT", "").upper() for _, header in matching]
+        bayer_counts = Counter(pattern for pattern in bayers if pattern in BAYER_PATTERNS)
+        if bayer_counts:
+            self.detected_bayer = bayer_counts.most_common(1)[0][0]
+        headers = []
+        for (path, header), pattern in zip(matching, bayers):
+            if pattern in BAYER_PATTERNS and pattern != self.detected_bayer:
+                self.skipped_fits.append((path, "拜耳阵型与主要序列不同"))
+                continue
+            self.files.append(path)
+            headers.append(header)
+        self.frame_names = [os.path.basename(p) for p in self.files]
+        self.is_bottom_up_fits = headers[0].get("ROWORDER", "BOTTOM-UP").upper() != "TOP-DOWN"
+
+        declared_maxima = []
+        for header in headers:
+            try:
+                value = _fits_float(header.get("DATAMAX", "0"))
+            except ValueError:
+                continue
+            if math.isfinite(value) and value > 0:
+                declared_maxima.append(value)
+        if declared_maxima:
+            self.raw_max = max(declared_maxima)
+        elif self.bitpix in (8, 16):
+            self.raw_max = float((1 << self.bitpix) - 1)
+        else:
+            _, sample = read_fits_frame_topdown(self.files[0])
+            self.raw_max = max(1.0, float(np.max(sample, where=np.isfinite(sample), initial=0)))
+
     def __len__(self) -> int:
         return len(self.frame_names)
 
@@ -360,7 +390,13 @@ class FrameSequence:
     def read_frame(self, idx: int, y_band_td: Optional[Tuple[int, int]] = None) -> Tuple[np.ndarray, Optional[float]]:
         """Read frame `idx` in TOP-DOWN coordinates, returning (array, timestamp_sec_or_None)."""
         if self.kind == "fits_dir":
-            hdr, arr = read_fits_frame_topdown(self.files[idx], y_band_td=y_band_td)
+            path = self.files[idx]
+            try:
+                hdr, arr = read_fits_frame_topdown(path, y_band_td=y_band_td)
+                if (int(hdr["NAXIS1"]), int(hdr["NAXIS2"]), int(hdr["BITPIX"])) != (self.width, self.height, self.bitpix):
+                    raise ValueError("帧的尺寸或位深已改变")
+            except (OSError, ValueError, KeyError) as exc:
+                raise ValueError(f"读取 FITS 帧失败 {os.path.basename(path)}\n{exc}") from exc
             ts = parse_date_obs_seconds(hdr.get("DATE-OBS"))
             return arr, ts
         if self.avi_reader is not None:
@@ -403,22 +439,31 @@ class FrameSequence:
         return self._timestamps_cache
 
 
+def _fits_header_text(text: str) -> str:
+    return "".join(c if " " <= c <= "~" else c.encode("unicode_escape").decode("ascii") for c in text)
+
+
 def _format_fits_card(key: str, value, comment: str = "") -> bytes:
+    if not (1 <= len(key) <= 8 and key.isascii() and key.isprintable()):
+        raise ValueError(f"FITS 关键字无效: {key!r}")
     key_str = f"{key:<8s}"
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         val_str = f"{'T' if value else 'F':>20s}"
-    elif isinstance(value, int):
-        val_str = f"{value:>20d}"
-    elif isinstance(value, float):
-        val_str = f"{value:>20.10G}"
+    elif isinstance(value, (int, np.integer)):
+        val_str = f"{int(value):>20d}"
+    elif isinstance(value, (float, np.floating)):
+        val_str = f"{float(value):>20.10G}"
     elif isinstance(value, str):
-        s = f"'{value}'"
+        escaped = _fits_header_text(value).replace("'", "''")
+        if len(escaped) > 68:
+            raise ValueError(f"FITS 关键字 {key} 的文本超过单张卡片可用长度")
+        s = f"'{escaped}'"
         val_str = f"{s:<20s}"
     else:
         raise TypeError(f"Unsupported FITS value type: {type(value)}")
     card = f"{key_str}= {val_str}"
     if comment:
-        card += f" / {comment}"
+        card += f" / {_fits_header_text(comment)}"
     return card[:80].ljust(80).encode("ascii")
 
 
@@ -563,15 +608,22 @@ def apply_display_stretch(
     else:
         x_stat = x
 
+    finite_stat = np.isfinite(x_stat)
+    if not np.all(finite_stat):
+        x_stat = x_stat[finite_stat]
+    x[~np.isfinite(x)] = 0.0
+
     if stretch_mode == "none":
         x = np.clip(x, 0.0, 1.0)
     elif stretch_mode == "extreme":
         # Extreme stretch to inspect faint moons / sky seams
-        vmax = max(float(np.percentile(x_stat, 99.98)) * 0.025, 1e-5)
+        peak = float(np.percentile(x_stat, 99.98)) if x_stat.size else 0.0
+        vmax = max(peak * 0.025, 1e-5)
         x = np.clip(x / np.float32(vmax), 0.0, 1.0)
         x = np.power(x, np.float32(0.65))
     else:
-        vmax = max(float(np.percentile(x_stat, 99.99)), 1e-6)
+        peak = float(np.percentile(x_stat, 99.99)) if x_stat.size else 0.0
+        vmax = max(peak, 1e-6)
         x = np.clip(x / np.float32(vmax), 0.0, 1.0)
         if stretch_mode == "gamma":
             x = np.power(x, np.float32(gamma))

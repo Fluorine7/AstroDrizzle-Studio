@@ -488,10 +488,13 @@ def recommend_keep_pct(
     Recommend an optimal stacking keep percentage coupling the quality curve and
     predicted Drizzle kernel tightness (so low keep% won't silently force an overly wide sigma).
     """
+    is_color = is_color and dataset.rgb_crops is None
     kernel = preferred_kernel if preferred_kernel in ("gaussian", "square") else "gaussian"
     p_lbl = "σ" if kernel == "gaussian" else "pixfrac"
     default_param = 0.45 if kernel == "gaussian" else 0.90
     valid_idx = np.flatnonzero(dataset.included)
+    if not align_res.covers_frames(valid_idx):
+        raise ValueError("有恢复的帧尚未配准，请重新配准")
     n_valid = int(valid_idx.size)
     if n_valid == 0:
         return KeepRecommendation(50, 0, default_param, "无有效帧，使用默认 50%")
@@ -1516,6 +1519,24 @@ def _splat_rotated_2d(
     return used
 
 
+def _weight_map_stats(den: np.ndarray) -> Dict[str, dict]:
+    height, width = den.shape[1:]
+    margin_y = min(max(4, height // 8), (height - 1) // 2)
+    margin_x = min(max(4, width // 8), (width - 1) // 2)
+    interior = den[:, margin_y:height - margin_y, margin_x:width - margin_x]
+    names = ("R", "G", "B") if len(den) == 3 else ("Mono",)
+    stats = {}
+    for name, weights in zip(names, interior):
+        mean = float(weights.mean())
+        stats[name] = {
+            "min": float(weights.min()),
+            "mean": mean,
+            "cv": float(weights.std() / max(mean, 1e-9)),
+            "zeros": int(np.count_nonzero(weights <= 1e-12)),
+        }
+    return stats
+
+
 def _run_lunar_multi_ap_drizzle(
     dataset: ExtractedDataset,
     align_res: AlignmentResult,
@@ -1679,19 +1700,7 @@ def _run_lunar_multi_ap_drizzle(
     num[~nz] = 0.0
     num /= np.float32(max(dataset.raw_max, 1e-6))
 
-    my = max(4, out_h // 8)
-    mx = max(4, out_w // 8)
-    c_den = den[:, my : out_h - my, mx : out_w - mx]
-    ch_names = ("R", "G", "B") if color_output else ("Mono",)
-    stats: Dict[str, dict] = {}
-    for c, cname in enumerate(ch_names):
-        w_c = c_den[c]
-        stats[cname] = {
-            "min": float(w_c.min()),
-            "mean": float(w_c.mean()),
-            "cv": float(w_c.std() / max(float(w_c.mean()), 1e-9)),
-            "zeros": int(np.sum(w_c <= 1e-12)),
-        }
+    stats = _weight_map_stats(den)
 
     img_out = np.ascontiguousarray(num[0]) if not color_output else np.ascontiguousarray(np.transpose(num, (1, 2, 0)))
     den_out = np.ascontiguousarray(den[0]) if not color_output else np.ascontiguousarray(np.transpose(den, (1, 2, 0)))
@@ -1854,6 +1863,8 @@ def run_drizzle(
     idx_arr = np.asarray(selected_indices, dtype=np.int32)
     if idx_arr.size == 0:
         raise ValueError("未选中任何帧进行 Drizzle 重建")
+    if not align_res.covers_frames(idx_arr):
+        raise ValueError("有恢复的帧尚未配准，请重新配准")
 
     def report(pct: int, msg: str) -> None:
         if progress_cb is not None:
@@ -1863,6 +1874,8 @@ def run_drizzle(
         out_h, out_w = int(out_hw[0]), int(out_hw[1])
     else:
         out_h, out_w = int(out_size), int(out_size)
+    if min(out_h, out_w) <= 0:
+        raise ValueError("输出画幅的宽度和高度必须为正数")
 
     if align_res.lunar_ap is not None:
         if lunar_plan is None:
@@ -2040,20 +2053,7 @@ def run_drizzle(
         if _blend_transit_detail(roi, detail_num, detail_den, scale, max(dataset.raw_max, 1e-6)):
             detail_frames = len(projected_detail)
 
-    # Weight statistics in central 75% region (avoiding outermost shift boundary)
-    my = max(4, out_h // 8)
-    mx = max(4, out_w // 8)
-    c_den = den[:, my : out_h - my, mx : out_w - mx]
-    ch_names = ("R", "G", "B") if color_output else ("Mono",)
-    stats: Dict[str, dict] = {}
-    for c, cname in enumerate(ch_names):
-        w_c = c_den[c]
-        stats[cname] = {
-            "min": float(w_c.min()),
-            "mean": float(w_c.mean()),
-            "cv": float(w_c.std() / max(float(w_c.mean()), 1e-9)),
-            "zeros": int(np.sum(w_c <= 1e-12)),
-        }
+    stats = _weight_map_stats(den)
 
     if not color_output:
         img_out = np.ascontiguousarray(num[0])

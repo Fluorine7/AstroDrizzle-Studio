@@ -2,14 +2,16 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image
-from PyQt6.QtCore import QEventLoop, QThread, QTimer
-from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PyQt6.QtCore import QEventLoop, QPoint, QPointF, Qt, QThread, QTimer
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QAbstractItemView, QApplication, QFileDialog, QMessageBox
 
-from core.derotation import estimate_field_rotation
+from core.derotation import DerotationEstimate, estimate_field_rotation
 from core.drizzle import (
     KernelRecommendation, _blend_transit_detail, _measure_empirical_fwhm, recommend_drizzle_params,
     recommend_keep_pct, recommend_lunar_drizzle_params, run_drizzle,
@@ -427,6 +429,32 @@ class TestReconstruction(unittest.TestCase):
         alignment = align_and_score(dataset, False, "RGGB")
         estimate = estimate_field_rotation(dataset, alignment, False, "RGGB")
         self.assertAlmostEqual(estimate.rate_deg_per_min, 3.0, delta=0.12)
+
+    def test_lunar_rotation_falls_back_to_inner_texture_when_overlap_is_small(self):
+        y, x = np.mgrid[:256, :256] - 128
+        valid_early = np.hypot(x, y) < 8
+        early = np.where(valid_early, np.exp(-((x - 4)**2 + (y - 2)**2) / 6)
+                         + 0.65 * np.exp(-((x + 4)**2 + (y + 1)**2) / 7), 0)
+        late = early + 0.60 * np.exp(-((x - 25)**2 + (y - 9)**2) / 20)
+        dataset = make_dataset(np.zeros((20, 64, 64)), "lunar", np.linspace(0, 60, 20))
+        alignment = fixed_alignment(dataset, single_ap(20))
+        with patch("core.derotation._lunar_rotation_stack",
+                   side_effect=[(early, valid_early), (late, np.ones_like(valid_early))]):
+            estimate = estimate_field_rotation(dataset, alignment, False, "RGGB")
+        self.assertTrue(estimate.usable, estimate.method)
+        self.assertAlmostEqual(estimate.rate_deg_per_min, 0.0, delta=0.05)
+
+    def test_lunar_failed_local_match_keeps_its_global_alignment(self):
+        rng = np.random.default_rng(24)
+        y, x = np.mgrid[:64, :64]
+        terrain = 120 + 30 * np.sin(x / 2) + 15 * np.cos(y / 3) + 12 * rng.normal(size=(64, 64))
+        dataset = make_dataset([terrain, np.roll(terrain, 2, axis=1), np.zeros_like(terrain)], "lunar")
+        dataset.lap_norm = np.array([10.0, 8.0, 0.0])
+        alignment = align_and_score(dataset, False, "RGGB", ap_size=32)
+        ap = alignment.lunar_ap
+        self.assertTrue(np.any(ap.has_texture & ap.ap_valid[:, 2]))
+        self.assertGreater(np.abs(ap.ap_shifts[:, :2]).max(), 1e-5)
+        np.testing.assert_array_equal(ap.ap_shifts[:, 2], 0)
 
     def test_stationary_lunar_mosaic_covers_sensor_edges(self):
         y, x = np.mgrid[:128, :160]
@@ -946,6 +974,168 @@ class TestReconstructionWindow(unittest.TestCase):
             with self.assertRaises(NoFitsFramesError):
                 FrameSequence(str(source))
 
+    def test_failed_export_preserves_existing_file_and_cleans_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dataset = make_dataset(np.full((2, 32, 32), 0.25, dtype=np.float32))
+            dataset.source_path = directory
+            self.window.dataset = dataset
+            self.window.drizzle_res = rebuild(dataset, fixed_alignment(dataset))
+
+            def partial_write(path, *args, **kwargs):
+                Path(path).write_bytes(b"partial file")
+                raise OSError("write failed")
+
+            for ext, fmt, writer in (
+                (".fit", EXPORT_FILTERS[0], "write_fits_float32"),
+                (".tif", EXPORT_FILTERS[1], "write_tiff_uint16"),
+                (".png", EXPORT_FILTERS[2], "save_preview_png"),
+            ):
+                with self.subTest(ext=ext):
+                    path = Path(directory) / f"existing{ext}"
+                    path.write_bytes(b"original result")
+                    self.warning.reset_mock()
+                    with (
+                        patch.object(QFileDialog, "getSaveFileName", return_value=(str(path), fmt)),
+                        patch(f"ui.main_window.{writer}", side_effect=partial_write),
+                    ):
+                        self.window._on_export()
+                    self.warning.assert_called_once()
+                    self.assertIn("write failed", self.warning.call_args.args[-1])
+                    self.assertEqual(path.read_bytes(), b"original result")
+                    self.assertFalse(list(Path(directory).glob(".astrodrizzle-*")))
+
+    def test_sensor_changes_invalidate_extraction_and_alignment(self):
+        window = self.window
+        for is_color, combo_name, value in ((False, "cb_cam_mode", True), (True, "cb_bayer", "BGGR")):
+            with self.subTest(is_color=is_color):
+                window.cb_cam_mode.setCurrentIndex(window.cb_cam_mode.findData(is_color))
+                window.cb_bayer.setCurrentIndex(window.cb_bayer.findData("RGGB"))
+                dataset = make_dataset(np.full((2, 32, 32), 0.25, dtype=np.float32))
+                dataset.is_color = is_color
+                dataset.bg_vals = np.zeros((2, 4 if is_color else 1))
+                window.dataset = dataset
+                window.align_res = fixed_alignment(dataset)
+                window.drizzle_res = rebuild(dataset, window.align_res)
+
+                combo = getattr(window, combo_name)
+                combo.setCurrentIndex(combo.findData(value))
+                self.assertIsNone(window.dataset)
+                self.assertIsNone(window.align_res)
+                self.assertIsNone(window.drizzle_res)
+                self.assertFalse(window.btn_align.isEnabled())
+                self.assertFalse(window.btn_export.isEnabled())
+
+    def test_restoring_an_unaligned_frame_requires_new_alignment(self):
+        y, x = np.mgrid[:32, :32]
+        frame = 0.02 + 0.6 * np.exp(-((x - 15)**2 + (y - 16)**2) / 18)
+        dataset = make_dataset([frame, frame, frame])
+        dataset.included[2] = False
+        alignment = align_and_score(dataset, False, "RGGB")
+        self.window.cb_cam_mode.setCurrentIndex(self.window.cb_cam_mode.findData(False))
+        self.window.dataset, self.window.align_res = dataset, alignment
+        self.window.drizzle_res = rebuild(dataset, alignment, [0, 1])
+        self.window._on_restore_all_frames()
+        self.assertIsNone(self.window.align_res)
+        self.assertIsNone(self.window.drizzle_res)
+        self.assertIs(self.window.dataset, dataset)
+        self.assertFalse(self.window.btn_drizzle.isEnabled())
+        with self.assertRaisesRegex(ValueError, "尚未配准"):
+            rebuild(dataset, alignment)
+        with self.assertRaisesRegex(ValueError, "尚未配准"):
+            estimate_field_rotation(dataset, alignment, False, "RGGB")
+
+    def test_cancel_after_worker_finishes_discards_result_and_pending_recommendation(self):
+        window = self.window
+        window.cb_target_mode.setCurrentIndex(window.cb_target_mode.findData("lunar"))
+        window.dataset, window.align_res = two_ap_phase_fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pending.mmap"
+            pending = make_dataset(np.zeros((2, 16, 16), dtype=np.float32))
+            pending.crops = np.memmap(path, dtype=np.float32, mode="w+", shape=pending.crops.shape)
+            pending._memmap_path = str(path)
+            self.addCleanup(pending.close)
+            publish = Mock()
+            window._start_worker(lambda **_: pending, publish, "测试", discard_result=ExtractedDataset.close)
+            worker = window._active_worker
+            self.assertFalse(window.cb_cam_mode.isEnabled())
+            self.assertFalse(window.cb_bayer.isEnabled())
+            self.assertTrue(worker.wait(2000))
+            window._schedule_lunar_kernel()
+            self.assertTrue(window._lunar_kernel_timer.isActive())
+
+            window._on_cancel_worker()
+            window._schedule_lunar_kernel()
+            self.finish_workers()
+            self.assertFalse(window._lunar_kernel_timer.isActive())
+            self.assertFalse(path.exists())
+            publish.assert_not_called()
+
+    def test_frame_table_x_toggles_selected_frame_and_busy_status_click_does_nothing(self):
+        window = self.window
+        window.cb_cam_mode.setCurrentIndex(window.cb_cam_mode.findData(False))
+        window.dataset = make_dataset(np.full((3, 32, 32), 0.25, dtype=np.float32))
+        window._populate_frame_table()
+        window._rebuild_play_list(keep_current=False)
+        window.tabs.setCurrentWidget(window.table_frames)
+        window.show()
+        window.activateWindow()
+        window.table_frames.setCurrentCell(1, 0)
+        window.table_frames.setFocus()
+        self.app.processEvents()
+        self.assertEqual(window.table_frames.editTriggers(), QAbstractItemView.EditTrigger.NoEditTriggers)
+        QTest.keyClick(window.table_frames, Qt.Key.Key_X)
+        self.assertFalse(window.dataset.included[1])
+        self.assertEqual(window.table_frames.item(1, 0).text(), "2")
+
+        frame_before = window._current_frame_idx
+        window._start_worker(lambda **_: None, lambda _: None, "测试")
+        window._on_table_clicked(2, 4)
+        self.assertEqual(window._current_frame_idx, frame_before)
+        self.assertTrue(window.dataset.included[2])
+        self.finish_workers()
+
+    def test_disabling_derotation_discards_a_late_rate_estimate(self):
+        window = self.window
+        window.cb_derot_mode.setCurrentIndex(window.cb_derot_mode.findData("auto"))
+        window.dataset = make_dataset(np.full((2, 32, 32), 0.25, dtype=np.float32))
+        window.align_res = fixed_alignment(window.dataset)
+        estimate = DerotationEstimate(0.75, 0.75, 60.0, 1.0, "fixture")
+        with patch.object(window, "_auto_derot_task", return_value=estimate):
+            window.run_auto_derot()
+            self.assertTrue(window._active_worker.wait(2000))
+            window.cb_derot_mode.setCurrentIndex(window.cb_derot_mode.findData("off"))
+            self.finish_workers()
+        self.assertEqual(window.sp_derot_rate.value(), 0.0)
+
+    def test_comparison_preview_keeps_fractional_scales(self):
+        frame = np.zeros((32, 32), dtype=np.float32)
+        frame[11:21, 11:21] = 1
+        for scale in (1.5, 2.0, 2.5):
+            with self.subTest(scale=scale):
+                size = int(frame.shape[0] * scale)
+                result = self.window._scale_comparison_frame(frame, scale, (size, size))
+                self.assertEqual(int(np.count_nonzero(result[size // 2])), int(10 * scale))
+                self.assertEqual(int(np.count_nonzero(result[:, size // 2])), int(10 * scale))
+        np.testing.assert_array_equal(self.window._scale_comparison_frame(frame, 2.0, (64, 64)),
+                                      frame.repeat(2, axis=0).repeat(2, axis=1))
+
+    def test_horizontal_scrolling_and_outside_pixel_readout(self):
+        canvas = self.window.viewer.canvas
+        frame = np.full((20, 20), 0.25, dtype=np.float32)
+        canvas.resize(100, 100)
+        canvas.set_image(np.full((20, 20), 64, dtype=np.uint8), frame)
+        canvas.set_zoom(1.0)
+        event = SimpleNamespace(angleDelta=lambda: QPoint(120, 0), position=lambda: QPointF(50, 50), ignore=Mock())
+        canvas.wheelEvent(event)
+        self.assertEqual(canvas._zoom, 1.0)
+        event.ignore.assert_called_once()
+        canvas.cursor_moved_cb = Mock()
+        for x, y in ((39.5, 40.5), (40.5, 39.5)):
+            canvas.mouseMoveEvent(SimpleNamespace(position=lambda: QPointF(x, y)))
+            canvas.cursor_moved_cb.assert_called_with(-1, -1, "")
+        canvas.mouseMoveEvent(SimpleNamespace(position=lambda: QPointF(40.5, 40.5)))
+        canvas.cursor_moved_cb.assert_called_with(0, 0, "val=0.2500")
+
     def test_auto_keep_uses_the_selected_square_kernel_after_alignment(self):
         self.window.cb_target_mode.setCurrentIndex(self.window.cb_target_mode.findData("transit"))
         self.window.cb_cam_mode.setCurrentIndex(self.window.cb_cam_mode.findData(True))
@@ -963,6 +1153,8 @@ class TestReconstructionWindow(unittest.TestCase):
         self.assertEqual(self.window.cb_kernel.currentData(), "square")
         self.assertEqual(len(self.window._get_selected_indices()), 14)
         self.assertAlmostEqual(self.window.sp_param.value(), 0.80)
+        self.window.btn_auto_kernel.click()
+        self.assertEqual(self.window.cb_kernel.currentData(), "square")
 
     def test_lunar_keep_and_kernel_preparation_run_off_the_gui_thread(self):
         self.window.cb_target_mode.setCurrentIndex(self.window.cb_target_mode.findData("lunar"))

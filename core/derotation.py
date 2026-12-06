@@ -114,7 +114,10 @@ def estimate_field_rotation(
     Measure actual Alt-Az field rotation directly from early vs late sub-stacks.
     Returns DerotationEstimate with rate_deg_per_min matching core/drizzle.py sign convention.
     """
+    is_color = is_color and dataset.rgb_crops is None
     inc_idx = np.where(dataset.included)[0]
+    if not align_res.covers_frames(inc_idx):
+        raise ValueError("有恢复的帧尚未配准，请重新配准")
     if inc_idx.size < 16:
         return DerotationEstimate(0.0, 0.0, 0.0, 1.0, "帧数不足，跳过场旋测算", usable=False)
 
@@ -164,10 +167,9 @@ def estimate_field_rotation(
     yy, xx = np.mgrid[0:out_sz, 0:out_sz]
     rr = np.hypot(xx - cx, yy - cy)
     peak_v = max(float(le.max()), float(ll.max()), 1e-6)
-    mask = (rr >= 8.0) & (rr <= out_sz * 0.46) & ((le > 0.004 * peak_v) | (ll > 0.004 * peak_v))
+    mask = valid_e & (rr >= 8.0) & (rr <= out_sz * 0.46) & ((le > 0.004 * peak_v) | (ll > 0.004 * peak_v))
     if np.sum(mask) < 30:
-        mask = (rr >= 4.0) & ((le > 0.01 * peak_v) | (ll > 0.01 * peak_v))
-    mask &= valid_e
+        mask = valid_e & (rr >= 4.0) & ((le > 0.01 * peak_v) | (ll > 0.01 * peak_v))
 
     le_s = np.sqrt(np.maximum(le, 0.0))
     ll_s = np.sqrt(np.maximum(ll, 0.0))
@@ -182,11 +184,11 @@ def estimate_field_rotation(
         c, s = math.cos(rad), math.sin(rad)
         yr = cy + s * x_points + c * y_points + dy
         xr = cx + c * x_points - s * y_points + dx
-        late_values = _sample_bilinear(ll_s, yr, xr)
         if is_lunar:
-            common = _sample_bilinear(valid_l, yr, xr) > 0.999
-            return early_values[common], late_values[common], yr[common], xr[common]
-        return early_values, late_values, yr, xr
+            inside = (yr >= 0) & (yr <= ll_s.shape[0] - 1) & (xr >= 0) & (xr <= ll_s.shape[1] - 1)
+            common = inside & (_sample_bilinear(valid_l, yr, xr) > 0.999)
+            return early_values[common], _sample_bilinear(ll_s, yr[common], xr[common]), yr[common], xr[common]
+        return early_values, _sample_bilinear(ll_s, yr, xr), yr, xr
 
     def angle_score(ang: float, dx: float = 0.0, dy: float = 0.0) -> float:
         a, b, _, _ = samples(ang, dx, dy)

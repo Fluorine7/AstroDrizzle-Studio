@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import warnings
 from typing import Optional, Tuple
 
 import numpy as np
 from PyQt6.QtCore import QStandardPaths, Qt, QTimer
+from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -109,6 +111,7 @@ class MainWindow(QMainWindow):
         self._auto_wb: Optional[Tuple[float, float, float]] = None
         self._play_indices: list[int] = []
         self._current_frame_idx: int = 0
+        self._derot_mode_revision = 0
         self._play_timer = QTimer(self)
         self._play_timer.timeout.connect(self._on_play_tick)
         self._lunar_sampling_cache: Optional[tuple[tuple, LunarSamplingPlan, LunarKernelCache]] = None
@@ -431,7 +434,8 @@ class MainWindow(QMainWindow):
         self.btn_auto_kernel = QPushButton("自动推荐")
         self.btn_auto_kernel.setEnabled(False)
         self.btn_auto_kernel.setFixedWidth(74)
-        self.btn_auto_kernel.clicked.connect(lambda: self._apply_auto_kernel_recommendation(pick_kernel=True, log_it=True))
+        self.btn_auto_kernel.setToolTip("为当前水滴核推荐宽度")
+        self.btn_auto_kernel.clicked.connect(lambda: self._apply_auto_kernel_recommendation(log_it=True))
 
         param_row = QHBoxLayout()
         param_row.setContentsMargins(0, 0, 0, 0)
@@ -630,7 +634,11 @@ class MainWindow(QMainWindow):
         self.table_frames.setHorizontalHeaderLabels(["#", "文件名 / 帧号", "总通量", "锐度评分", "状态"])
         self.table_frames.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.table_frames.setAlternatingRowColors(True)
+        self.table_frames.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table_frames.cellClicked.connect(self._on_table_clicked)
+        self._table_toggle_shortcut = QShortcut(QKeySequence("X"), self.table_frames)
+        self._table_toggle_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._table_toggle_shortcut.activated.connect(lambda: self._on_table_clicked(self.table_frames.currentRow(), 4))
         self.tabs.addTab(self.table_frames, "帧列表与剔除")
 
         self.txt_log = QPlainTextEdit()
@@ -724,6 +732,8 @@ class MainWindow(QMainWindow):
         if worker is not None:
             worker.request_cancel()
             worker.wait()
+            worker.discard_result()
+            worker.deleteLater()
         if self.seq is not None:
             self.seq.close()
         if self.dataset is not None:
@@ -744,6 +754,8 @@ class MainWindow(QMainWindow):
         ):
             w.setEnabled(not busy)
         self.cb_target_mode.setEnabled(not busy)
+        self.cb_cam_mode.setEnabled(not busy and not (self.seq is not None and self.seq.is_rgb))
+        self.cb_bayer.setEnabled(not busy and self.cb_cam_mode.currentData() is True)
         self.btn_cancel.setEnabled(busy)
         if not busy:
             self._update_button_states()
@@ -794,6 +806,8 @@ class MainWindow(QMainWindow):
             self.load_source(path)
 
     def load_source(self, path: str) -> None:
+        if self._active_worker is not None:
+            return
         seq = None
         try:
             seq = FrameSequence(path)
@@ -838,6 +852,10 @@ class MainWindow(QMainWindow):
                 bayer_hint = " | 单通道；原始 Bayer 视频可手动选择阵列"
         self.lbl_source.setText(f"{os.path.basename(path)} ({kind_str}, {len(seq)} 帧, {seq.width}×{seq.height}, {seq.bitpix}-bit{bayer_hint})")
         self._log(f"已加载 {kind_str}: {path} ({len(seq)} 帧, {seq.width}×{seq.height}, {seq.bitpix}-bit)")
+        if seq.skipped_fits:
+            self._log(f"已跳过 {len(seq.skipped_fits)} 个不兼容或损坏的 FITS 文件")
+            for bad_path, reason in seq.skipped_fits[:12]:
+                self._log(f"{os.path.basename(bad_path)} · {reason}")
 
         rgb_index = self.cb_cam_mode.findData("rgb")
         if seq.is_rgb:
@@ -878,20 +896,26 @@ class MainWindow(QMainWindow):
         self._refresh_viewer(reset_view=True)
         self._update_button_states()
 
+    def _clear_alignment(self) -> None:
+        self.align_res = None
+        self.drizzle_res = None
+        self._auto_wb = None
+        self._lunar_sampling_cache = None
+        self._lunar_kernel_timer.stop()
+        self._set_psf_badge(None)
+        self.lbl_keep_hint.setText("提示：完成配准后将综合质量曲线与核大小推荐保留比例。")
+        self.lbl_kernel_hint.setText("提示：完成第 2 步亚像素配准后将根据亚像素覆盖密度自动推荐。")
+        if self.cb_derot_mode.currentData() == "auto":
+            self.sp_derot_rate.setValue(0.0)
+
     def _clear_extraction(self) -> None:
         if self.dataset is not None:
             self.dataset.close()
         self.dataset = None
-        self.align_res = None
-        self.drizzle_res = None
-        self._lunar_sampling_cache = None
-        self._lunar_kernel_timer.stop()
-        self._set_psf_badge(None)
+        self._clear_alignment()
         self._rebuild_play_list(keep_current=False)
         self.quality_plot.set_data(None, None, None, self.sl_keep.value())
         self.table_frames.setRowCount(0)
-        self.lbl_keep_hint.setText("提示：完成配准后将综合质量曲线与核大小推荐保留比例。")
-        self.lbl_kernel_hint.setText("提示：完成第 2 步亚像素配准后将根据亚像素覆盖密度自动推荐。")
         self._on_keep_changed()
 
     def _on_target_mode_changed(self) -> None:
@@ -924,10 +948,20 @@ class MainWindow(QMainWindow):
         self._update_button_states()
 
     def _on_sensor_changed(self) -> None:
+        if self._active_worker is not None:
+            return
         is_color = self.cb_cam_mode.currentData() is True
         self.cb_bayer.setEnabled(is_color)
         self.chk_rgb_align.setEnabled(is_color)
         self._update_transit_chroma_control()
+        if self.dataset is not None and (
+            self.dataset.is_color != is_color or
+            (is_color and self.dataset.bayer_pattern != self.cb_bayer.currentData())
+        ):
+            self._clear_extraction()
+            self.cb_view_mode.setCurrentIndex(self.cb_view_mode.findData("single"))
+            self.lbl_status.setText("相机类型或拜耳阵型已切换，请重新提取帧")
+            self._update_button_states()
         self._refresh_viewer()
 
     def _update_transit_chroma_control(self) -> None:
@@ -944,7 +978,7 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_param_name.setText("水滴 pixfrac:")
         if self.align_res is not None and self.chk_auto_kernel.isChecked():
-            self._apply_auto_kernel_recommendation(pick_kernel=False)
+            self._apply_auto_kernel_recommendation()
         else:
             if kern == "gaussian":
                 self.sp_param.setValue(0.45 if mode == "transit" else 0.35)
@@ -956,19 +990,21 @@ class MainWindow(QMainWindow):
             if self.align_res.lunar_ap is not None:
                 self._schedule_lunar_kernel()
             else:
-                self._apply_auto_kernel_recommendation(pick_kernel=False)
+                self._apply_auto_kernel_recommendation()
 
     def _schedule_lunar_kernel(self, *_args) -> None:
-        if self.align_res is not None and self.align_res.lunar_ap is not None and self.chk_auto_kernel.isChecked():
+        worker = self._active_worker
+        if (self.align_res is not None and self.align_res.lunar_ap is not None and self.chk_auto_kernel.isChecked()
+                and (worker is None or not worker.is_cancelled())):
             self._lunar_kernel_timer.start()
 
     def _refresh_lunar_kernel(self) -> None:
         if self.align_res is not None and self.align_res.lunar_ap is not None and self.chk_auto_kernel.isChecked():
-            self._apply_auto_kernel_recommendation(pick_kernel=False)
+            self._apply_auto_kernel_recommendation()
 
     def _refresh_compact_kernel(self, *_args) -> None:
         if self.align_res is not None and self.align_res.lunar_ap is None and self.chk_auto_kernel.isChecked():
-            self._apply_auto_kernel_recommendation(pick_kernel=False)
+            self._apply_auto_kernel_recommendation()
 
     def _derotation_settings(self) -> tuple[float, float]:
         rate = 0.0 if self.cb_derot_mode.currentData() == "off" else float(self.sp_derot_rate.value())
@@ -1009,28 +1045,26 @@ class MainWindow(QMainWindow):
         args, kwargs = self._lunar_sampling_inputs()
         return plan.key == lunar_sampling_key(*args, **kwargs) and out_hw == self._resolve_out_hw(plan.scale)
 
-    def _apply_auto_kernel_recommendation(self, pick_kernel: bool = True, log_it: bool = False) -> None:
+    def _apply_auto_kernel_recommendation(self, log_it: bool = False) -> None:
         if self.dataset is None or self.align_res is None:
             return
         self._lunar_kernel_timer.stop()
         is_color = self.cb_cam_mode.currentData() is True
         scale = float(self.cb_scale.currentData())
-        selected_kernel = self.cb_kernel.currentData()
-        pref = None if pick_kernel else selected_kernel
+        kernel = self.cb_kernel.currentData()
         if self.align_res.lunar_ap is not None:
             if self._active_worker is not None:
                 self._schedule_lunar_kernel()
                 return
             args, options = self._lunar_sampling_inputs()
             plan, recommendations = self._cached_lunar_sampling(lunar_sampling_key(*args, **options))
-            kernel = pref or "gaussian"
             out_hw = self._resolve_out_hw(scale)
             request = (kernel, out_hw)
             rec = recommendations.get(request)
             if rec is None:
                 def on_ready(output):
                     ready_plan, ready_rec = output
-                    if self._lunar_kernel_is_current(ready_plan, out_hw, selected_kernel):
+                    if self._lunar_kernel_is_current(ready_plan, out_hw, kernel):
                         recommendations[request] = ready_rec
                         self._lunar_sampling_cache = (ready_plan.key, ready_plan, recommendations)
                         if log_it or self.chk_auto_kernel.isChecked():
@@ -1050,7 +1084,7 @@ class MainWindow(QMainWindow):
                 and self._derotation_settings() == (0.0, 0.0)
             )
             rec = recommend_drizzle_params(
-                self.align_res.shifts_xy, sel_idx, is_color, scale, pref,
+                self.align_res.shifts_xy, sel_idx, is_color, scale, kernel,
                 prefer_transit_sharpness=prefer_transit_sharpness,
                 quality_scores=self.align_res.quality_score if self.chk_q_weight.isChecked() else None,
             )
@@ -1090,7 +1124,7 @@ class MainWindow(QMainWindow):
                 self.lbl_keep_hint.setText(rec.reason)
                 self._log(rec.reason)
             if self.chk_auto_kernel.isChecked():
-                self._apply_auto_kernel_recommendation(pick_kernel=False, log_it=True)
+                self._apply_auto_kernel_recommendation(log_it=True)
 
         self._start_worker(recommend_keep_pct, on_ready, "正在推荐保留比例…", dataset, alignment, **options)
 
@@ -1110,6 +1144,7 @@ class MainWindow(QMainWindow):
             self._log(rec.reason)
 
     def _on_derot_mode_changed(self) -> None:
+        self._derot_mode_revision += 1
         dm = self.cb_derot_mode.currentData()
         self.derot_detail_box.setVisible(dm != "off")
         self.formula_box.setVisible(dm == "formula")
@@ -1122,45 +1157,54 @@ class MainWindow(QMainWindow):
         self.sp_derot_rate.setValue(rate)
         self._log(f"按经纬仪公式计算场旋速率: {rate:+.4f} °/min (纬度={self.sp_lat.value()}°, 高度={self.sp_alt.value()}°, 方位={self.sp_az.value()}°)")
 
-    def _start_worker(self, fn, on_done, status_msg: str, *args, **kwargs) -> None:
+    def _start_worker(self, fn, on_done, status_msg: str, *args, discard_result=None, **kwargs) -> None:
         if self._active_worker is not None:
             return
         self._set_busy(True, status_msg)
         self.prog_bar.setValue(0)
-        w = PipelineWorker(fn, *args, **kwargs)
+        w = PipelineWorker(fn, *args, discard_result=discard_result, **kwargs)
         w.progress.connect(self._on_worker_progress)
-        w.succeeded.connect(lambda res: self._on_worker_done(res, on_done), Qt.ConnectionType.QueuedConnection)
-        w.failed.connect(self._on_worker_failed)
+        w.succeeded.connect(lambda: self._on_worker_done(w, on_done), Qt.ConnectionType.QueuedConnection)
+        w.failed.connect(lambda err: self._on_worker_failed(w, err), Qt.ConnectionType.QueuedConnection)
         self._active_worker = w
         w.start()
 
     def _on_worker_progress(self, pct: int, msg: str) -> None:
-        if self._active_worker is None:
+        if self._active_worker is None or self._active_worker.is_cancelled():
             return
         self.prog_bar.setValue(pct)
         self.lbl_status.setText(msg)
 
-    def _on_worker_done(self, res, cb) -> None:
-        if self._active_worker is None:
+    def _on_worker_done(self, worker: PipelineWorker, cb) -> None:
+        if self._active_worker is not worker:
             return
-        self._active_worker.wait()
+        worker.wait()
+        if worker.is_cancelled():
+            self._on_worker_failed(worker, "操作已取消")
+            return
+        result = worker.take_result()
         self._active_worker = None
+        worker.deleteLater()
         self.prog_bar.setValue(100)
         self._set_busy(False, "完成")
-        cb(res)
+        cb(result)
 
-    def _on_worker_failed(self, err: str) -> None:
-        if self._active_worker is None:
+    def _on_worker_failed(self, worker: PipelineWorker, err: str) -> None:
+        if self._active_worker is not worker:
             return
-        self._active_worker.wait()
+        worker.wait()
+        worker.discard_result()
         self._active_worker = None
+        worker.deleteLater()
+        self._lunar_kernel_timer.stop()
         self._set_busy(False, "已停止 / 出错")
         self._log(f"[错误] {err}")
         if "操作已取消" not in err:
             QMessageBox.warning(self, "处理出错", err.splitlines()[0])
 
     def _on_cancel_worker(self) -> None:
-        if self._active_worker is not None and self._active_worker.isRunning():
+        if self._active_worker is not None:
+            self._lunar_kernel_timer.stop()
             self._active_worker.request_cancel()
             self.lbl_status.setText("正在取消...")
 
@@ -1210,6 +1254,7 @@ class MainWindow(QMainWindow):
             is_color=is_color,
             bayer_pattern=pat,
             crop_size=cs,
+            discard_result=ExtractedDataset.close,
         )
 
     def _after_extract(self, ds: ExtractedDataset) -> None:
@@ -1218,11 +1263,7 @@ class MainWindow(QMainWindow):
         self.dataset = ds
         if self.seq is not None:
             self.seq.close()
-        self.align_res = None
-        self._lunar_sampling_cache = None
-        self._lunar_kernel_timer.stop()
-        self.drizzle_res = None
-        self._set_psf_badge(None)
+        self._clear_alignment()
         n_total = len(ds.crops)
         n_inc = int(ds.included.sum())
         self._log(f"提取完成: 共 {n_total} 帧，自动保留有效帧 {n_inc} 帧 (画幅 {ds.crop_w}×{ds.crop_h})")
@@ -1299,17 +1340,27 @@ class MainWindow(QMainWindow):
         if self.chk_auto_keep.isChecked():
             self._apply_auto_keep_recommendation(automatic=True)
         elif self.chk_auto_kernel.isChecked():
-            self._apply_auto_kernel_recommendation(pick_kernel=False, log_it=True)
+            self._apply_auto_kernel_recommendation(log_it=True)
 
     # ---- Step 3: Auto Derot ----
     def run_auto_derot(self, *, after_alignment: bool = False) -> None:
         if self.dataset is None or self.align_res is None:
             return
+        revision = self._derot_mode_revision
+        current_rate = self.sp_derot_rate.value()
         is_color = self.cb_cam_mode.currentData() is True
         pat = self.cb_bayer.currentData()
+
+        def on_ready(est: DerotationEstimate) -> None:
+            if (self._derot_mode_revision == revision and self.sp_derot_rate.value() == current_rate
+                    and self.cb_derot_mode.currentData() != "off"):
+                self._after_auto_derot(est)
+            if after_alignment:
+                self._recommend_after_alignment()
+
         self._start_worker(
             self._auto_derot_task,
-            lambda est: self._after_auto_derot(est, after_alignment=after_alignment),
+            on_ready,
             "正在测算经纬仪场旋速率...",
             self.dataset,
             self.align_res,
@@ -1321,7 +1372,7 @@ class MainWindow(QMainWindow):
     def _auto_derot_task(ds, ar, is_color, pat, progress_cb=None, cancel_flag=None):
         return estimate_field_rotation(ds, ar, is_color, pat, progress_cb=progress_cb, cancel_flag=cancel_flag)
 
-    def _after_auto_derot(self, est: DerotationEstimate, *, after_alignment: bool = False) -> None:
+    def _after_auto_derot(self, est: DerotationEstimate) -> None:
         if not est.usable:
             if self.cb_derot_mode.currentData() == "auto":
                 self.sp_derot_rate.setValue(0.0)
@@ -1329,8 +1380,6 @@ class MainWindow(QMainWindow):
         else:
             self.sp_derot_rate.setValue(est.rate_deg_per_min)
             self._log(f"{est.method}: {est.rate_deg_per_min:+.3f} °/min (总时长 {est.duration_sec:.1f}s, 全程 {est.total_deg:+.3f}°, 相关系数={est.correlation:.4f})")
-        if after_alignment:
-            self._recommend_after_alignment()
 
     # ---- Step 4: Drizzle ----
     def _get_selected_indices(self) -> np.ndarray:
@@ -1476,7 +1525,7 @@ class MainWindow(QMainWindow):
             if self.align_res.lunar_ap is not None:
                 self._schedule_lunar_kernel()
             else:
-                self._apply_auto_kernel_recommendation(pick_kernel=False)
+                self._apply_auto_kernel_recommendation()
 
     # ---- Playback & Blink Bar ----
     def _stop_playback(self) -> None:
@@ -1627,20 +1676,21 @@ class MainWindow(QMainWindow):
         cur = bool(self.dataset.included[idx])
         self.dataset.included[idx] = not cur
         self.dataset.exclude_reasons[idx] = "" if not cur else "手动剔除"
-        self._rebuild_play_list(keep_current=True)
-        self._on_keep_changed()
-        self._update_button_states()
-        q = self.align_res.quality_score if self.align_res is not None else self.dataset.lap_norm
-        self.quality_plot.set_data(q, self.dataset.fluxes, self.dataset.included, self.sl_keep.value())
-        self._populate_frame_table()
-        if self.cb_view_mode.currentData() in ("single", "aligned_single", "compare"):
-            self._refresh_viewer()
+        self._after_frame_selection_changed()
 
     def _on_restore_all_frames(self) -> None:
         if self.dataset is None or self._active_worker is not None:
             return
         self.dataset.included[:] = True
         self.dataset.exclude_reasons = [""] * len(self.dataset.crops)
+        self._after_frame_selection_changed()
+
+    def _after_frame_selection_changed(self) -> None:
+        assert self.dataset is not None
+        if self.align_res is not None and not self.align_res.covers_frames(np.flatnonzero(self.dataset.included)):
+            self._clear_alignment()
+            self.cb_view_mode.setCurrentIndex(self.cb_view_mode.findData("single"))
+            self.lbl_status.setText("已恢复尚未配准的帧，请重新配准")
         self._rebuild_play_list(keep_current=True)
         self._on_keep_changed()
         self._update_button_states()
@@ -1680,6 +1730,8 @@ class MainWindow(QMainWindow):
         self.table_frames.setUpdatesEnabled(True)
 
     def _on_table_clicked(self, row: int, col: int) -> None:
+        if row < 0 or (col == 4 and self._active_worker is not None):
+            return
         it = self.table_frames.item(row, 0)
         if it is None or self.dataset is None:
             return
@@ -1711,10 +1763,10 @@ class MainWindow(QMainWindow):
                 rgb = np.moveaxis(self.dataset.rgb_crops[k], 0, -1).astype(np.float32)
                 if self.dataset.rgb_bg_vals is not None:
                     rgb -= self.dataset.rgb_bg_vals[k]
-                return np.maximum(rgb, 0.0) / max(self.dataset.raw_max, 1.0)
+                return np.maximum(rgb, 0.0) / self.dataset.raw_max
             raw = self.dataset.crops[k].astype(np.float64)
             bg = float(np.mean(self.dataset.bg_vals[k]))
-            raw = np.maximum(raw - bg, 0.0) / max(self.dataset.raw_max, 1.0)
+            raw = np.maximum(raw - bg, 0.0) / self.dataset.raw_max
             if is_color and raw.ndim == 2:
                 return quick_debayer(raw, pat)
             return raw
@@ -1724,7 +1776,7 @@ class MainWindow(QMainWindow):
             if mode != "lunar":
                 background = np.median(raw, axis=(0, 1))
                 raw = np.maximum(raw - background, 0.0)
-            raw = raw / max(self.seq.raw_max, 1.0)
+            raw = raw / self.seq.raw_max
             # A transit needs a sequence to distinguish the target from its background.
             h, w = raw.shape[:2]
             if mode == "planet" and (h > 320 or w > 320):
@@ -1807,6 +1859,17 @@ class MainWindow(QMainWindow):
         dy = h / 2.0 - cy_l
         return self._shift_preview_subpixel(sf, dx, dy)
 
+    @staticmethod
+    def _scale_comparison_frame(frame: np.ndarray, scale: float, out_hw: tuple[int, int]) -> np.ndarray:
+        height, width = frame.shape[:2]
+        out_h, out_w = out_hw
+        y = np.floor((np.arange(out_h) + 0.5 - out_h / 2) / scale + height / 2).astype(np.intp)
+        x = np.floor((np.arange(out_w) + 0.5 - out_w / 2) / scale + width / 2).astype(np.intp)
+        inside = ((y >= 0) & (y < height))[:, None] & ((x >= 0) & (x < width))[None, :]
+        result = frame[y.clip(0, height - 1)[:, None], x.clip(0, width - 1)[None, :]]
+        result[~inside] = 0
+        return result
+
     def _refresh_viewer(self, *args, reset_view: bool = False) -> None:
         view_mode = self.cb_view_mode.currentData()
         stretch = self.cb_stretch.currentData()
@@ -1831,27 +1894,9 @@ class MainWindow(QMainWindow):
         elif view_mode == "compare" and self.drizzle_res is not None:
             sf = self._get_aligned_single_frame_0to1() if self.align_res is not None else self._get_single_frame_0to1()
             if sf is not None:
-                # Upsample single frame nearest-neighbor to match drizzle out_h x out_w
-                sc = int(round(self.drizzle_res.scale))
-                sf_up = np.repeat(np.repeat(sf, max(1, sc), axis=0), max(1, sc), axis=1)
                 oh = self.drizzle_res.out_h or self.drizzle_res.out_size
                 ow = self.drizzle_res.out_w or self.drizzle_res.out_size
-                if sf_up.shape[0] > oh:
-                    d0 = (sf_up.shape[0] - oh) // 2
-                    sf_up = sf_up[d0 : d0 + oh, :]
-                elif sf_up.shape[0] < oh:
-                    pa = (oh - sf_up.shape[0]) // 2
-                    pb = oh - sf_up.shape[0] - pa
-                    pw = ((pa, pb), (0, 0), (0, 0)) if sf_up.ndim == 3 else ((pa, pb), (0, 0))
-                    sf_up = np.pad(sf_up, pw)
-                if sf_up.shape[1] > ow:
-                    d0 = (sf_up.shape[1] - ow) // 2
-                    sf_up = sf_up[:, d0 : d0 + ow]
-                elif sf_up.shape[1] < ow:
-                    pa = (ow - sf_up.shape[1]) // 2
-                    pb = ow - sf_up.shape[1] - pa
-                    pw = ((0, 0), (pa, pb), (0, 0)) if sf_up.ndim == 3 else ((0, 0), (pa, pb))
-                    sf_up = np.pad(sf_up, pw)
+                sf_up = self._scale_comparison_frame(sf, self.drizzle_res.scale, (oh, ow))
                 u8_s = apply_display_stretch(sf_up, self.drizzle_res.is_color, stretch_mode=stretch, wb_rgb=wb)
                 u8_d = apply_display_stretch(self.drizzle_res.image_0to1, self.drizzle_res.is_color, stretch_mode=stretch, wb_rgb=wb)
                 if u8_s.ndim == 2:
@@ -1903,8 +1948,6 @@ class MainWindow(QMainWindow):
             )
             if ans != QMessageBox.StandardButton.Yes:
                 return
-        self._last_export_dir = os.path.dirname(final_path)
-
         cards = [
             ("SWCREATE", FITS_EXPORT_CREATOR, "Drizzle + Alt-Az Derotation"),
             ("NFRAMES", int(res.used_frames), "Number of stacked frames"),
@@ -1919,13 +1962,25 @@ class MainWindow(QMainWindow):
         if res.transit_detail_frames:
             cards.append(("DRZDET", int(res.transit_detail_frames), "Frames used for luminance detail fusion"))
 
-        if fmt == "fits":
-            write_fits_float32(final_path, res.image_0to1, res.is_color, cards)
-        elif fmt == "tiff":
-            write_tiff_uint16(final_path, res.image_0to1, res.is_color)
-        else:
-            wb = self._auto_wb if (self.chk_wb.isChecked() and res.is_color) else None
-            save_preview_png(final_path, res.image_0to1, res.is_color, stretch_mode=self.cb_stretch.currentData(), wb_rgb=wb)
+        directory = os.path.dirname(os.path.abspath(final_path))
+        try:
+            with tempfile.TemporaryDirectory(dir=directory, prefix=".astrodrizzle-") as staging:
+                output = os.path.join(staging, os.path.basename(final_path))
+                if fmt == "fits":
+                    write_fits_float32(output, res.image_0to1, res.is_color, cards)
+                elif fmt == "tiff":
+                    write_tiff_uint16(output, res.image_0to1, res.is_color)
+                else:
+                    wb = self._auto_wb if (self.chk_wb.isChecked() and res.is_color) else None
+                    save_preview_png(output, res.image_0to1, res.is_color,
+                                     stretch_mode=self.cb_stretch.currentData(), wb_rgb=wb)
+                os.replace(output, final_path)
+        except Exception as exc:
+            message = f"无法保存到 {final_path}\n{exc}"
+            self._log(message)
+            QMessageBox.warning(self, "导出失败", message)
+            return
+        self._last_export_dir = directory
 
         msg = f"已导出:\n{final_path}"
         self._log(msg)

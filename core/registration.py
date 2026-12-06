@@ -40,6 +40,25 @@ class AlignmentResult:
     reference_model: np.ndarray  # (M, M, 3) or (M, M, 1)
     lunar_ap: Optional[LunarAPData] = None
     rgb_scales: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    aligned_frames: Optional[np.ndarray] = None
+
+    def covers_frames(self, indices: np.ndarray) -> bool:
+        return self.aligned_frames is None or bool(np.all(self.aligned_frames[indices]))
+
+
+def _minimum_signal(raw_max: float) -> float:
+    return max(0.015 * raw_max, 4.0 * min(1.0, raw_max / 255.0))
+
+
+def _compact_alignment_box(dataset: ExtractedDataset) -> tuple[int, int, int, int]:
+    height, width = dataset.crop_h, dataset.crop_w
+    if dataset.mode == "planet" and height == width and height >= 96:
+        size = min(height - 8, 192, max(56, (height // 4) * 2))
+        start = ((height - size) // 4) * 2
+        return start, start + size, start, start + size
+    dy = min(4, ((height - 2) // 4) * 2)
+    dx = min(4, ((width - 2) // 4) * 2)
+    return dy, height - dy, dx, width - dx
 
 
 def subtract_bg_crop(
@@ -110,8 +129,7 @@ def _quick_drizzle_model(
     scale = 2.0
     out_center = out_size / 2.0
     half_drop = 0.5 * scale * pixfrac
-    ch = dataset.crop_h
-    cw = dataset.crop_w
+    ch, cw = dataset.crop_h, dataset.crop_w
     n_ch = 3 if is_color else 1
 
     num = np.zeros((out_size, out_size, n_ch), dtype=np.float64)
@@ -165,8 +183,6 @@ def _refine_shifts_batch(
     """Batched Gauss-Newton subpixel alignment in native Bayer/Mono pixel space."""
     scale = 2.0
     out_center = out_size / 2.0
-    ch = dataset.crop_h
-    cw = dataset.crop_w
     n_ch = 3 if is_color else 1
 
     grad_y = np.zeros_like(model)
@@ -175,15 +191,7 @@ def _refine_shifts_batch(
         grad_y[:, :, c] = np.gradient(model[:, :, c], axis=0)
         grad_x[:, :, c] = np.gradient(model[:, :, c], axis=1)
 
-    if dataset.mode == "planet" and ch == cw and ch >= 96:
-        box_s = min(ch - 8, 192, max(56, ((ch // 2) // 2) * 2))
-        by0 = ((ch - box_s) // 4) * 2
-        bx0 = ((cw - box_s) // 4) * 2
-        by1 = by0 + box_s
-        bx1 = bx0 + box_s
-    else:
-        by0, by1 = 4, ch - 4
-        bx0, bx1 = 4, cw - 4
+    by0, by1, bx0, bx1 = _compact_alignment_box(dataset)
 
     bh = by1 - by0
     bw = bx1 - bx0
@@ -300,20 +308,10 @@ def _compute_matched_filter_quality(
     n = len(dataset.crops)
     scale = 2.0
     out_center = out_size / 2.0
-    ch = dataset.crop_h
-    cw = dataset.crop_w
     n_ch = 3 if is_color else 1
     hp_model = model - _gaussian_blur_3d(model, sigma=2.2)
 
-    if dataset.mode == "planet" and ch == cw and ch >= 96:
-        box_s = min(ch - 8, 192, max(56, ((ch // 2) // 2) * 2))
-        by0 = ((ch - box_s) // 4) * 2
-        bx0 = ((cw - box_s) // 4) * 2
-        by1 = by0 + box_s
-        bx1 = bx0 + box_s
-    else:
-        by0, by1 = 4, ch - 4
-        bx0, bx1 = 4, cw - 4
+    by0, by1, bx0, bx1 = _compact_alignment_box(dataset)
 
     bh = by1 - by0
     bw = bx1 - bx0
@@ -326,7 +324,7 @@ def _compute_matched_filter_quality(
 
     q_sharp = np.empty(n, dtype=np.float64)
     nrmse = np.empty(n, dtype=np.float64)
-    sig_thresh = max(0.015 * dataset.raw_max, 4.0)
+    sig_thresh = _minimum_signal(dataset.raw_max)
 
     for s0 in range(0, n, batch_size):
         s1 = min(n, s0 + batch_size)
@@ -890,8 +888,8 @@ def _align_lunar_surface(
 
         # Keep mean AP distortion zeroed across valid frames so global lunar geometry remains rigid
         if np.any(good_all):
-            dx_loc_all -= float(np.mean(dx_loc_all[good_all]))
-            dy_loc_all -= float(np.mean(dy_loc_all[good_all]))
+            dx_loc_all[good_all] -= float(np.mean(dx_loc_all[good_all]))
+            dy_loc_all[good_all] -= float(np.mean(dy_loc_all[good_all]))
 
         ap_shifts[m, vis_k, 0] = dx_loc_all
         ap_shifts[m, vis_k, 1] = dy_loc_all
@@ -972,6 +970,7 @@ def _align_lunar_surface(
         reference_model=ref_out,
         lunar_ap=lunar_data,
         rgb_scales=rgb_scales,
+        aligned_frames=dataset.included.copy(),
     )
 
 
@@ -984,7 +983,7 @@ def _align_compact_roi(
 ) -> AlignmentResult:
     """Extract centered square local ROI around centroids so native full-frame planet/transit aligns rapidly."""
     ch, cw = dataset.crop_h, dataset.crop_w
-    roi_sz = max(32, min(224, (min(ch, cw) // 2) * 2))
+    roi_sz = min(224, (min(ch, cw) // 2) * 2)
     half = roi_sz // 2
     n = len(dataset.crops)
     roi_crops = np.empty((n, roi_sz, roi_sz), dtype=dataset.crops.dtype)
@@ -1234,6 +1233,9 @@ def align_and_score(
     cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> AlignmentResult:
     """Run iterative Bayer-exact/Mono subpixel alignment, quality scoring, and RGB dispersion measurement."""
+    is_color = is_color and dataset.rgb_crops is None
+    if min(dataset.crop_h, dataset.crop_w) < 2:
+        raise ValueError("用于配准的画幅宽度和高度至少需要 2 个像素")
     n = len(dataset.crops)
     inc_idx = np.where(dataset.included)[0]
     if inc_idx.size == 0:
@@ -1257,7 +1259,7 @@ def align_and_score(
     if dataset.mode == "transit":
         report(8, "凌过模式：匹配完整目标轮廓...")
         shifts_xy = _seed_transit_shifts(dataset, inc_idx, is_color, bayer_pattern, cancel_flag)
-    med_fl = max(float(np.median(dataset.fluxes[inc_idx])), 1.0)
+    med_fl = max(float(np.median(dataset.fluxes[inc_idx])), min(1.0, dataset.raw_max / 255.0))
     alphas = np.clip(dataset.fluxes / med_fl, 0.25, 3.0)
 
     if dataset.mode == "planet" and dataset.crop_size >= 96:
@@ -1270,7 +1272,7 @@ def align_and_score(
     model_sub_early = inc_idx[np.linspace(0, len(inc_idx) - 1, min(len(inc_idx), 700), dtype=int)]
     model_sub_late = inc_idx[np.linspace(0, len(inc_idx) - 1, n_model, dtype=int)]
 
-    thresh_c = max(0.015 * dataset.raw_max, 4.0)
+    thresh_c = _minimum_signal(dataset.raw_max)
     yy_o, xx_o = np.mgrid[0:out_size, 0:out_size]
 
     n_passes = 6
@@ -1355,4 +1357,5 @@ def align_and_score(
         quality_score=quality_score,
         rgb_offsets_2x=rgb_offsets,
         reference_model=ref_model,
+        aligned_frames=dataset.included.copy(),
     )

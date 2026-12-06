@@ -47,7 +47,8 @@ class AviReader:
                 pixels = palette[indices, 1:4] if self.is_rgb else indices
                 self.pixel_depth = 8
             else:
-                bits = max(component.bits for component in first.format.components)
+                bits = (first.format.bits_per_pixel if bayer
+                        else max(component.bits for component in first.format.components))
                 self.pixel_depth = bits if self._raw else (16 if bits > 8 else 8)
                 pixels = self._pixels(first)
 

@@ -7,7 +7,9 @@ import os
 import tempfile
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Optional, Sequence, Tuple
 
 import numpy as np
@@ -15,6 +17,8 @@ import numpy as np
 from .io_formats import FrameSequence, bayer_channel_slices
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
+
+_CROP_MEMMAP_THRESHOLD = 1_200_000_000
 
 
 @dataclass
@@ -391,6 +395,27 @@ def _compute_sharpness_and_bg(
     return sharp_raw, sharp_norm, lap_norm, bg
 
 
+def _relative_capture_times(timestamps: np.ndarray) -> np.ndarray:
+    observed = np.flatnonzero(np.isfinite(timestamps))
+    frames = np.arange(len(timestamps), dtype=np.float64)
+    if not observed.size:
+        return frames / 30.0
+
+    times = timestamps[observed] - timestamps[observed[0]]
+    if observed.size == len(timestamps):
+        return times
+
+    # Preserve measured times and infer only the missing frames.
+    intervals = np.diff(times) / np.diff(observed)
+    rising = intervals[intervals > 0]
+    period = float(np.median(rising)) if rising.size else 1.0 / 30.0
+    filled = np.interp(frames, observed, times)
+    before, after = frames < observed[0], frames > observed[-1]
+    filled[before] = times[0] + (frames[before] - observed[0]) * period
+    filled[after] = times[-1] + (frames[after] - observed[-1]) * period
+    return filled - filled[0]
+
+
 def extract_sequence(
     seq: FrameSequence,
     mode: str,
@@ -405,6 +430,13 @@ def extract_sequence(
     mode: "planet" (compact target), "lunar" (extended surface + drift), or "transit" (fast burst like ISS).
     crop_size: -2 = native rectangular resolution, 0 = max even square, >0 = square pixels.
     """
+    with ExitStack() as cleanup:
+        dataset = _extract_sequence(seq, mode, is_color, bayer_pattern, crop_size, progress_cb, cancel_flag, cleanup)
+        cleanup.pop_all()  # The dataset now owns the backing file.
+        return dataset
+
+
+def _extract_sequence(seq, mode, is_color, bayer_pattern, crop_size, progress_cb, cancel_flag, cleanup):
     n_frames = len(seq)
     h, w = seq.height, seq.width
     rgb_input = seq.is_rgb
@@ -413,12 +445,14 @@ def extract_sequence(
     h_even = (h // 2) * 2
     w_even = (w // 2) * 2
     max_sq = min(h_even, w_even)
+    if max_sq < 2:
+        raise ValueError("原始帧的宽度和高度至少需要 2 个像素")
     if int(crop_size) == -2:
         crop_h, crop_w = h_even, w_even
     elif int(crop_size) <= 0:
         crop_h = crop_w = max_sq
     else:
-        cs = max(32, min((int(crop_size) // 2) * 2, max_sq))
+        cs = min(max_sq, max(32, (int(crop_size) // 2) * 2))
         crop_h = crop_w = cs
     is_native_full = (crop_h == h_even) and (crop_w == w_even)
     half_crop_y = crop_h // 2
@@ -518,11 +552,13 @@ def extract_sequence(
     storage_shape = (n_frames, 3, crop_h, crop_w) if rgb_input else (n_frames, crop_h, crop_w)
     n_bytes = math.prod(storage_shape) * crop_dtype.itemsize
     memmap_path: Optional[str] = None
-    if n_bytes > 1_200_000_000:
+    if n_bytes > _CROP_MEMMAP_THRESHOLD:
         tmp_f = tempfile.NamedTemporaryFile(prefix="astrodrizzle_", suffix=".mmap", delete=False)
         memmap_path = tmp_f.name
+        cleanup.callback(Path(memmap_path).unlink, missing_ok=True)
         tmp_f.close()
         storage = np.memmap(memmap_path, dtype=crop_dtype, mode="w+", shape=storage_shape)
+        cleanup.callback(storage._mmap.close)
     else:
         storage = np.empty(storage_shape, dtype=crop_dtype)
     rgb_crops = storage if rgb_input else None
@@ -648,7 +684,10 @@ def extract_sequence(
         cy0, cy1 = max(0, lcy - 32), min(crop_h, lcy + 32)
         cx0, cx1 = max(0, lcx - 32), min(crop_w, lcx + 32)
         p_box = sig_patch[cy0:cy1, cx0:cx1]
-        noise_floor = max(0.008 * raw_max, 3.0) if raw_max <= 300 else max(0.0015 * raw_max, 25.0)
+        if raw_max <= 300:
+            noise_floor = max(0.008 * raw_max, 3.0 * min(1.0, raw_max / 255.0))
+        else:
+            noise_floor = max(0.0015 * raw_max, 25.0)
         w_box = np.maximum(p_box - noise_floor, 0.0)
         fl = float(w_box.sum())
         pk = float(p_box.max())
@@ -813,19 +852,10 @@ def extract_sequence(
             if mask is not None:
                 static_masks[k] = mask
 
-    # Normalize timestamps cleanly
     if seq.kind == "ser" and seq.ser_info is not None:
         timestamps = seq.get_ser_timestamps()
-    elif np.any(np.isnan(timestamps)):
-        timestamps = np.arange(n_frames, dtype=np.float64) / 30.0
     else:
-        # Handle midnight wraparound
-        t0 = timestamps[0]
-        for k in range(1, n_frames):
-            if timestamps[k] < timestamps[k - 1] - 43200.0:
-                timestamps[k:] += 86400.0
-                break
-        timestamps = timestamps - t0
+        timestamps = _relative_capture_times(timestamps)
 
     n_inc = int(included.sum())
     report(95, f"提取完成：共 {n_frames} 帧，有效 {n_inc} 帧")
