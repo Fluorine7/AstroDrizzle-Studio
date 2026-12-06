@@ -1,7 +1,13 @@
 import math
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
+from PyQt6.QtCore import QEventLoop, QThread, QTimer
+from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from core.derotation import estimate_field_rotation
 from core.drizzle import (
@@ -10,10 +16,12 @@ from core.drizzle import (
 )
 from core.extractor import ExtractedDataset
 from core.io_formats import (
-    EXPORT_FILTERS, apply_display_stretch, bayer_channel_slices, export_source_stem, resolve_export_target,
+    EXPORT_FILTERS, FrameSequence, NoFitsFramesError, apply_display_stretch, bayer_channel_slices,
+    export_source_stem, resolve_export_target, write_fits_float32,
 )
 from core.lunar_sampling import build_lunar_sampling_plan
 from core.registration import AlignmentResult, LunarAPData, align_and_score
+from ui.main_window import MainWindow
 
 
 def make_dataset(frames, mode="planet", timestamps=None):
@@ -729,6 +737,45 @@ class TestReconstruction(unittest.TestCase):
         self.assertTrue(5 <= rec_lu.keep_pct <= 100)
         self.assertIn("推荐保留", rec_lu.reason)
 
+    def test_weighted_kernel_recommendation_limits_dominant_bayer_frame_in_projection(self):
+        indices = np.arange(15)
+        dataset = make_dataset(np.ones((len(indices), 64, 64), dtype=np.float32), "transit")
+        dataset.is_color = True
+        dataset.bg_vals = np.zeros((len(indices), 4))
+        alignment = fixed_alignment(dataset)
+        alignment.shifts_xy += np.random.default_rng(1).uniform(-1, 1, size=(len(indices), 2))
+        alignment.quality_score = np.zeros(len(indices))
+        alignment.quality_score[0] = 3.0
+        equal = recommend_drizzle_params(alignment.shifts_xy, indices, True)
+        weighted = recommend_drizzle_params(alignment.shifts_xy, indices, True, quality_scores=alignment.quality_score)
+
+        def max_red_share(param):
+            options = dict(param=param, scale=2.0, out_size=128)
+            combined = run_drizzle(dataset, alignment, indices, True, "RGGB", use_quality_weights=True, **options)
+            single = run_drizzle(dataset, alignment, indices[:1], True, "RGGB", **options)
+            region = np.s_[32:96, 32:96, 0]
+            return float(np.max(1.8 * single.weight_map[region] / combined.weight_map[region]))
+
+        self.assertGreater(max_red_share(equal.param), 0.17)
+        self.assertLessEqual(max_red_share(weighted.param), 0.17)
+
+    def test_lunar_keep_counts_only_visible_ap_frames(self):
+        n = 150
+        dataset = make_dataset(np.zeros((n, 64, 64), dtype=np.uint8), "lunar")
+        dataset.is_color = True
+        ap = single_ap(n)
+        ap.ap_valid[:, 20:] = False
+        ap.ap_quality[:, :20] = np.linspace(1.5, 1.0, 20)
+        ap.ap_quality[:, 20:] = 0
+        alignment = fixed_alignment(dataset, ap)
+        alignment.shifts_xy += np.random.default_rng(19).uniform(-1.0, 1.0, size=(n, 2))
+        rec = recommend_keep_pct(dataset, alignment, True, "RGGB")
+        plan = build_lunar_sampling_plan(dataset, alignment, np.arange(n), True, "RGGB", 2.0, rec.keep_pct / 100)
+        self.assertEqual(rec.est_frames, len(plan.aps[0].indices))
+
+        ap.ap_quality[:, 20:] = 1000
+        self.assertEqual(recommend_keep_pct(dataset, alignment, True, "RGGB"), rec)
+
     def test_export_source_stem_and_resolve_target(self):
         self.assertEqual(export_source_stem("/Users/test/月亮.avi"), "月亮")
         self.assertEqual(export_source_stem("/Users/test/2026-12-02-1051_8-Saturn/"), "2026-12-02-1051_8-Saturn")
@@ -748,7 +795,6 @@ class TestReconstruction(unittest.TestCase):
         )
 
     def test_recommend_keep_pct_lunar_flat_vs_steep_and_fast_without_coverage_stall(self):
-        from unittest.mock import patch
         n = 150
         rng = np.random.default_rng(19)
         shifts = rng.uniform(0.0, 2.0, size=(n, 2))
@@ -823,3 +869,152 @@ class TestReconstruction(unittest.TestCase):
         lin_u8 = apply_display_stretch(img, is_color=True, stretch_mode="linear")
         self.assertLessEqual(abs(int(raw_u8[16, 16, 1]) - 64), 1)
         self.assertEqual(int(lin_u8[16, 16, 1]), 255)
+
+
+class TestReconstructionWindow(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.window = MainWindow()
+        self.addCleanup(self.window.close)
+        self.warning = self.enterContext(patch.object(QMessageBox, "warning"))
+
+    def finish_workers(self):
+        if self.window._active_worker is not None:
+            loop, poll, timeout = QEventLoop(), QTimer(), QTimer()
+
+            def check():
+                if self.window._active_worker is None:
+                    loop.quit()
+
+            poll.timeout.connect(check)
+            timeout.timeout.connect(loop.quit)
+            poll.start(5)
+            timeout.start(5000)
+            loop.exec()
+            poll.stop()
+            timeout.stop()
+        self.assertIsNone(self.window._active_worker)
+        self.warning.assert_not_called()
+
+    def test_exported_fits_are_skipped_and_png_suggestion_does_not_say_linear(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "Moon"
+            source.mkdir()
+            frame = np.full((32, 32), 0.25, dtype=np.float32)
+            raw_files = [f"raw_{k}.fit" for k in range(2)]
+            for name in raw_files:
+                write_fits_float32(str(source / name), frame, False)
+            self.window.load_source(str(source))
+            dataset = make_dataset(np.stack([frame, frame]), "transit")
+            dataset.source_path = str(source)
+            self.window.dataset = dataset
+
+            for color in (True, False):
+                dataset.is_color = color
+                dataset.bg_vals = np.zeros((2, 4 if color else 1))
+                self.window.drizzle_res = run_drizzle(
+                    dataset, fixed_alignment(dataset), np.arange(2), color, "RGGB", param=0.60, out_size=64,
+                )
+
+                def use_suggested_path(_window, _title, path, _filters, _selected):
+                    return path, EXPORT_FILTERS[0]
+
+                with patch.object(QFileDialog, "getSaveFileName", side_effect=use_suggested_path), \
+                     patch.object(QMessageBox, "information"):
+                    self.window._on_export()
+                (output,) = source.glob("Moon*.fit")
+                output.rename(source / ("aaa_rgb.fit" if color else "zzz_mono.fit"))
+                reopened = FrameSequence(str(source))
+                self.assertEqual(reopened.frame_names, raw_files)
+                np.testing.assert_array_equal(reopened.read_frame(0)[0], frame)
+
+            def save_as_png(_window, _title, path, _filters, _selected):
+                self.assertNotIn("_linear", Path(path).name)
+                return path + ".png", EXPORT_FILTERS[2]
+
+            with patch.object(QFileDialog, "getSaveFileName", side_effect=save_as_png), \
+                 patch.object(QMessageBox, "information"):
+                self.window._on_export()
+            (png,) = source.glob("*.png")
+            with Image.open(png) as preview:
+                self.assertEqual(preview.format, "PNG")
+            for name in raw_files:
+                (source / name).unlink()
+            with self.assertRaises(NoFitsFramesError):
+                FrameSequence(str(source))
+
+    def test_auto_keep_uses_the_selected_square_kernel_after_alignment(self):
+        self.window.cb_target_mode.setCurrentIndex(self.window.cb_target_mode.findData("transit"))
+        self.window.cb_cam_mode.setCurrentIndex(self.window.cb_cam_mode.findData(True))
+        self.window.cb_kernel.setCurrentIndex(self.window.cb_kernel.findData("square"))
+        dataset = make_dataset(np.zeros((29, 64, 64), dtype=np.float32), "transit")
+        dataset.is_color = True
+        dataset.bg_vals = np.zeros((29, 4))
+        alignment = fixed_alignment(dataset)
+        rng = np.random.default_rng(0)
+        alignment.shifts_xy += rng.uniform(-1, 1, size=(29, 2))
+        alignment.quality_score = rng.normal(size=29)
+        self.window.dataset = dataset
+        self.window._after_align(alignment)
+        self.finish_workers()
+        self.assertEqual(self.window.cb_kernel.currentData(), "square")
+        self.assertEqual(len(self.window._get_selected_indices()), 14)
+        self.assertAlmostEqual(self.window.sp_param.value(), 0.80)
+
+    def test_lunar_keep_and_kernel_preparation_run_off_the_gui_thread(self):
+        self.window.cb_target_mode.setCurrentIndex(self.window.cb_target_mode.findData("lunar"))
+        self.window.cb_cam_mode.setCurrentIndex(self.window.cb_cam_mode.findData(True))
+        self.window.dataset, self.window.align_res = two_ap_phase_fixture()
+        self.window._update_button_states()
+        on_gui = []
+
+        def keep(*args, **kwargs):
+            on_gui.append(QThread.currentThread() == self.app.thread())
+            return recommend_keep_pct(*args, **kwargs)
+
+        def sample(*args, **kwargs):
+            on_gui.append(QThread.currentThread() == self.app.thread())
+            return build_lunar_sampling_plan(*args, **kwargs)
+
+        with patch("ui.main_window.recommend_keep_pct", side_effect=keep), \
+             patch("ui.main_window.build_lunar_sampling_plan", side_effect=sample):
+            self.window.btn_auto_keep.click()
+            self.finish_workers()
+            self.window._lunar_sampling_cache = None
+            self.window.btn_drizzle.click()
+            self.finish_workers()
+        self.assertEqual(on_gui, [False, False, False])
+        self.assertIsNotNone(self.window.drizzle_res)
+        self.assertAlmostEqual(self.window.sp_param.value(), self.window.drizzle_res.param)
+
+    def test_transit_chroma_smoothing_is_available_as_an_opt_in(self):
+        self.window.cb_target_mode.setCurrentIndex(self.window.cb_target_mode.findData("transit"))
+        self.window.cb_cam_mode.setCurrentIndex(self.window.cb_cam_mode.findData(True))
+        self.window.chk_auto_kernel.setChecked(False)
+        self.window.sp_param.setValue(0.60)
+        y, x = np.mgrid[:64, :64]
+        green = 0.65 * np.exp(-((x - 31) ** 2 + (y - 28) ** 2) / 64)
+        color_noise = 0.10 * np.sin(y / 1.5)
+        frame = green.astype(np.float32)
+        frame[::2, ::2] += (green * color_noise)[::2, ::2]
+        frame[1::2, 1::2] += (green * color_noise)[1::2, 1::2]
+        dataset = make_dataset(np.repeat(frame[None, ...], 8, axis=0), "transit")
+        dataset.is_color = True
+        dataset.bg_vals = np.zeros((8, 4))
+        self.window.dataset = dataset
+        self.window.align_res = fixed_alignment(dataset)
+        self.assertFalse(self.window.chk_transit_chroma.isHidden())
+        self.assertFalse(self.window.chk_transit_chroma.isChecked())
+        self.window.run_drizzle_now()
+        self.finish_workers()
+        raw = self.window.drizzle_res.image_0to1
+
+        self.window.chk_transit_chroma.setChecked(True)
+        self.window.run_drizzle_now()
+        self.finish_workers()
+        processed = self.window.drizzle_res.image_0to1
+        np.testing.assert_array_equal(processed[..., 1], raw[..., 1])
+        self.assertGreater(float(np.max(np.abs(processed[..., 0] - raw[..., 0]))), 0.005)

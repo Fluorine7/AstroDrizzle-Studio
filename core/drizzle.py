@@ -77,6 +77,10 @@ def _kernel_candidates(kernel: str, is_color: bool, scale: float) -> list[float]
     return [width for width in widths if width >= floor]
 
 
+def _quality_frame_weights(scores: np.ndarray) -> np.ndarray:
+    return np.clip(1.0 + 0.35 * (scores - float(np.median(scores))), 0.4, 1.8)
+
+
 def recommend_drizzle_params(
     shifts_xy: np.ndarray,
     selected_indices: np.ndarray,
@@ -86,6 +90,7 @@ def recommend_drizzle_params(
     *,
     prefer_sharpness: bool = False,
     prefer_transit_sharpness: bool = False,
+    quality_scores: Optional[np.ndarray] = None,
 ) -> KernelRecommendation:
     """
     Simulate periodic unit-cell subpixel phase coverage across the selected frames' actual
@@ -93,6 +98,7 @@ def recommend_drizzle_params(
     tightest kernel parameter that avoids holes and keeps weight-map CV well-behaved.
     For an unrotated lunar stack, prefer a tighter Gaussian while requiring substantial minimum coverage.
     For equal-weight, unrotated transits, also consider the weakest phase's effective frame count.
+    When provided, quality_scores contains the per-frame scores used by weighted projection.
     """
     idx_arr = np.asarray(selected_indices, dtype=np.int32)
     if idx_arr.size == 0:
@@ -100,8 +106,12 @@ def recommend_drizzle_params(
         p_def = 0.45 if k_def == "gaussian" else 0.90
         return KernelRecommendation(k_def, p_def, 0.0, 1.0, "无有效帧，使用默认参数")
 
+    frame_weights = None if quality_scores is None else _quality_frame_weights(quality_scores[idx_arr])
     if idx_arr.size > 600:
-        sub_idx = idx_arr[np.linspace(0, idx_arr.size - 1, 600, dtype=int)]
+        sample = np.linspace(0, idx_arr.size - 1, 600, dtype=int)
+        sub_idx = idx_arr[sample]
+        if frame_weights is not None:
+            frame_weights = frame_weights[sample]
     else:
         sub_idx = idx_arr
 
@@ -126,7 +136,8 @@ def recommend_drizzle_params(
             dx_m, dy_m = dx0 + m * period, dy0 + m * period
             ox += np.where(np.abs(dx_m) <= limit, np.exp(-dx_m * dx_m * inv_2s2), 0.0)
             oy += np.where(np.abs(dy_m) <= limit, np.exp(-dy_m * dy_m * inv_2s2), 0.0)
-        w_acc = oy @ ox.T
+        weighted_x = ox if frame_weights is None else ox * frame_weights
+        w_acc = oy @ weighted_x.T
         mean_w = float(w_acc.mean())
         if mean_w <= 1e-12:
             return 9.99, 0.0, 0.0, 1.0
@@ -136,10 +147,10 @@ def recommend_drizzle_params(
         if prefer_transit_sharpness and len(sub_idx) >= 12 and cv <= 0.20 and min_rel >= 0.60:
             # Each frame contributes a separable weight. (Sum w)^2 / sum(w^2)
             # counts equally weighted frames with the same noise variance at each phase.
-            sum_squared_weights = np.square(oy) @ np.square(ox).T
+            sum_squared_weights = np.square(oy) @ np.square(weighted_x).T
             min_effective_frames = float(np.min(np.square(w_acc) / sum_squared_weights))
         max_frame_share = (
-            float(np.max((oy[:, None, :] * ox[None, :, :]) / np.maximum(w_acc[:, :, None], 1e-18)))
+            float(np.max((oy[:, None, :] * weighted_x[None, :, :]) / np.maximum(w_acc[:, :, None], 1e-18)))
             if (is_color and not prefer_sharpness)
             else 0.0
         )
@@ -156,7 +167,8 @@ def recommend_drizzle_params(
             dy_m = dy0 + m * period
             ox += np.maximum(0.0, np.minimum(half_drop, dx_m + half_out) - np.maximum(-half_drop, dx_m - half_out))
             oy += np.maximum(0.0, np.minimum(half_drop, dy_m + half_out) - np.maximum(-half_drop, dy_m - half_out))
-        w_acc = oy @ ox.T
+        weighted_x = ox if frame_weights is None else ox * frame_weights
+        w_acc = oy @ weighted_x.T
         mean_w = float(w_acc.mean())
         if mean_w <= 1e-12:
             return 9.99, 0.0
@@ -192,7 +204,9 @@ def recommend_drizzle_params(
         elif transit_coverage:
             note = f"凌过锐度优先 · 最低等效覆盖约 {transit_coverage:.1f} 帧"
         elif single_frame_guarded and not low_dither:
-            note = f"少帧抗网格 · 单帧权重占比≤{chosen_max_share:.0%}"
+            note = f"少帧抗网格 · 单帧权重占比最高约 {chosen_max_share:.1%}"
+        elif chosen_max_share > max_share_limit:
+            note = f"单帧权重占比最高约 {chosen_max_share:.1%}，高于 {max_share_limit:.1%}"
         elif low_dither and chosen_min < 0.05:
             note = "亚像素抖动较少，已加大 σ 防空洞"
         else:
@@ -347,6 +361,8 @@ def recommend_lunar_drizzle_params(
                else math.sqrt(2) * max_drop / 2 + .5 / plan.scale)
     contributing = []
     for ap in plan.aps:
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
         if not ap.indices.size:
             continue
         _, _, _, _, lower, upper = _ap_projection_geometry(plan, ap)
@@ -366,6 +382,8 @@ def recommend_lunar_drizzle_params(
     phase_scales = plan.channel_scales[::2] if plan.is_color else plan.channel_scales
     half_out = 0.5 * phase_scales[:, None] / plan.scale
     for m, ap in enumerate(aps):
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
         cells = np.floor(ap.phases_xy * (grid / period) + 0.5).astype(np.intp) % grid
         np.add.at(hist[m], (color_indices, cells[:, :, 1], cells[:, :, 0]), ap.weights)
     spectra = np.fft.rfft2(hist, axes=(-2, -1))
@@ -462,6 +480,9 @@ def recommend_keep_pct(
     use_rgb_align: bool = True,
     derot_rate_deg_per_min: float = 0.0,
     epoch_offset_deg: float = 0.0,
+    out_hw: Optional[tuple[int, int]] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> KeepRecommendation:
     """
     Recommend an optimal stacking keep percentage coupling the quality curve and
@@ -469,15 +490,23 @@ def recommend_keep_pct(
     """
     kernel = preferred_kernel if preferred_kernel in ("gaussian", "square") else "gaussian"
     p_lbl = "σ" if kernel == "gaussian" else "pixfrac"
+    default_param = 0.45 if kernel == "gaussian" else 0.90
     valid_idx = np.flatnonzero(dataset.included)
     n_valid = int(valid_idx.size)
     if n_valid == 0:
-        return KeepRecommendation(50, 0, 0.45 if kernel == "gaussian" else 0.90, "无有效帧，使用默认 50%")
+        return KeepRecommendation(50, 0, default_param, "无有效帧，使用默认 50%")
+
+    def _candidate_progress(step: int, steps: int) -> None:
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+        if progress_cb is not None:
+            progress_cb(int(100 * step / steps), f"正在评估保留比例（{step + 1}/{steps}）…")
 
     def _clean_cutoff(q_desc: np.ndarray) -> tuple[int, int]:
+        available = len(q_desc)
         clean_n = int(np.count_nonzero(q_desc >= -1.25))
-        max_clean_n = max(min(n_valid, int(math.ceil(0.50 * n_valid))), clean_n)
-        max_clean_pct = max(5, min(100, int(round(100.0 * max_clean_n / n_valid))))
+        max_clean_n = max(int(math.ceil(0.50 * available)), clean_n)
+        max_clean_pct = max(5, min(100, int(round(100.0 * max_clean_n / available))))
         return max_clean_n, max_clean_pct
 
     def _select_balanced_candidate(
@@ -524,33 +553,6 @@ def recommend_keep_pct(
         if ap_indices.size > 120:
             ap_indices = ap_indices[np.linspace(0, ap_indices.size - 1, 120, dtype=int)]
 
-        curves = []
-        for m in ap_indices:
-            vals = lunar.ap_quality[m, valid_idx]
-            fin = vals[np.isfinite(vals)]
-            if fin.size < max(2, n_valid // 3):
-                continue
-            med = float(np.median(fin))
-            mad = float(np.median(np.abs(fin - med)))
-            denom = max(1.4826 * mad, float(fin.std()), 1e-9)
-            z = np.sort((fin - med) / denom)[::-1]
-            if z.size < n_valid:
-                z = np.interp(np.linspace(0.0, float(z.size - 1), n_valid), np.arange(z.size, dtype=np.float64), z)
-            curves.append(z)
-        if curves:
-            q_curve = np.median(np.vstack(curves), axis=0)
-        else:
-            q_curve = np.sort(align_res.quality_score[valid_idx])[::-1]
-
-        max_clean_n, max_clean_pct = _clean_cutoff(q_curve)
-        min_keep = min(max_clean_n, 20 if is_color else 10)
-        raw_pcts = [p for p in (15, 20, 25, 30, 35, 40, 50, 60, 70, 80, 90) if p <= max_clean_pct]
-        if max_clean_pct not in raw_pcts:
-            raw_pcts.append(max_clean_pct)
-        pcts = [p for p in sorted(set(raw_pcts)) if max(1, min(n_valid, int(round(n_valid * p / 100.0)))) >= min_keep]
-        if not pcts:
-            pcts = [max_clean_pct]
-
         sub_lunar = replace(
             lunar,
             ap_centers=lunar.ap_centers[ap_indices],
@@ -561,24 +563,52 @@ def recommend_keep_pct(
             is_sky=lunar.is_sky[ap_indices] if lunar.is_sky is not None else None,
         )
         sub_align = replace(align_res, lunar_ap=sub_lunar)
+        plan_args = (dataset, sub_align, valid_idx, is_color, bayer_pattern, scale)
+        plan_options = dict(
+            use_quality_weights=use_quality_weights, use_rgb_align=use_rgb_align,
+            derot_rate_deg_per_min=derot_rate_deg_per_min, epoch_offset_deg=epoch_offset_deg,
+            cancel_flag=cancel_flag,
+        )
+        full_plan = build_lunar_sampling_plan(*plan_args, **plan_options)
+        visible = [(m, ap.indices) for m, ap in zip(ap_indices, full_plan.aps) if ap.indices.size]
+        if not visible:
+            return KeepRecommendation(50, 0, default_param, "所评估的 AP 没有可用帧，使用默认 50%")
+
+        # Each AP has its own frame budget. Compare quality curves at the same local percentile.
+        n_local = int(round(float(np.median([idx.size for _, idx in visible]))))
+        percentiles = np.linspace(0.0, 1.0, n_local)
+        curves = []
+        for m, indices in visible:
+            values = lunar.ap_quality[m, indices]
+            finite = values[np.isfinite(values)]
+            if not finite.size:
+                continue
+            med = float(np.median(finite))
+            mad = float(np.median(np.abs(finite - med)))
+            denom = max(1.4826 * mad, float(finite.std()), 1e-9)
+            sorted_quality = np.sort((finite - med) / denom)[::-1]
+            curves.append(np.interp(percentiles, np.linspace(0.0, 1.0, finite.size), sorted_quality))
+        q_curve = np.median(np.vstack(curves), axis=0) if curves else np.zeros(n_local)
+        max_clean_n, max_clean_pct = _clean_cutoff(q_curve)
+        min_keep = min(max_clean_n, 20 if is_color else 10)
+        raw_pcts = [p for p in (15, 20, 25, 30, 35, 40, 50, 60, 70, 80, 90) if p < max_clean_pct]
+        raw_pcts.append(max_clean_pct)
+        pcts = [p for p in raw_pcts if max(1, int(round(n_local * p / 100.0))) >= min_keep] or [max_clean_pct]
 
         cands: list[tuple[int, int, float, float, float]] = []
-        for pct in pcts:
-            n_keep = max(1, min(n_valid, int(round(n_valid * pct / 100.0))))
-            plan = build_lunar_sampling_plan(
-                dataset, sub_align, valid_idx, is_color, bayer_pattern, scale, pct / 100.0,
-                use_quality_weights=use_quality_weights,
-                use_rgb_align=use_rgb_align,
-                derot_rate_deg_per_min=derot_rate_deg_per_min,
-                epoch_offset_deg=epoch_offset_deg,
+        for step, pct in enumerate(pcts):
+            _candidate_progress(step, len(pcts))
+            plan = full_plan if pct == 100 else build_lunar_sampling_plan(*plan_args, pct / 100.0, **plan_options)
+            n_keep = int(round(float(np.median([ap.indices.size for ap in plan.aps if ap.indices.size]))))
+            rec = recommend_lunar_drizzle_params(
+                plan, kernel, out_hw=out_hw, verify_coverage=False, cancel_flag=cancel_flag,
             )
-            rec = recommend_lunar_drizzle_params(plan, kernel, out_hw=None, verify_coverage=False)
             cands.append((pct, n_keep, float(rec.param), float(rec.est_cv), float(q_curve[min(n_keep - 1, len(q_curve) - 1)])))
 
         n_target = 75 if (is_color and is_8bit) else (55 if is_color else (50 if is_8bit else 35))
         pref_min = min(max_clean_n, 36 if (is_color and is_8bit) else (28 if is_color else 16))
         chosen_pct, chosen_n, chosen_param, _, _ = _select_balanced_candidate(cands, q_curve, n_target, pref_min)
-        reason = f"推荐保留 {chosen_pct}% (每 AP 约 {chosen_n} 帧 · 兼顾锐度、信噪比与局部核 {p_lbl}={chosen_param:.2f})"
+        reason = f"推荐保留 {chosen_pct}% (所评估 AP 入选帧数中位数 {chosen_n} · 兼顾锐度、信噪比与局部核 {p_lbl}={chosen_param:.2f})"
         return KeepRecommendation(int(chosen_pct), int(chosen_n), float(chosen_param), reason)
 
     order = valid_idx[np.argsort(align_res.quality_score[valid_idx])[::-1]]
@@ -608,11 +638,13 @@ def recommend_keep_pct(
         and epoch_offset_deg == 0.0
     )
     cands = []
-    for pct in pcts:
+    quality_scores = align_res.quality_score if use_quality_weights else None
+    for step, pct in enumerate(pcts):
+        _candidate_progress(step, len(pcts))
         n_keep = max(1, min(n_valid, int(round(n_valid * pct / 100.0))))
         rec = recommend_drizzle_params(
             align_res.shifts_xy, order[:n_keep], is_color, scale, kernel,
-            prefer_transit_sharpness=prefer_transit_sharpness,
+            prefer_transit_sharpness=prefer_transit_sharpness, quality_scores=quality_scores,
         )
         cands.append((pct, n_keep, float(rec.param), float(rec.est_cv), float(q_sorted[n_keep - 1])))
 
@@ -1871,9 +1903,7 @@ def run_drizzle(
 
     # Per-frame weights
     if use_quality_weights:
-        qs = align_res.quality_score[idx_arr]
-        # Map quality score smoothly into [0.4, 1.8]
-        q_norm = np.clip(1.0 + 0.35 * (qs - float(np.median(qs))), 0.4, 1.8)
+        q_norm = _quality_frame_weights(align_res.quality_score[idx_arr])
     else:
         q_norm = np.ones(len(idx_arr), dtype=np.float64)
 

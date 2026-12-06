@@ -1157,7 +1157,8 @@ def _structural_coherence(
     yy, xx = yy - h / 2, xx - w / 2
     freq_sq = np.fft.fftfreq(h)[:, None] ** 2 + np.fft.rfftfreq(w)[None, :] ** 2
     bandpass = np.exp(-2 * np.pi ** 2 * 1.0 ** 2 * freq_sq) - np.exp(-2 * np.pi ** 2 * 7.0 ** 2 * freq_sq)
-    feats = []
+    total = np.zeros((h, w), dtype=np.float64)
+    count = 0
     for k in indices:
         if cancel_flag and cancel_flag():
             raise InterruptedError("已取消")
@@ -1167,11 +1168,13 @@ def _structural_coherence(
         det = np.fft.irfft2(np.fft.rfft2(cen) * bandpass, s=(h, w))
         nrm = float(np.sqrt(np.sum(det ** 2)))
         if nrm > 1e-12:
-            feats.append(det / nrm)
-    if not feats:
+            det /= nrm
+            total += det
+            count += 1
+    if not count:
         return 0.0
-    mean_f = np.mean(feats, axis=0)
-    return float(np.sqrt(np.sum(mean_f * mean_f)))
+    total /= count
+    return float(np.sqrt(np.sum(total * total)))
 
 
 def _score_transit_detail(

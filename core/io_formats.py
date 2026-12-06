@@ -18,6 +18,7 @@ from .avi import AviReader
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 BAYER_PATTERNS = ("GBRG", "RGGB", "GRBG", "BGGR")
+FITS_EXPORT_CREATOR = "AstroDrizzle Studio"
 
 # Top-left 2x2 mapping in TOP-DOWN image coordinates (y%2, x%2) -> channel index (0=R, 1=G, 2=B)
 _BAYER_MAP = {
@@ -158,6 +159,8 @@ def read_fits_frame_topdown(path: str, y_band_td: Optional[Tuple[int, int]] = No
     """
     with open(path, "rb") as f:
         header, data_offset = parse_fits_header(f)
+        if int(header.get("NAXIS", 2)) != 2:
+            raise ValueError("仅支持未 Debayer 的二维原始 FITS 帧 (NAXIS=2)")
         w = int(header["NAXIS1"])
         h = int(header["NAXIS2"])
         bitpix = int(header["BITPIX"])
@@ -286,15 +289,27 @@ class FrameSequence:
             for p in pats:
                 found.extend(glob.glob(os.path.join(source_path, p)))
             dedup = {os.path.normcase(os.path.abspath(p)): p for p in found}
-            all_fits = sorted(dedup.values())
-            raw_fits = [p for p in all_fits if not os.path.basename(p).startswith("AstroDrizzle_")]
-            self.files = raw_fits if raw_fits else all_fits
-            if not self.files:
-                raise NoFitsFramesError(f"文件夹中未找到 .fit / .fits 文件: {source_path}")
+            raw_fits: List[str] = []
+            prefixed_fits: List[str] = []
+            hdr = None
+            for path in sorted(dedup.values()):
+                with open(path, "rb") as f:
+                    header, _ = parse_fits_header(f)
+                if header.get("SWCREATE") == FITS_EXPORT_CREATOR:
+                    continue
+                if os.path.basename(path).startswith("AstroDrizzle_"):
+                    prefixed_fits.append(path)
+                    if hdr is None:
+                        hdr = header
+                else:
+                    if not raw_fits:
+                        hdr = header
+                    raw_fits.append(path)
+            self.files = raw_fits or prefixed_fits
+            if hdr is None:
+                raise NoFitsFramesError(f"文件夹中未找到原始 .fit / .fits 帧: {source_path}")
             self.frame_names = [os.path.basename(p) for p in self.files]
 
-            with open(self.files[0], "rb") as f:
-                hdr, _ = parse_fits_header(f)
             if int(hdr.get("NAXIS", 2)) != 2:
                 raise ValueError("仅支持未 Debayer 的二维原始 FITS 帧 (NAXIS=2)")
             self.width = int(hdr["NAXIS1"])
