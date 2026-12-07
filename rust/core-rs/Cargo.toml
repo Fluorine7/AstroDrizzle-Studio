@@ -1,0 +1,24 @@
+[package]
+name = "core-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure Rust processing core for AstroDrizzle Studio"
+
+[dependencies]
+bytemuck.workspace = true
+glob.workspace = true
+image.workspace = true
+libloading.workspace = true
+memmap2.workspace = true
+ndarray.workspace = true
+rayon.workspace = true
+rustfft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true

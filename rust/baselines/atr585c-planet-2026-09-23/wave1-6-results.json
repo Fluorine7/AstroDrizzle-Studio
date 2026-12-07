@@ -1,0 +1,121 @@
+{
+  "recorded": "2026-12-07",
+  "scope": "Waves 1-6 complete processing-core acceptance",
+  "source": {
+    "path": "D:\\素材\\planetary\\20260923\\2026-09-23-2238_9-Pla-ATR585C.ser",
+    "sha256": "9B7B3A435CFF70014278E1DE269744DDAAB423FD362DC7E59A754799B3A97EF2",
+    "frames": 1000,
+    "sensor_width": 1736,
+    "sensor_height": 1672,
+    "pixel_depth": 16,
+    "bayer_pattern": "RGGB",
+    "timestamp_span_sec": 36.517
+  },
+  "pipeline": {
+    "mode": "planet",
+    "crop": [128, 128],
+    "scale": 2.0,
+    "output": [256, 256, 3],
+    "flux_normalization": true,
+    "quality_weights": false,
+    "rgb_alignment": true
+  },
+  "acceptance": {
+    "passed": true,
+    "included_frames": 1000,
+    "selected_frames": 100,
+    "selected_indices_exact": true,
+    "selected_intersection": 100,
+    "selected_min": 26,
+    "selected_max": 974,
+    "shift_max_abs_px": 2.396956233496894e-8,
+    "shift_gate_px": 0.02,
+    "quality_max_abs": 3.0960978864014166e-8,
+    "quality_correlation": 1.0,
+    "reference_max_abs": 0.00096932029191521,
+    "reference_mean_abs": 0.00010324465477265919,
+    "image_max_abs": 5.960464477539063e-8,
+    "image_mean_abs": 1.3352081938642253e-9,
+    "weight_max_relative": 2.4259928638611247e-7,
+    "fwhm_python_px": 12.163994224972893,
+    "fwhm_rust_px": 12.163994224972893,
+    "fwhm_abs_error_px": 0.0
+  },
+  "derotation": {
+    "rust_rate_deg_per_min": 4.114107844772089,
+    "python_rate_deg_per_min": 4.114107844772087,
+    "rate_abs_error_deg_per_min": 2e-15,
+    "rust_correlation": 0.8519916878422144,
+    "python_correlation": 0.8519917048027276
+  },
+  "recommendations": {
+    "keep_pct": 10,
+    "keep_frames": 100,
+    "kernel": "gaussian",
+    "sigma": 0.55,
+    "kernel_cv_error": 1.3932930910902554e-11,
+    "minimum_relative_weight_error": 2.036150698150471e-12
+  },
+  "benchmark": {
+    "release_profile": true,
+    "profile": "Warm local disk cache, same full 1000-frame input",
+    "whole_pipeline": {
+      "python_sec": 53.899817100027576,
+      "rust_process_wall_sec": 26.4871915000258,
+      "rust_reported_total_sec": 26.4392911,
+      "speedup": 2.0349389288771924
+    },
+    "stage_sec": {
+      "python": {
+        "extract": 6.801088199950755,
+        "align": 43.7662426000461,
+        "derotation": 1.7088507999433205,
+        "keep_recommendation": 0.022414200007915497,
+        "frame_selection": 0.0004760000156238675,
+        "kernel_recommendation": 0.0010453000431380355,
+        "projection": 1.5996940999757499
+      },
+      "rust": {
+        "extract": 3.6101969,
+        "align": 18.0445738,
+        "derotation": 0.3012832,
+        "keep_recommendation": 0.0072083,
+        "frame_selection": 0.0000587,
+        "kernel_recommendation": 0.0001769,
+        "projection": 0.1825615
+      }
+    },
+    "stage_speedup_python_over_rust": {
+      "extract": 1.8838551991307608,
+      "align": 2.4254517222261076,
+      "derotation": 5.671908689045126,
+      "keep_recommendation": 3.1094987733467665,
+      "frame_selection": 8.109029226982411,
+      "kernel_recommendation": 5.908988373024508,
+      "projection": 8.762494282615721
+    },
+    "backstage_optimization": {
+      "pre_rust_derotation_sec": 0.528815,
+      "pre_rust_keep_recommendation_sec": 0.0071654,
+      "pre_rust_projection_sec": 0.338821,
+      "pre_rust_backstage_total_sec": 0.8750304,
+      "post_rust_backstage_total_sec": 0.4912886,
+      "backstage_reduction": 0.43854682077331264,
+      "final_stage_speedup_python_over_rust": 6.78314212865055
+    }
+  },
+  "tests": {
+    "rust_core_tests": 75,
+    "rust_release_tests": 75,
+    "python_tests": 51,
+    "python_subtests": 32,
+    "avi_fixture_tests": 6,
+    "strict_clippy": true,
+    "rustfmt_check": true
+  },
+  "runtime": {
+    "openblas_file": "rust/runtime/openblas64.dll",
+    "openblas_sha256": "B788215D9D47792BCBA3A2E2A71143205A57282828A483F1FB071CA2C159F616",
+    "purpose": "Preserve NumPy-compatible BLAS and LAPACK rounding across six iterative registration passes"
+  }
+}

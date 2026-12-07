@@ -1,0 +1,17 @@
+{
+  "recorded": "2026-12-07",
+  "scope": "Wave 0 data path: five complete SER frames, row-band extraction, sums, extrema, and timestamps",
+  "runs": 15,
+  "release_profile": true,
+  "seconds": {
+    "python_internal_median": 0.05871409992687404,
+    "rust_internal_median": 0.028902,
+    "rust_process_wall_median": 0.057861899957060814,
+    "python_cold_process_median": 0.3820384999271482
+  },
+  "speedup": {
+    "internal_python_over_rust": 2.0314891677694984,
+    "cold_process_python_over_rust": 6.6025916917809155
+  },
+  "limitation": "This result covers only the completed Wave 0 data path. It is not a full extraction, registration, derotation, recommendation, or Drizzle benchmark."
+}

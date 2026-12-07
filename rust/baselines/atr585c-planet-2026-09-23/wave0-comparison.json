@@ -1,0 +1,55 @@
+{
+  "status": "match",
+  "recorded": "2026-12-07",
+  "source_sha256": "9B7B3A435CFF70014278E1DE269744DDAAB423FD362DC7E59A754799B3A97EF2",
+  "sampled_frames": [
+    0,
+    250,
+    500,
+    750,
+    999
+  ],
+  "row_band_top_down": [
+    800,
+    808
+  ],
+  "ser_comparison": {
+    "header": "match",
+    "full_sampled_frame_pixels": "match",
+    "full_sampled_frame_sha256": "match",
+    "row_band_sum_min_max_sha256": "match",
+    "first_values": "match",
+    "center_values": "match"
+  },
+  "timestamp_samples": [
+    {
+      "index": 0,
+      "seconds": 0.0
+    },
+    {
+      "index": 250,
+      "seconds": 9.137
+    },
+    {
+      "index": 500,
+      "seconds": 18.276999999999997
+    },
+    {
+      "index": 750,
+      "seconds": 27.416
+    },
+    {
+      "index": 999,
+      "seconds": 36.516999999999996
+    }
+  ],
+  "fits_roundtrip": {
+    "python_to_rust_pixels": "match",
+    "python_to_rust_row_order": "match",
+    "rust_to_python_pixels": "match"
+  },
+  "rust_unit_tests": {
+    "passed": 10,
+    "failed": 0
+  }
+}
