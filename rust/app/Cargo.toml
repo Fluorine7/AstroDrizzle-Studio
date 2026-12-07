@@ -1,0 +1,19 @@
+[package]
+name = "astrodrizzle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native AstroDrizzle Studio desktop application"
+
+[[bin]]
+name = "AstroDrizzle"
+path = "src/main.rs"
+
+[dependencies]
+core-rs = { path = "../core-rs" }
+eframe = { version = "0.38.0", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "system_fonts",
+] }

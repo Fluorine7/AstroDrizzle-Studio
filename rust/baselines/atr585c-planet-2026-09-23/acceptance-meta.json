@@ -1,0 +1,43 @@
+{
+  "derotation": {
+    "rate_deg_per_min": 4.114107844772087,
+    "total_deg": 2.503914602792371,
+    "duration_sec": 36.516999999999996,
+    "correlation": 0.8519917048027276,
+    "method": "自动图像相关性测算",
+    "usable": true
+  },
+  "keep": {
+    "keep_pct": 10,
+    "est_frames": 100,
+    "est_param": 0.55,
+    "reason": "推荐保留 10% (100/1000 帧 · 兼顾锐度、信噪比与最紧核 σ=0.55)"
+  },
+  "kernel": {
+    "kernel": "gaussian",
+    "param": 0.55,
+    "est_cv": 0.10648534319274343,
+    "min_rel_weight": 0.8593207494851115,
+    "reason": "推荐 Gaussian σ=0.55 (100帧 Bayer 2.0× · 预计 CV=0.11 · 预计无空洞 · 平滑抗网格)"
+  },
+  "result": {
+    "est_fwhm_px": 12.163994224972893,
+    "used_frames": 100,
+    "scale": 2.0,
+    "out_size": 256,
+    "kernel": "gaussian",
+    "param": 0.55,
+    "is_color": true,
+    "out_h": 256,
+    "out_w": 256,
+    "keep_pct": 10,
+    "est_fwhm_method": "edge_esf",
+    "est_fwhm_detail": "外缘 ESF 拟合 (36 条法线，双侧 LSF 9.54 px，R²=0.9972) · 像元响应与投影核的高斯等效下限 2.93 px",
+    "transit_detail_frames": 0
+  },
+  "selected_sha1": "f3abcb4cf1485c415245a03babcbab8a565cd3f2",
+  "image_mean": 0.03480430319905281,
+  "image_max": 0.3606235384941101,
+  "weight_sum": 10798954.0,
+  "elapsed_sec": 3.310080499970354
+}
