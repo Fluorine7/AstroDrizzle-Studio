@@ -38,7 +38,7 @@ vcpkg install @ports --triplet x64-windows-release --overlay-triplets=native/cma
 cmake -S . -B build/native-win -A x64 "-DQt6_DIR=$env:Qt6_DIR" "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=x64-windows-release" "-DVCPKG_OVERLAY_TRIPLETS=$pwd/native/cmake/triplets"
 cmake --build build/native-win --config Release
 ctest --test-dir build/native-win -C Release --output-on-failure
-cmake --install build/native-win --config Release --prefix dist/native-win
+cmake --install build/native-win --config Release --prefix "$pwd/dist/native-win"
 ```
 
 ## 对照月面实拍或合成素材

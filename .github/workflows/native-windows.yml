@@ -81,7 +81,7 @@ jobs:
           }
       - name: Test the unpacked application and Windows UI at 100% and 150%
         run: |
-          cmake --install build/native-win --config Release --prefix dist/native-win
+          cmake --install build/native-win --config Release --prefix "$pwd/dist/native-win"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $install = Resolve-Path dist/native-win
           $bytes = (Get-ChildItem $install -Recurse -File | Measure-Object Length -Sum).Sum
