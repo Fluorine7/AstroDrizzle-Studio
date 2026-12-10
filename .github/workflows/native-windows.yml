@@ -86,6 +86,7 @@ jobs:
           Copy-Item build/native-win/Release/window_workflow.exe "$unpacked/bin"
           foreach ($factor in '1','1.5') {
             $env:QT_SCALE_FACTOR = $factor
+            & ./native/tests/windows_startup.ps1 -Executable "$unpacked/bin/AstroDrizzle.exe" -ReferenceIcon "$pwd/native/assets/AstroDrizzle.ico" -IconPreview "$pwd/measurements/taskbar-$factor.png"
             $env:ASTRO_WINDOW_SCREENSHOT = "$pwd/measurements/windows-ui-$factor.png"
             & "$unpacked/bin/window_workflow.exe"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }

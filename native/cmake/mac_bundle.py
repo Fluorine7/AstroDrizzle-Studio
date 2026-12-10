@@ -154,6 +154,9 @@ def main():
         (resources / "qt.conf").write_text("[Paths]\nPlugins=PlugIns\n", encoding="utf-8")
         binaries = close_dependencies(app)
         sign(app, binaries)
+        # copytree preserves the build directory's timestamp. Icon Services uses the
+        # bundle timestamp to notice a changed icon when reinstalling to the same path.
+        app.touch()
         backup = app.parent / "previous.app"
         if destination.exists():
             os.rename(destination, backup)

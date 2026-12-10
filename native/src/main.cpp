@@ -25,7 +25,7 @@ int main(int argc, char **argv) {
     if (sheet.open(QIODevice::ReadOnly))
         app.setStyleSheet(QString::fromUtf8(sheet.readAll()));
     AstroWindow window;
-    window.show();
+    window.showMaximized();
     const auto args = app.arguments();
     if (args.contains("--smoke-test"))
         QTimer::singleShot(0, &app, &QCoreApplication::quit);
