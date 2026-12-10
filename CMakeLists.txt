@@ -60,7 +60,18 @@ else()
         install(DIRECTORY "$<TARGET_FILE_DIR:AstroDrizzle>/" DESTINATION ${CMAKE_INSTALL_BINDIR}
                 FILES_MATCHING PATTERN "*.dll" PATTERN "*/" EXCLUDE)
     endif()
-    qt_generate_deploy_app_script(TARGET AstroDrizzle OUTPUT_SCRIPT deploy_script NO_UNSUPPORTED_PLATFORM_ERROR)
+    if(MSVC)
+        # Ship the CRT app-local so launching the unpacked ZIP requires no installer.
+        set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION ${CMAKE_INSTALL_BINDIR})
+        include(InstallRequiredSystemLibraries)
+        set(deploy_options NO_COMPILER_RUNTIME)
+        if(Qt6_VERSION VERSION_GREATER_EQUAL 6.7)
+            # The Widgets canvas is painted with QPainter's raster backend.
+            list(APPEND deploy_options DEPLOY_TOOL_OPTIONS --no-opengl-sw)
+        endif()
+    endif()
+    qt_generate_deploy_app_script(TARGET AstroDrizzle OUTPUT_SCRIPT deploy_script
+                                  NO_UNSUPPORTED_PLATFORM_ERROR ${deploy_options})
     install(SCRIPT ${deploy_script})
 endif()
 include(CTest)

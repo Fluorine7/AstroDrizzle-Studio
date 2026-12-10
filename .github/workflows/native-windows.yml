@@ -1,0 +1,121 @@
+name: Native Windows x64
+
+on:
+  push:
+    branches: [codex/cpp-qt6, main]
+    paths: ['CMakeLists.txt', 'native/**', '.github/workflows/native-windows.yml']
+  pull_request:
+    paths: ['CMakeLists.txt', 'native/**', '.github/workflows/native-windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      VCPKG_REV: 84bab45d415d22042bd0b9081aea57f362da3f35
+      TRIPLET: x64-windows-release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          archives: qtbase
+          cache: true
+      - name: Select dependency ports
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ env.VCPKG_REV }}
+          path: build/vcpkg
+      - name: Restore release dependency cache
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: build/vcpkg/installed
+          key: native-v1-vs2022-${{ env.VCPKG_REV }}-${{ hashFiles('native/cmake/triplets/*.cmake', 'native/cmake/windows-deps.txt') }}
+      - name: Build release-only processing dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          $v = Resolve-Path build/vcpkg
+          & "$v/bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $ports = Get-Content native/cmake/windows-deps.txt
+          & "$v/vcpkg.exe" install @ports --triplet $env:TRIPLET --overlay-triplets=native/cmake/triplets --clean-after-build
+      - name: Save dependency cache
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/vcpkg/installed
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      - name: Configure and build Release
+        run: |
+          cmake -S . -B build/native-win -G "Visual Studio 17 2022" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$pwd/build/vcpkg/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=$env:TRIPLET" "-DVCPKG_OVERLAY_TRIPLETS=$pwd/native/cmake/triplets"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build/native-win --config Release --parallel 4
+      - name: Regression and GUI tests
+        run: ctest --test-dir build/native-win -C Release --output-on-failure
+      - name: Exercise Windows widgets at two display scales
+        run: |
+          New-Item -Type Directory measurements | Out-Null
+          $env:QT_QPA_PLATFORM = 'windows'
+          foreach ($factor in '1','1.5') {
+            $env:QT_SCALE_FACTOR = $factor
+            $env:ASTRO_WINDOW_SCREENSHOT = "$pwd/measurements/windows-ui-$factor.png"
+            & ./build/native-win/Release/window_workflow.exe
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Benchmark full-frame Bayer reconstruction
+        run: |
+          python -m pip install numpy==2.2.6
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python native/tests/full_frame_fixture.py "$env:RUNNER_TEMP/full.ser"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($scale in '2','2.5','3') {
+            & ./build/native-win/Release/astro-bench.exe "$env:RUNNER_TEMP/full.ser" "measurements/$scale" --scale $scale --timing-only
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Package and smoke-test isolated application
+        run: |
+          cmake --install build/native-win --config Release --prefix dist/native-win
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $install = Resolve-Path dist/native-win
+          $bytes = (Get-ChildItem $install -Recurse -File | Measure-Object Length -Sum).Sum
+          if (!(Test-Path "$install/bin/AstroDrizzle.exe")) { throw 'Missing GUI' }
+          $zip = "$pwd/dist/AstroDrizzle-Windows-x64.zip"
+          Compress-Archive -Path "$install/*" -DestinationPath $zip
+          $unpacked = "$env:RUNNER_TEMP/独立运行"
+          Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
+          $env:PATH = "$env:SystemRoot/System32;$env:SystemRoot"
+          Remove-Item Env:QT_PLUGIN_PATH,Env:QT_QPA_PLATFORM_PLUGIN_PATH,Env:QTDIR -ErrorAction SilentlyContinue
+          $env:QT_QPA_PLATFORM = 'windows'
+          $app = Start-Process "$unpacked/bin/AstroDrizzle.exe" -ArgumentList '--smoke-test' -WorkingDirectory $env:RUNNER_TEMP -PassThru
+          if (!$app.WaitForExit(30000) -or $app.ExitCode -ne 0) { throw "Portable launch failed: $($app.ExitCode)" }
+          "Windows x64 Release | installed $bytes bytes | ZIP $((Get-Item $zip).Length) bytes" | Tee-Object -FilePath measurements/package.txt | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          Get-ChildItem measurements/*/timings.json | ForEach-Object {
+            $m = Get-Content $_ -Raw | ConvertFrom-Json
+            "* $($_.Directory.Name)× | AP $($m.aps) | reconstruction $([math]::Round($m.reconstruct_s,2)) s | peak working set $([math]::Round($m.peak_rss_bytes/1MB)) MiB" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AstroDrizzle-native-Windows-x64
+          path: dist/AstroDrizzle-Windows-x64.zip
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-ui-and-measurements
+          path: measurements/
+          if-no-files-found: ignore
