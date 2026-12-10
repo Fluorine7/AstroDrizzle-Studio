@@ -64,6 +64,7 @@ void checkPreviewToolbar(AstroWindow &window, const QLabel *psf) {
     auto *selector = choice(window, "Arcsinh 保色");
     auto *balance = labeled<QCheckBox>(window, "中性白平衡预览");
     auto *fit = labeled<QPushButton>(window, "适应");
+    auto *track = window.findChild<QSlider *>("playbackSlider");
     auto *viewer = balance->parentWidget();
     const auto bounds = [viewer](const QWidget *widget) {
         return QRect(widget->mapTo(viewer, QPoint()), widget->size());
@@ -90,6 +91,8 @@ void checkPreviewToolbar(AstroWindow &window, const QLabel *psf) {
                 "White balance label is clipped");
         require(bounds(fit).left() - bar.right() >= 12, "Zoom buttons crowd the white balance label");
         require(viewer->rect().contains(bounds(psf)), "PSF label extends past the preview pane");
+        require(track && track->width() >= 100 && viewer->rect().contains(bounds(track)),
+                "Playback track does not fit the preview pane");
     }
     viewer->setMinimumWidth(minWidth);
     viewer->setMaximumWidth(maxWidth);
@@ -99,10 +102,10 @@ void checkPreviewToolbar(AstroWindow &window, const QLabel *psf) {
 
 void checkPlayback(AstroWindow &window) {
     auto *play = labeled<QPushButton>(window, "▶ 播放");
-    auto *slider = play->parentWidget()->findChild<QSlider *>();
+    auto *slider = window.findChild<QSlider *>("playbackSlider");
     require(slider && slider->maximum() > 0, "Playback needs at least two frames");
     const int boundary = slider->maximum() >= 99 ? 100 : std::min(10, slider->maximum() + 1);
-    auto *bar = play->parentWidget()->layout();
+    auto *bar = slider->parentWidget()->layout();
     const int originalValue = slider->value();
     slider->setValue(std::max(0, boundary - 4));
     QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
@@ -290,7 +293,7 @@ int main(int argc, char **argv) {
             window.resize(1280, 720);
             app.processEvents();
             require(window.width() <= 1280, "Window exceeds a 1280 logical-pixel desktop");
-            auto *track = labeled<QPushButton>(window, "▶ 播放")->parentWidget()->findChild<QSlider *>();
+            auto *track = window.findChild<QSlider *>("playbackSlider");
             require(track && track->isVisible() && track->width() >= 40, "Playback track is clipped");
             require(window.grab().save(screenshot), "Screenshot save failed");
         }

@@ -76,6 +76,16 @@ QFormLayout *form(QVBoxLayout *parent) {
     parent->addLayout(layout);
     return layout;
 }
+QFormLayout *wrappingToolbar() {
+    auto *toolbar = new QFormLayout;
+    toolbar->setContentsMargins(6, 3, 6, 3);
+    toolbar->setHorizontalSpacing(18);
+    toolbar->setVerticalSpacing(8);
+    toolbar->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    toolbar->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    toolbar->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    return toolbar;
+}
 QVBoxLayout *section(const QString &name, QVBoxLayout *parent) {
     auto *box = new QGroupBox(name);
     parent->addWidget(box);
@@ -395,13 +405,7 @@ void AstroWindow::buildViewer(QWidget *parent) {
     auto *layout = new QVBoxLayout(parent);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(5);
-    auto *toolbar = new QFormLayout;
-    toolbar->setContentsMargins(6, 3, 6, 3);
-    toolbar->setHorizontalSpacing(18);
-    toolbar->setVerticalSpacing(8);
-    toolbar->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    toolbar->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    toolbar->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    auto *toolbar = wrappingToolbar();
     layout->addLayout(toolbar);
 
     auto *selectors = new QWidget;
@@ -454,8 +458,12 @@ void AstroWindow::buildViewer(QWidget *parent) {
     connect(stretch, &QComboBox::currentIndexChanged, this, [this] { refreshFrame(); });
     connect(whiteBalance, &QCheckBox::toggled, this, [this] { refreshFrame(); });
     playBar = new QWidget;
-    auto *bar = new QHBoxLayout(playBar);
-    bar->setContentsMargins(4, 3, 4, 3);
+    auto *controlsRow = wrappingToolbar();
+    playBar->setLayout(controlsRow);
+    auto *navigation = new QWidget;
+    navigation->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    auto *bar = new QHBoxLayout(navigation);
+    bar->setContentsMargins(0, 0, 0, 0);
     play = button("▶ 播放", bar);
     reserveButtonSize(play, "⏸ 暂停");
     prev = button("◀", bar);
@@ -465,15 +473,18 @@ void AstroWindow::buildViewer(QWidget *parent) {
     bar->addWidget(fps);
     filter = combo({"仅有效帧 (跳过剔除)", "仅叠加保留帧 (Top N%)", "全部帧 (含已剔除)"});
     bar->addWidget(filter);
+    auto *timeline = new QHBoxLayout;
     scrub = new QSlider(Qt::Horizontal);
-    scrub->setMinimumWidth(48);
+    scrub->setObjectName("playbackSlider");
+    scrub->setMinimumWidth(100);
     scrub->setRange(0, 0);
-    bar->addWidget(scrub, 1);
+    timeline->addWidget(scrub, 1);
     playLabel = new QLabel("未提取帧");
     playLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    bar->addWidget(playLabel);
-    toggle = button("剔除当前帧", bar);
+    timeline->addWidget(playLabel);
+    toggle = button("剔除当前帧", timeline);
     reserveButtonSize(toggle, "恢复当前帧");
+    controlsRow->addRow(navigation, timeline);
     top->addWidget(playBar);
     connect(play, &QPushButton::clicked, this, &AstroWindow::togglePlayback);
     connect(prev, &QPushButton::clicked, this, [this] { step(-1); });
