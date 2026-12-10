@@ -5,12 +5,13 @@ from __future__ import annotations
 import math
 import warnings
 from dataclasses import dataclass
+from itertools import zip_longest
 from typing import Callable, Optional, Tuple
 
 import numpy as np
 
 from .chromatic import estimate_bayer_chromatic_alignment
-from .extractor import ExtractedDataset, _dilate_mask, _phase_corr_2d
+from .extractor import ExtractedDataset, _dilate_mask, _phase_corr_2d, _prepare_phase_correlation
 from .io_formats import bayer_channel_slices, bayer_masks
 from .sky import border_connected
 
@@ -382,159 +383,166 @@ def _fft_shift_2d(ref: np.ndarray, mov: np.ndarray, upsample: int = 50) -> Tuple
     return float(-sy[by]), float(-sx[bx])
 
 
+def _interpolate_bayer_green(image: np.ndarray, sites: dict[str, tuple[int, int]]) -> None:
+    """Replace only the R/B sites in an owned float32 plane or stack."""
+    padded = np.pad(image, ((0, 0),) * (image.ndim - 2) + ((1, 1), (1, 1)), mode="edge")
+    interpolated = padded[..., :-2, 1:-1] + padded[..., 2:, 1:-1]
+    interpolated += padded[..., 1:-1, :-2]
+    interpolated += padded[..., 1:-1, 2:]
+    interpolated *= np.float32(0.25)
+    for channel in ("R", "B"):
+        y, x = sites[channel]
+        image[..., y::2, x::2] = interpolated[..., y::2, x::2]
+
+
 def _extract_green_1x(raw: np.ndarray, is_color: bool, bayer_pattern: str) -> np.ndarray:
-    """Return 1x full-resolution Bayer-neutral Green (or Mono) plane in float32 without R/B gain bias."""
-    f = np.asarray(raw, dtype=np.float32)
     if not is_color:
-        return f
-    slices = bayer_channel_slices(bayer_pattern)
-    r_yx = slices["R"]
-    b_yx = slices["B"]
-    pad = np.pad(f, ((1, 1), (1, 1)), mode="edge")
-    g_interp = np.float32(0.25) * (pad[:-2, 1:-1] + pad[2:, 1:-1] + pad[1:-1, :-2] + pad[1:-1, 2:])
-    out = f.copy()
-    out[r_yx[0] :: 2, r_yx[1] :: 2] = g_interp[r_yx[0] :: 2, r_yx[1] :: 2]
-    out[b_yx[0] :: 2, b_yx[1] :: 2] = g_interp[b_yx[0] :: 2, b_yx[1] :: 2]
-    return out
+        return np.asarray(raw, dtype=np.float32)
+    green = raw.astype(np.float32)
+    _interpolate_bayer_green(green, bayer_channel_slices(bayer_pattern))
+    return green
 
 
-def _extract_green_1x_batch(raw_batch: np.ndarray, is_color: bool, bayer_pattern: str) -> np.ndarray:
-    """Return batch of 1x Bayer-neutral Green (or Mono) patches in float32."""
-    f = np.asarray(raw_batch, dtype=np.float32)
-    if not is_color:
-        return f
-    slices = bayer_channel_slices(bayer_pattern)
-    r_yx = slices["R"]
-    b_yx = slices["B"]
-    pad = np.pad(f, ((0, 0), (1, 1), (1, 1)), mode="edge")
-    g_interp = np.float32(0.25) * (pad[:, :-2, 1:-1] + pad[:, 2:, 1:-1] + pad[:, 1:-1, :-2] + pad[:, 1:-1, 2:])
-    out = f.copy()
-    out[:, r_yx[0] :: 2, r_yx[1] :: 2] = g_interp[:, r_yx[0] :: 2, r_yx[1] :: 2]
-    out[:, b_yx[0] :: 2, b_yx[1] :: 2] = g_interp[:, b_yx[0] :: 2, b_yx[1] :: 2]
-    return out
+def _lunar_ap_sharpness(
+    raw: np.ndarray,
+    sites: Optional[dict[str, tuple[int, int]]],
+    integral: np.ndarray,
+    bounds: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ap_size: int,
+    raw_max: float,
+) -> np.ndarray:
+    """Evaluate the existing float64 integral-image score with one reusable table."""
+    pixels = integral[1:, 1:]
+    y0, y1, x0, x1 = bounds
 
-
-def _align_lunar_surface(
-    dataset: ExtractedDataset,
-    is_color: bool,
-    bayer_pattern: str,
-    ap_size: int = 0,
-    progress_cb: Optional[Callable[[int, str], None]] = None,
-    cancel_flag: Optional[Callable[[], bool]] = None,
-) -> AlignmentResult:
-    """
-    Lunar / Solar surface registration:
-      1. Select sharpest overlapping middle reference frame `k_ref`.
-      2. Lock global drift shifts via mutual-overlap FFT phase correlation.
-      3. Build denoised 1x Green/Mono reference surface from sharpest overlapping frames.
-      4. Place 50%-overlapping AP grid; score per-AP local Bayer-safe sharpness via integral image.
-      5. Run vectorized local Gauss-Newton LK seeing-warp tracking per textured AP and interpolate smooth APs.
-    """
-    n = len(dataset.crops)
-    ch, cw = dataset.crop_h, dataset.crop_w
-    inc_idx = np.where(dataset.included)[0]
-    if inc_idx.size == 0:
-        raise ValueError("没有有效帧可供配准，请先检查提取设置或恢复有效帧")
-
-    def report(pct: int, msg: str) -> None:
-        if progress_cb is not None:
-            progress_cb(pct, msg)
-
-    # 1. Pick sharpest reference frame near temporal center for maximum drift overlap
-    if len(inc_idx) >= 5:
-        m_lo = len(inc_idx) // 5
-        m_hi = max(m_lo + 1, len(inc_idx) - len(inc_idx) // 5)
-        mid_sub = inc_idx[m_lo:m_hi]
-        k_ref = int(mid_sub[int(np.argmax(dataset.lap_norm[mid_sub]))])
-    else:
-        k_ref = int(inc_idx[int(np.argmax(dataset.lap_norm[inc_idx]))])
-
-    report(8, f"月面配准：选定第 #{k_ref + 1} 帧为参考帧，精确锁定全画幅漂移...")
-
-    bin_f = 2 if max(ch, cw) <= 2048 else 4
-
-    def _to_bin(arr: np.ndarray) -> np.ndarray:
-        eh, ew = (arr.shape[0] // bin_f) * bin_f, (arr.shape[1] // bin_f) * bin_f
-        f = np.asarray(arr[:eh, :ew], dtype=np.float32)
-        return f.reshape(eh // bin_f, bin_f, ew // bin_f, bin_f).mean(axis=(1, 3))
-
-    ref_b = _to_bin(dataset.crops[k_ref])
-    bh_b, bw_b = ref_b.shape
-    shifts_xy = dataset.centroids.copy()
-    dx_crop = np.zeros(n, dtype=np.float64)
-    dy_crop = np.zeros(n, dtype=np.float64)
-    alphas = np.ones(n, dtype=np.float64)
-
-    ref_cx_c = dataset.centroids[k_ref, 0] - dataset.origins[k_ref, 0]
-    ref_cy_c = dataset.centroids[k_ref, 1] - dataset.origins[k_ref, 1]
-    step_global = max(1, len(inc_idx) // 10)
-
-    for j, k in enumerate(inc_idx):
-        if cancel_flag and cancel_flag():
-            raise InterruptedError("已取消")
-        if int(k) == k_ref:
-            dx_crop[k] = 0.0
-            dy_crop[k] = 0.0
-            alphas[k] = 1.0
-            shifts_xy[k, 0] = dataset.origins[k, 0] + cw / 2.0
-            shifts_xy[k, 1] = dataset.origins[k, 1] + ch / 2.0
-            continue
-
-        dx_0 = (dataset.centroids[k, 0] - dataset.origins[k, 0]) - ref_cx_c
-        dy_0 = (dataset.centroids[k, 1] - dataset.origins[k, 1]) - ref_cy_c
-        ix = int(round(dx_0 / bin_f))
-        iy = int(round(dy_0 / bin_f))
-
-        # Mutual overlap rectangle in binned coordinates:
-        # mov(my, mx) aligns with ref(my - iy, mx - ix)
-        rx0 = max(0, -ix)
-        rx1 = min(bw_b, bw_b - ix)
-        ry0 = max(0, -iy)
-        ry1 = min(bh_b, bh_b - iy)
-        mov_b = _to_bin(dataset.crops[k])
-
-        if rx1 - rx0 >= 24 and ry1 - ry0 >= 24:
-            ref_ov = ref_b[ry0:ry1, rx0:rx1]
-            mov_ov = mov_b[ry0 + iy : ry1 + iy, rx0 + ix : rx1 + ix]
-            rx_s, ry_s = _phase_corr_2d(ref_ov, mov_ov)
-            dx_crop[k] = (ix + rx_s) * bin_f
-            dy_crop[k] = (iy + ry_s) * bin_f
-            m_ref = max(float(np.mean(ref_ov)), 1e-6)
-            alphas[k] = float(np.clip(float(np.mean(mov_ov)) / m_ref, 0.35, 2.5))
+    def rectangle_sums() -> np.ndarray:
+        if pixels.shape[1] >= 1024:
+            # A contiguous row update keeps the vertical prefix sum in the same order.
+            for row in range(1, len(pixels)):
+                pixels[row] += pixels[row - 1]
         else:
-            dx_crop[k] = dx_0
-            dy_crop[k] = dy_0
+            np.cumsum(pixels, axis=0, out=pixels)
+        np.cumsum(pixels, axis=1, out=pixels)
+        return integral[y1, x1] - integral[y0, x1] - integral[y1, x0] + integral[y0, x0]
 
-        shifts_xy[k, 0] = dataset.origins[k, 0] + cw / 2.0 + dx_crop[k]
-        shifts_xy[k, 1] = dataset.origins[k, 1] + ch / 2.0 + dy_crop[k]
-
-        if (j + 1) % step_global == 0 or (j + 1) == len(inc_idx):
-            report(8 + int(18 * (j + 1) / max(len(inc_idx), 1)), f"月面配准：全局漂移锁定 {j + 1}/{len(inc_idx)} 帧...")
-
-    # Normalize alphas median to 1.0
-    med_al = max(float(np.median(alphas[inc_idx])), 1e-3)
-    alphas /= med_al
-
-    # 2. Build crisp 1x Green/Mono reference surface from k_ref (avoids unaligned seeing blur in template)
-    report(28, "准备 1× 参考月面图并分布 AP 控制点...")
-    ref_1x = _extract_green_1x(dataset.crops[k_ref], is_color, bayer_pattern) / np.float32(max(float(alphas[k_ref]), 1e-3))
-
-    # 3. Auto AP sizing and noise-robust sky-excluding texture placement
-    min_dim = min(ch, cw)
-    if ap_size <= 0:
-        if min_dim <= 640:
-            ap_sz = 64
-        elif min_dim <= 1200:
-            ap_sz = 96
-        elif min_dim <= 2000:
-            ap_sz = 128
-        elif min_dim <= 3000:
-            ap_sz = 192
+    if sites is not None:
+        g1_y, g1_x = sites["G1"]
+        g2_y, g2_x = sites["G2"]
+        h, w = pixels.shape
+        g1 = raw[g1_y::2, g1_x::2][:h, :w]
+        g2 = raw[g2_y::2, g2_x::2][:h, :w]
+        if min(h, w) > 1:
+            if sites["G1"] == (0, 1):
+                energy = np.subtract(g1[:-1, :-1], g2[:-1, 1:], dtype=np.float32)
+            else:
+                energy = np.subtract(g1[:-1, 1:], g2[:-1, :-1], dtype=np.float32)
+            np.square(energy, out=energy)
+            energy += np.subtract(g1[1:, :-1], g2[:-1, :-1], dtype=np.float32) ** 2
+            energy += np.subtract(g1[:-1, :-1], g2[:-1, :-1], dtype=np.float32) ** 2
+            pixels[:-1, :-1] = energy
+            pixels[-1, :-1] = energy[-1]
+            pixels[:, -1] = pixels[:, -2]
+            del energy
         else:
-            ap_sz = 256
+            pixels.fill(0.0)
+        power = rectangle_sums()
+        np.add(g1, g2, out=pixels, dtype=np.float32)
     else:
-        ap_sz = int(ap_size)
-    ap_sz = min((min_dim // 2) * 2, max(32, min((ap_sz // 2) * 2, ((min_dim - 8) // 2) * 2)))
+        pixels.fill(0.0)
+        gx = np.subtract(raw[1:-1, 2:], raw[1:-1, :-2], dtype=np.float32)
+        gy = np.subtract(raw[2:, 1:-1], raw[:-2, 1:-1], dtype=np.float32)
+        np.square(gx, out=gx)
+        np.square(gy, out=gy)
+        np.add(gx, gy, out=pixels[1:-1, 1:-1], dtype=np.float32)
+        del gx, gy
+        power = rectangle_sums()
+        np.maximum(raw, 0.0, out=pixels, dtype=np.float32)
+
+    flux = rectangle_sums()
+    area_fraction = ((y1 - y0) * (x1 - x0)) / (ap_size * ap_size)
+    return np.sqrt(np.maximum(power, 0.0) * area_fraction) / np.maximum(flux, 1e-6 * raw_max) * 1e3
+
+
+def _lunar_warp_patches(observations: np.ndarray, x: np.ndarray, y: np.ndarray, out: np.ndarray) -> None:
+    """Resample the inner window of each patch at its current subpixel displacement."""
+    side = out.shape[1]
+    pad = (observations.shape[1] - side) // 2
+    low, high = -float(pad) + 1e-3, float(pad) - 1.001
+    x = np.minimum(high, np.fmax(low, x.astype(np.float64)))
+    y = np.minimum(high, np.fmax(low, y.astype(np.float64)))
+    ix = np.floor(x).astype(np.intp)
+    iy = np.floor(y).astype(np.intp)
+    wx = (x - ix).astype(np.float32)
+    wy = (y - iy).astype(np.float32)
+    omx, omy = np.float32(1.0) - wx, np.float32(1.0) - wy
+    weights = zip(omy * omx, omy * wx, wy * omx, wy * wx)
+    for patch, dest, x0, y0, (tl, tr, bl, br) in zip(observations, out, ix + pad, iy + pad, weights):
+        x1, y1 = x0 + side, y0 + side
+        np.multiply(tl, patch[y0:y1, x0:x1], out=dest)
+        dest += tr * patch[y0:y1, x0 + 1:x1 + 1]
+        dest += bl * patch[y0 + 1:y1 + 1, x0:x1]
+        dest += br * patch[y0 + 1:y1 + 1, x0 + 1:x1 + 1]
+
+
+def _refine_lunar_patches(
+    observations: np.ndarray,
+    template: np.ndarray,
+    inverse_jacobian: np.ndarray,
+    seed_x: np.ndarray,
+    seed_y: np.ndarray,
+    dx: np.ndarray,
+    dy: np.ndarray,
+    bias: np.ndarray,
+    *,
+    iterations: int,
+    step_limit: float,
+    shift_limit: float,
+    tolerance: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Run one existing inverse-compositional fitting stage for a group of frames."""
+    count = len(observations)
+    residual = np.empty((count, *template.shape), dtype=np.float32)
+    for _ in range(iterations):
+        _lunar_warp_patches(observations, seed_x + dx, seed_y + dy, residual)
+        residual -= template[None, :, :]
+        residual -= bias[:, None, None]
+        update = residual.reshape(count, -1) @ inverse_jacobian
+        step_x = np.clip(update[:, 0], -step_limit, step_limit)
+        step_y = np.clip(update[:, 1], -step_limit, step_limit)
+        dx = np.clip(dx + step_x, np.float32(-shift_limit), np.float32(shift_limit))
+        dy = np.clip(dy + step_y, np.float32(-shift_limit), np.float32(shift_limit))
+        bias += update[:, 2]
+        if max(float(np.max(np.abs(step_x))), float(np.max(np.abs(step_y)))) < tolerance:
+            break
+    return dx, dy, residual
+
+
+def _lunar_patch_correlations(
+    warped: np.ndarray,
+    weights: np.ndarray,
+    weight_sum: float,
+    reference_centered: np.ndarray,
+    reference_power: float,
+) -> np.ndarray:
+    rows = warped.reshape(len(warped), -1)
+    corr = np.empty(len(rows), dtype=np.float64)
+    # Keep the float64 reductions row-by-row, using a small working set even for 256px APs.
+    block = max(1, 262144 // rows.shape[1])
+    for start in range(0, len(rows), block):
+        end = min(start + block, len(rows))
+        section = rows[start:end]
+        means = np.sum(weights * section, axis=1, keepdims=True, dtype=np.float64) / weight_sum
+        centered = section.astype(np.float64)
+        centered -= means
+        weighted = weights * centered
+        variance = np.sum(weighted * centered, axis=1)
+        weighted *= reference_centered
+        corr[start:end] = np.sum(weighted, axis=1) / np.sqrt(np.maximum(variance, 1e-12) * reference_power)
+    return corr
+
+
+def _lunar_ap_grid(ref_1x: np.ndarray, ap_sz: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ch, cw = ref_1x.shape
     half = ap_sz // 2
     step = max(16, (ap_sz // 4) * 2)
 
@@ -553,13 +561,17 @@ def _align_lunar_surface(
 
     ref_sm = _smooth_binomial5(_smooth_binomial5(ref_1x))
     gy_sm, gx_sm = np.gradient(ref_sm)
-    gmag_sm = np.hypot(gx_sm, gy_sm)
+    np.hypot(gx_sm, gy_sm, out=gx_sm)
+    gmag_sm = gx_sm
+    del ref_sm, gy_sm
 
     # Estimate sensor noise floor directly on ref_1x[::2, ::2] via 2D Laplacian MAD
     s_sub = ref_1x[::2, ::2].astype(np.float64)
     if s_sub.shape[0] >= 4 and s_sub.shape[1] >= 4:
         lap = 4.0 * s_sub[1:-1, 1:-1] - s_sub[:-2, 1:-1] - s_sub[2:, 1:-1] - s_sub[1:-1, :-2] - s_sub[1:-1, 2:]
-        sigma_n = 1.4826 * float(np.median(np.abs(lap))) / math.sqrt(20.0)
+        np.abs(lap, out=lap)
+        sigma_n = 1.4826 * float(np.median(lap, overwrite_input=True)) / math.sqrt(20.0)
+        del lap
         noise_grad = 0.14 * sigma_n
     else:
         noise_grad = 0.0
@@ -603,299 +615,308 @@ def _align_lunar_surface(
     if not np.any(has_texture) and np.any((tex_arr > 0) & ~is_sky):
         # A faint feature can still carry a displacement estimate when the whole field is low contrast.
         has_texture[int(np.argmax(np.where(is_sky, -1.0, tex_arr)))] = True
+    return ap_centers, has_texture, is_sky
 
-    # Unsmoothed float32 gradients for accurate subpixel LK alignment
-    gy_ref, gx_ref = np.gradient(ref_1x)
+
+def _align_lunar_surface(
+    dataset: ExtractedDataset,
+    is_color: bool,
+    bayer_pattern: str,
+    ap_size: int = 0,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    cancel_flag: Optional[Callable[[], bool]] = None,
+) -> AlignmentResult:
+    """
+    Lunar / Solar surface registration:
+      1. Select sharpest overlapping middle reference frame `k_ref`.
+      2. Lock global drift shifts via mutual-overlap FFT phase correlation.
+      3. Build denoised 1x Green/Mono reference surface from sharpest overlapping frames.
+      4. Place 50%-overlapping AP grid; score per-AP local Bayer-safe sharpness via integral image.
+      5. Run vectorized local Gauss-Newton LK seeing-warp tracking per textured AP and interpolate smooth APs.
+    """
+    n = len(dataset.crops)
+    ch, cw = dataset.crop_h, dataset.crop_w
+    inc_idx = np.where(dataset.included)[0]
+    if inc_idx.size == 0:
+        raise ValueError("没有有效帧可供配准，请先检查提取设置或恢复有效帧")
+
+    def report(pct: int, msg: str) -> None:
+        if progress_cb is not None:
+            progress_cb(pct, msg)
+
+    # 1. Pick sharpest reference frame near temporal center for maximum drift overlap
+    if len(inc_idx) >= 5:
+        m_lo = len(inc_idx) // 5
+        m_hi = max(m_lo + 1, len(inc_idx) - len(inc_idx) // 5)
+        mid_sub = inc_idx[m_lo:m_hi]
+        k_ref = int(mid_sub[int(np.argmax(dataset.lap_norm[mid_sub]))])
+    else:
+        k_ref = int(inc_idx[int(np.argmax(dataset.lap_norm[inc_idx]))])
+
+    report(8, f"月面配准：选定第 #{k_ref + 1} 帧为参考帧，精确锁定全画幅漂移...")
+
+    bin_f = 2 if max(ch, cw) <= 2048 else 4
+
+    def _to_bin(arr: np.ndarray) -> np.ndarray:
+        eh, ew = (arr.shape[0] // bin_f) * bin_f, (arr.shape[1] // bin_f) * bin_f
+        cells = arr[:eh, :ew].reshape(eh // bin_f, bin_f, ew // bin_f, bin_f)
+        return cells.mean(axis=(1, 3), dtype=np.float32)
+
+    ref_b = _to_bin(dataset.crops[k_ref])
+    bh_b, bw_b = ref_b.shape
+    shifts_xy = dataset.centroids.copy()
+    dx_crop = np.zeros(n, dtype=np.float64)
+    dy_crop = np.zeros(n, dtype=np.float64)
+    alphas = np.ones(n, dtype=np.float64)
+
+    ref_cx_c = dataset.centroids[k_ref, 0] - dataset.origins[k_ref, 0]
+    ref_cy_c = dataset.centroids[k_ref, 1] - dataset.origins[k_ref, 1]
+    step_global = max(1, len(inc_idx) // 10)
+    last_overlap = None
+    prepared = None
+
+    for j, k in enumerate(inc_idx):
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+        if int(k) == k_ref:
+            dx_crop[k] = 0.0
+            dy_crop[k] = 0.0
+            alphas[k] = 1.0
+            shifts_xy[k, 0] = dataset.origins[k, 0] + cw / 2.0
+            shifts_xy[k, 1] = dataset.origins[k, 1] + ch / 2.0
+            continue
+
+        dx_0 = (dataset.centroids[k, 0] - dataset.origins[k, 0]) - ref_cx_c
+        dy_0 = (dataset.centroids[k, 1] - dataset.origins[k, 1]) - ref_cy_c
+        ix = int(round(dx_0 / bin_f))
+        iy = int(round(dy_0 / bin_f))
+
+        # Mutual overlap rectangle in binned coordinates:
+        # mov(my, mx) aligns with ref(my - iy, mx - ix)
+        rx0 = max(0, -ix)
+        rx1 = min(bw_b, bw_b - ix)
+        ry0 = max(0, -iy)
+        ry1 = min(bh_b, bh_b - iy)
+        if rx1 - rx0 >= 24 and ry1 - ry0 >= 24:
+            ref_ov = ref_b[ry0:ry1, rx0:rx1]
+            overlap = (rx0, rx1, ry0, ry1)
+            if last_overlap != overlap:
+                prepared = _prepare_phase_correlation(ref_ov)
+                m_ref = max(float(np.mean(ref_ov)), 1e-6)
+                last_overlap = overlap
+            mov_b = _to_bin(dataset.crops[k])
+            mov_ov = mov_b[ry0 + iy : ry1 + iy, rx0 + ix : rx1 + ix]
+            rx_s, ry_s = _phase_corr_2d(ref_ov, mov_ov, prepared)
+            dx_crop[k] = (ix + rx_s) * bin_f
+            dy_crop[k] = (iy + ry_s) * bin_f
+            alphas[k] = float(np.clip(float(np.mean(mov_ov)) / m_ref, 0.35, 2.5))
+        else:
+            dx_crop[k] = dx_0
+            dy_crop[k] = dy_0
+
+        shifts_xy[k, 0] = dataset.origins[k, 0] + cw / 2.0 + dx_crop[k]
+        shifts_xy[k, 1] = dataset.origins[k, 1] + ch / 2.0 + dy_crop[k]
+
+        if (j + 1) % step_global == 0 or (j + 1) == len(inc_idx):
+            report(8 + int(18 * (j + 1) / max(len(inc_idx), 1)), f"月面配准：全局漂移锁定 {j + 1}/{len(inc_idx)} 帧...")
+    del prepared
+
+    # Normalize alphas median to 1.0
+    med_al = max(float(np.median(alphas[inc_idx])), 1e-3)
+    alphas /= med_al
+
+    # 2. Build crisp 1x Green/Mono reference surface from k_ref (avoids unaligned seeing blur in template)
+    report(28, "准备 1× 参考月面图并分布 AP 控制点...")
+    sites = bayer_channel_slices(bayer_pattern) if is_color else None
+    ref_1x = dataset.crops[k_ref].astype(np.float32)
+    if sites is not None:
+        _interpolate_bayer_green(ref_1x, sites)
+    ref_1x /= np.float32(max(float(alphas[k_ref]), 1e-3))
+
+    # 3. Auto AP sizing and noise-robust sky-excluding texture placement
+    min_dim = min(ch, cw)
+    if ap_size <= 0:
+        if min_dim <= 640:
+            ap_sz = 64
+        elif min_dim <= 1200:
+            ap_sz = 96
+        elif min_dim <= 2000:
+            ap_sz = 128
+        elif min_dim <= 3000:
+            ap_sz = 192
+        else:
+            ap_sz = 256
+    else:
+        ap_sz = int(ap_size)
+    ap_sz = min((min_dim // 2) * 2, max(32, min((ap_sz // 2) * 2, ((min_dim - 8) // 2) * 2)))
+    half = ap_sz // 2
+    ap_centers, has_texture, is_sky = _lunar_ap_grid(ref_1x, ap_sz)
 
     M = len(ap_centers)
     n_tex = int(np.sum(has_texture))
     report(36, f"布置 {M} 个 AP 区块 ({ap_sz}×{ap_sz} px，高纹理 {n_tex} 个)，评估各区域局部锐度...")
 
-    # 4. Precompute integral images directly from Bayer G1/G2 (or Mono) for ultra-fast local AP sharpness
-    # (ap_valid shape: (M, N))
-    ap_shifts = np.zeros((M, n, 2), dtype=np.float64)
+    # 4. Score each AP from the visible portion of the frame with a reusable integral image.
     ap_quality = np.zeros((M, n), dtype=np.float64)
     ap_valid = np.zeros((M, n), dtype=bool)
-    fit_valid = np.zeros((M, n), dtype=bool)
-
-    kx_all = ap_centers[:, 0:1] + dx_crop[None, :]  # (M, N)
-    ky_all = ap_centers[:, 1:2] + dy_crop[None, :]  # (M, N)
-    for k in inc_idx:
-        # The local tracker needs a complete window. Drizzle can project the observed part of a window.
-        ap_valid[:, k] = (
-            (kx_all[:, k] > -half) & (kx_all[:, k] < cw + half)
-            & (ky_all[:, k] > -half) & (ky_all[:, k] < ch + half)
-        )
-        fit_valid[:, k] = (
-            (kx_all[:, k] >= half + 4)
-            & (kx_all[:, k] <= cw - half - 4)
-            & (ky_all[:, k] >= half + 4)
-            & (ky_all[:, k] <= ch - half - 4)
-        )
-
-    if is_color:
-        slices = bayer_channel_slices(bayer_pattern)
-        g1_sy, g1_sx = slices["G1"]
-        g2_sy, g2_sx = slices["G2"]
-
     quality_bin = 2 if is_color else 1
     quality_size = ap_sz // quality_bin
+    qh, qw = ch // quality_bin, cw // quality_bin
+    integral = np.zeros((qh + 1, qw + 1), dtype=np.float64)
     step_q = max(1, len(inc_idx) // 10)
-    # Integral image per frame k for O(1) local AP sharpness across all M APs
     for idx_j, k in enumerate(inc_idx):
         if cancel_flag and cancel_flag():
             raise InterruptedError("已取消")
-        raw_k = dataset.crops[k]
-        # Bayer-safe gradient energy at 2x subgrid (directly on native G1/G2 sites) or full grid for Mono
-        if is_color:
-            g1 = raw_k[g1_sy::2, g1_sx::2].astype(np.float32)
-            g2 = raw_k[g2_sy::2, g2_sx::2].astype(np.float32)
-            gh, gw = min(g1.shape[0], g2.shape[0]), min(g1.shape[1], g2.shape[1])
-            g1, g2 = g1[:gh, :gw], g2[:gh, :gw]
-            if slices["G1"] == (0, 1):
-                diff = (g1[:-1, :-1] - g2[:-1, 1:]) ** 2 + (g1[1:, :-1] - g2[:-1, :-1]) ** 2 + (g1[:-1, :-1] - g2[:-1, :-1]) ** 2
-            else:
-                diff = (g1[:-1, 1:] - g2[:-1, :-1]) ** 2 + (g1[1:, :-1] - g2[:-1, :-1]) ** 2 + (g1[:-1, :-1] - g2[:-1, :-1]) ** 2
-            lum_e = np.pad(diff.astype(np.float64), ((0, 1), (0, 1)), mode="edge")
-            lum_s = (g1 + g2).astype(np.float64)
-            sat_e = np.zeros((gh + 1, gw + 1), dtype=np.float64)
-            sat_s = np.zeros((gh + 1, gw + 1), dtype=np.float64)
-            sat_e[1:, 1:] = np.cumsum(np.cumsum(lum_e, axis=0), axis=1)
-            sat_s[1:, 1:] = np.cumsum(np.cumsum(lum_s, axis=0), axis=1)
-        else:
-            g1x = raw_k.astype(np.float32)
-            gx_k = g1x[:, 2:] - g1x[:, :-2]
-            gy_k = g1x[2:, :] - g1x[:-2, :]
-            e_map = np.zeros((ch, cw), dtype=np.float64)
-            e_map[1:-1, 1:-1] = gx_k[1:-1, :] ** 2 + gy_k[:, 1:-1] ** 2
-            sat_e = np.zeros((ch + 1, cw + 1), dtype=np.float64)
-            sat_s = np.zeros((ch + 1, cw + 1), dtype=np.float64)
-            sat_e[1:, 1:] = np.cumsum(np.cumsum(e_map, axis=0), axis=1)
-            sat_s[1:, 1:] = np.cumsum(np.cumsum(np.maximum(g1x, 0.0), axis=0, dtype=np.float64), axis=1)
-
-        vis_m = np.where(ap_valid[:, k])[0]
-        if vis_m.size > 0:
-            y_start = np.rint(ky_all[vis_m, k] - half).astype(np.int32) // quality_bin
-            x_start = np.rint(kx_all[vis_m, k] - half).astype(np.int32) // quality_bin
-            y0 = np.clip(y_start, 0, sat_e.shape[0] - 1)
-            x0 = np.clip(x_start, 0, sat_e.shape[1] - 1)
-            y1 = np.clip(y_start + quality_size, 0, sat_e.shape[0] - 1)
-            x1 = np.clip(x_start + quality_size, 0, sat_e.shape[1] - 1)
-            e_sum = sat_e[y1, x1] - sat_e[y0, x1] - sat_e[y1, x0] + sat_e[y0, x0]
-            s_sum = sat_s[y1, x1] - sat_s[y0, x1] - sat_s[y1, x0] + sat_s[y0, x0]
-            area_fraction = ((y1 - y0) * (x1 - x0)) / (quality_size * quality_size)
-            ap_quality[vis_m, k] = np.sqrt(np.maximum(e_sum, 0.0) * area_fraction) / np.maximum(s_sum, 1e-6 * dataset.raw_max) * 1e3
-
+        kx, ky = ap_centers[:, 0] + dx_crop[k], ap_centers[:, 1] + dy_crop[k]
+        visible = (kx > -half) & (kx < cw + half) & (ky > -half) & (ky < ch + half)
+        ap_valid[:, k] = visible
+        if np.any(visible):
+            y_start = np.rint(ky[visible] - half).astype(np.int32) // quality_bin
+            x_start = np.rint(kx[visible] - half).astype(np.int32) // quality_bin
+            bounds = (
+                np.clip(y_start, 0, qh), np.clip(y_start + quality_size, 0, qh),
+                np.clip(x_start, 0, qw), np.clip(x_start + quality_size, 0, qw),
+            )
+            ap_quality[visible, k] = _lunar_ap_sharpness(
+                dataset.crops[k], sites, integral, bounds, quality_size, dataset.raw_max,
+            )
         if (idx_j + 1) % step_q == 0 or (idx_j + 1) == len(inc_idx):
             report(36 + int(14 * (idx_j + 1) / max(len(inc_idx), 1)), f"月面配准：评估各 AP 局部锐度 {idx_j + 1}/{len(inc_idx)} 帧...")
+    del integral
 
-    # 5. Per-AP batched Contiguous-Slice Inverse-Compositional LK for textured APs
+    # 5. Per-AP inverse-compositional LK for textured windows.
     report(52, f"逐块执行局部视宁度畸变拟合 ({n_tex} 个纹理 AP)...")
+    ap_shifts = np.zeros((M, n, 2), dtype=np.float64)
+    gy_ref, gx_ref = np.gradient(ref_1x)
     ap_c = ap_sz // 2
     pad_c = 4 if ap_c >= 16 else 3
     H_c = ap_c - 2 * pad_c
     use_stage1 = H_c >= 6
     if use_stage1:
-        w_c = np.outer(np.hanning(H_c), np.hanning(H_c)).astype(np.float32)
-        wc_flat = w_c.ravel()
+        wc_flat = np.outer(np.hanning(H_c), np.hanning(H_c)).astype(np.float32).ravel()
         ones_c = np.ones(H_c * H_c, dtype=np.float32)
-
     pad = min(7, max(0, (ap_sz - 4) // 2))
     H = ap_sz - 2 * pad
-    w_in = np.outer(np.hanning(H), np.hanning(H)).astype(np.float32)
-    w_in_flat = w_in.ravel()
+    w_in_flat = np.outer(np.hanning(H), np.hanning(H)).astype(np.float32).ravel()
     sum_w_in = max(float(np.sum(w_in_flat, dtype=np.float64)), 1e-9)
     ones_in = np.ones(H * H, dtype=np.float32)
+    inv_alphas = (1.0 / np.maximum(alphas, 1e-3)).astype(np.float32)
+    inc_dx, inc_dy = dx_crop[inc_idx], dy_crop[inc_idx]
 
-    tex_indices = np.where(has_texture)[0]
-    rep_step = max(1, min(10, n_tex // 30)) if n_tex > 0 else 1
+    def inverse_jacobian(gx, gy, weights, ones):
+        jacobian = np.stack([-gx.ravel(), -gy.ravel(), ones], axis=0)
+        weighted = jacobian * weights[None, :]
+        hessian = (weighted @ jacobian.T).astype(np.float64) + np.diag([1e-6, 1e-6, 1e-6])
+        return np.ascontiguousarray(np.linalg.solve(hessian, weighted.astype(np.float64)).astype(np.float32).T)
 
-    for tj, m in enumerate(tex_indices):
-        if cancel_flag and cancel_flag():
-            raise InterruptedError("已取消")
-        vis_k = np.where(fit_valid[m])[0]
-        if vis_k.size < 2:
-            continue
+    def fit_batch(frames, px0, py0, seed_x, seed_y, coarse, template, fine_jacobian, dp_t, dp_t_ss):
+        count = len(frames)
+        obs = np.empty((count, ap_sz, ap_sz), dtype=np.float32)
+        for j, (k, x, y) in enumerate(zip(frames, px0, py0)):
+            obs[j] = dataset.crops[int(k), y:y + ap_sz, x:x + ap_sz]
+        if sites is not None:
+            _interpolate_bayer_green(obs, sites)
+        obs *= inv_alphas[frames, None, None]
 
-        ax, ay = float(ap_centers[m, 0]), float(ap_centers[m, 1])
+        dx = np.zeros(count, dtype=np.float32)
+        dy = np.zeros(count, dtype=np.float32)
+        bias = np.zeros(count, dtype=np.float32)
+        if coarse is not None:
+            obs_c = np.float32(0.25) * (obs[:, 0::2, 0::2] + obs[:, 0::2, 1::2] + obs[:, 1::2, 0::2] + obs[:, 1::2, 1::2])
+            coarse_template, coarse_jacobian = coarse
+            dx, dy, residual = _refine_lunar_patches(
+                obs_c, coarse_template, coarse_jacobian, seed_x * np.float32(0.5), seed_y * np.float32(0.5),
+                dx, dy, bias, iterations=3, step_limit=0.8, shift_limit=2.0, tolerance=5e-3,
+            )
+            del obs_c, residual
+
+        dx, dy, warped = _refine_lunar_patches(
+            obs, template, fine_jacobian, seed_x, seed_y, dx * np.float32(2.0), dy * np.float32(2.0), bias,
+            iterations=4, step_limit=0.9, shift_limit=4.0, tolerance=2e-3,
+        )
+        _lunar_warp_patches(obs, seed_x + dx, seed_y + dy, warped)
+        del obs
+        corr = _lunar_patch_correlations(warped, w_in_flat, sum_w_in, dp_t, dp_t_ss)
+        dx, dy = dx.astype(np.float64), dy.astype(np.float64)
+        good = (corr >= 0.50) & (np.hypot(dx, dy) <= 3.9)
+        return np.where(good, dx, 0.0), np.where(good, dy, 0.0), good
+
+    def fit_ap(m):
+        ax, ay = ap_centers[m]
+        kx, ky = ax + inc_dx, ay + inc_dy
+        # Local LK needs a complete window even when a partial AP can be projected by Drizzle.
+        visible = ((kx >= half + 4) & (kx <= cw - half - 4)
+                   & (ky >= half + 4) & (ky <= ch - half - 4))
+        vis_k = inc_idx[visible]
+        count = len(vis_k)
+        if count < 2:
+            yield 1.0
+            return
+
         ax0, ay0 = int(round(ax - half)), int(round(ay - half))
-        T = np.asarray(ref_1x[ay0 : ay0 + ap_sz, ax0 : ax0 + ap_sz], dtype=np.float32)
-        gTy = np.asarray(gy_ref[ay0 : ay0 + ap_sz, ax0 : ax0 + ap_sz], dtype=np.float32)
-        gTx = np.asarray(gx_ref[ay0 : ay0 + ap_sz, ax0 : ax0 + ap_sz], dtype=np.float32)
-
+        T = ref_1x[ay0:ay0 + ap_sz, ax0:ax0 + ap_sz]
+        fine = np.s_[ay0 + pad:ay0 + ap_sz - pad, ax0 + pad:ax0 + ap_sz - pad]
+        template = np.ascontiguousarray(ref_1x[fine])
+        fine_jacobian = inverse_jacobian(gx_ref[fine], gy_ref[fine], w_in_flat, ones_in)
+        coarse = None
         if use_stage1:
             T_c = np.float32(0.25) * (T[0::2, 0::2] + T[0::2, 1::2] + T[1::2, 0::2] + T[1::2, 1::2])
-            gTy_c, gTx_c = np.gradient(T_c)
-            T_c_in = np.ascontiguousarray(T_c[pad_c : ap_c - pad_c, pad_c : ap_c - pad_c])
-            gTx_c_in = gTx_c[pad_c : ap_c - pad_c, pad_c : ap_c - pad_c]
-            gTy_c_in = gTy_c[pad_c : ap_c - pad_c, pad_c : ap_c - pad_c]
-            J_raw_c = np.stack([-gTx_c_in.ravel(), -gTy_c_in.ravel(), ones_c], axis=0)
-            J_w_c = J_raw_c * wc_flat[None, :]
-            H_c_mat = (J_w_c @ J_raw_c.T).astype(np.float64) + np.diag([1e-6, 1e-6, 1e-6])
-            H_inv_J_c_T = np.ascontiguousarray(np.linalg.solve(H_c_mat, J_w_c.astype(np.float64)).astype(np.float32).T)
+            gy_c, gx_c = np.gradient(T_c)
+            inner_c = np.s_[pad_c:ap_c - pad_c, pad_c:ap_c - pad_c]
+            coarse = (np.ascontiguousarray(T_c[inner_c]), inverse_jacobian(gx_c[inner_c], gy_c[inner_c], wc_flat, ones_c))
+            del T_c, gy_c, gx_c
 
-        T_in = np.ascontiguousarray(T[pad : ap_sz - pad, pad : ap_sz - pad])
-        gTx_in = gTx[pad : ap_sz - pad, pad : ap_sz - pad]
-        gTy_in = gTy[pad : ap_sz - pad, pad : ap_sz - pad]
-        J_raw = np.stack([-gTx_in.ravel(), -gTy_in.ravel(), ones_in], axis=0)
-        J_w = J_raw * w_in_flat[None, :]
-        H_mat = (J_w @ J_raw.T).astype(np.float64) + np.diag([1e-6, 1e-6, 1e-6])
-        H_inv_J_T = np.ascontiguousarray(np.linalg.solve(H_mat, J_w.astype(np.float64)).astype(np.float32).T)
-
-        T_in_flat = T_in.ravel()
-        tf_mean = float(np.sum(w_in_flat * T_in_flat, dtype=np.float64)) / sum_w_in
-        dp_t = T_in_flat.astype(np.float64) - tf_mean
+        tf_mean = float(np.sum(w_in_flat * template.ravel(), dtype=np.float64)) / sum_w_in
+        dp_t = template.ravel().astype(np.float64) - tf_mean
         dp_t_ss = max(float(np.sum(w_in_flat * dp_t * dp_t)), 1e-12)
-
-        V = len(vis_k)
-        px0_all = np.clip((np.rint(kx_all[m, vis_k] - half).astype(np.int32) // 2) * 2, 0, cw - ap_sz)
-        py0_all = np.clip((np.rint(ky_all[m, vis_k] - half).astype(np.int32) // 2) * 2, 0, ch - ap_sz)
-        sub_x0_all = ((kx_all[m, vis_k] - half) - px0_all).astype(np.float32)
-        sub_y0_all = ((ky_all[m, vis_k] - half) - py0_all).astype(np.float32)
-
-        dx_loc_all = np.zeros(V, dtype=np.float64)
-        dy_loc_all = np.zeros(V, dtype=np.float64)
-        good_all = np.zeros(V, dtype=bool)
-        chunk_sz = 64 if V > 128 else V
-
-        for c0 in range(0, V, chunk_sz):
-            c1 = min(V, c0 + chunk_sz)
-            B = c1 - c0
-            ch_vis = vis_k[c0:c1]
-            px0 = px0_all[c0:c1]
-            py0 = py0_all[c0:c1]
-            sub_x0 = sub_x0_all[c0:c1]
-            sub_y0 = sub_y0_all[c0:c1]
-
-            raw_b = np.empty((B, ap_sz, ap_sz), dtype=np.float32)
-            for vi, k_idx in enumerate(ch_vis):
-                raw_b[vi] = dataset.crops[int(k_idx), py0[vi] : py0[vi] + ap_sz, px0[vi] : px0[vi] + ap_sz]
-            obs = _extract_green_1x_batch(raw_b, is_color, bayer_pattern)
-            inv_al = (1.0 / np.maximum(alphas[ch_vis], 1e-3)).astype(np.float32)
-            obs *= inv_al[:, None, None]
-
-            # Stage 1: 2x2-binned coarse IC-LK (wide capture radius)
-            dx_c = np.zeros(B, dtype=np.float32)
-            dy_c = np.zeros(B, dtype=np.float32)
-            db_c = np.zeros(B, dtype=np.float32)
-            if use_stage1:
-                obs_c = np.float32(0.25) * (obs[:, 0::2, 0::2] + obs[:, 0::2, 1::2] + obs[:, 1::2, 0::2] + obs[:, 1::2, 1::2])
-                sub_xc = sub_x0 * np.float32(0.5)
-                sub_yc = sub_y0 * np.float32(0.5)
-                res_c = np.empty((B, H_c, H_c), dtype=np.float32)
-                lim_c_lo = -float(pad_c) + 1e-3
-                lim_c_hi = float(pad_c) - 1.001
-
-                for _ in range(3):
-                    for b in range(B):
-                        sx = min(lim_c_hi, max(lim_c_lo, float(sub_xc[b] + dx_c[b])))
-                        sy = min(lim_c_hi, max(lim_c_lo, float(sub_yc[b] + dy_c[b])))
-                        fl_x = math.floor(sx)
-                        fl_y = math.floor(sy)
-                        ix = pad_c + int(fl_x)
-                        iy = pad_c + int(fl_y)
-                        wx = np.float32(sx - fl_x)
-                        wy = np.float32(sy - fl_y)
-                        omx = np.float32(1.0) - wx
-                        omy = np.float32(1.0) - wy
-                        ob = obs_c[b]
-                        res_c[b] = (
-                            (omy * omx) * ob[iy : iy + H_c, ix : ix + H_c]
-                            + (omy * wx) * ob[iy : iy + H_c, ix + 1 : ix + 1 + H_c]
-                            + (wy * omx) * ob[iy + 1 : iy + 1 + H_c, ix : ix + H_c]
-                            + (wy * wx) * ob[iy + 1 : iy + 1 + H_c, ix + 1 : ix + 1 + H_c]
-                        )
-                    res_c -= T_c_in[None, :, :]
-                    res_c -= db_c[:, None, None]
-                    del_c = res_c.reshape(B, -1) @ H_inv_J_c_T
-                    ddxc = np.clip(del_c[:, 0], -0.8, 0.8)
-                    ddyc = np.clip(del_c[:, 1], -0.8, 0.8)
-                    dx_c = np.clip(dx_c + ddxc, np.float32(-2.0), np.float32(2.0))
-                    dy_c = np.clip(dy_c + ddyc, np.float32(-2.0), np.float32(2.0))
-                    db_c += del_c[:, 2]
-                    if max(float(np.max(np.abs(ddxc))), float(np.max(np.abs(ddyc)))) < 5e-3:
-                        break
-
-            dx_loc = dx_c * np.float32(2.0)
-            dy_loc = dy_c * np.float32(2.0)
-            dbias = db_c
-
-            # Stage 2: Full 1x subpixel IC-LK refinement
-            res = np.empty((B, H, H), dtype=np.float32)
-            lim_lo = -float(pad) + 1e-3
-            lim_hi = float(pad) - 1.001
-            for _ in range(4):
-                for b in range(B):
-                    sx = min(lim_hi, max(lim_lo, float(sub_x0[b] + dx_loc[b])))
-                    sy = min(lim_hi, max(lim_lo, float(sub_y0[b] + dy_loc[b])))
-                    fl_x = math.floor(sx)
-                    fl_y = math.floor(sy)
-                    ix = pad + int(fl_x)
-                    iy = pad + int(fl_y)
-                    wx = np.float32(sx - fl_x)
-                    wy = np.float32(sy - fl_y)
-                    omx = np.float32(1.0) - wx
-                    omy = np.float32(1.0) - wy
-                    ob = obs[b]
-                    res[b] = (
-                        (omy * omx) * ob[iy : iy + H, ix : ix + H]
-                        + (omy * wx) * ob[iy : iy + H, ix + 1 : ix + 1 + H]
-                        + (wy * omx) * ob[iy + 1 : iy + 1 + H, ix : ix + H]
-                        + (wy * wx) * ob[iy + 1 : iy + 1 + H, ix + 1 : ix + 1 + H]
-                    )
-                res -= T_in[None, :, :]
-                res -= dbias[:, None, None]
-                delta = res.reshape(B, -1) @ H_inv_J_T
-                ddx = np.clip(delta[:, 0], -0.9, 0.9)
-                ddy = np.clip(delta[:, 1], -0.9, 0.9)
-                dx_loc = np.clip(dx_loc + ddx, np.float32(-4.0), np.float32(4.0))
-                dy_loc = np.clip(dy_loc + ddy, np.float32(-4.0), np.float32(4.0))
-                dbias += delta[:, 2]
-                if max(float(np.max(np.abs(ddx))), float(np.max(np.abs(ddy)))) < 2e-3:
-                    break
-
-            # Validate correlation against template (re-sample warped obs at converged shifts)
-            for b in range(B):
-                sx = min(lim_hi, max(lim_lo, float(sub_x0[b] + dx_loc[b])))
-                sy = min(lim_hi, max(lim_lo, float(sub_y0[b] + dy_loc[b])))
-                fl_x = math.floor(sx)
-                fl_y = math.floor(sy)
-                ix = pad + int(fl_x)
-                iy = pad + int(fl_y)
-                wx = np.float32(sx - fl_x)
-                wy = np.float32(sy - fl_y)
-                omx = np.float32(1.0) - wx
-                omy = np.float32(1.0) - wy
-                ob = obs[b]
-                res[b] = (
-                    (omy * omx) * ob[iy : iy + H, ix : ix + H]
-                    + (omy * wx) * ob[iy : iy + H, ix + 1 : ix + 1 + H]
-                    + (wy * omx) * ob[iy + 1 : iy + 1 + H, ix : ix + H]
-                    + (wy * wx) * ob[iy + 1 : iy + 1 + H, ix + 1 : ix + 1 + H]
-                )
-            wf = res.reshape(B, -1)
-            wf_mean = np.sum(w_in_flat[None, :] * wf, axis=1, keepdims=True, dtype=np.float64) / sum_w_in
-            do = wf.astype(np.float64) - wf_mean
-            corr = np.sum(w_in_flat[None, :] * do * dp_t[None, :], axis=1) / np.sqrt(
-                np.maximum(np.sum(w_in_flat[None, :] * do * do, axis=1), 1e-12) * dp_t_ss
+        x, y = kx[visible] - half, ky[visible] - half
+        px0 = np.clip((np.rint(x).astype(np.int32) // 2) * 2, 0, cw - ap_sz)
+        py0 = np.clip((np.rint(y).astype(np.int32) // 2) * 2, 0, ch - ap_sz)
+        seed_x = (x - px0).astype(np.float32)
+        seed_y = (y - py0).astype(np.float32)
+        dx = np.zeros(count, dtype=np.float64)
+        dy = np.zeros(count, dtype=np.float64)
+        good = np.zeros(count, dtype=bool)
+        # Preserve which frames share a convergence test, including the shorter last batch.
+        chunk_sz = 64 if count > 128 else count
+        for start in range(0, count, chunk_sz):
+            if cancel_flag and cancel_flag():
+                raise InterruptedError("已取消")
+            end = min(start + chunk_sz, count)
+            batch = slice(start, end)
+            dx[batch], dy[batch], good[batch] = fit_batch(
+                vis_k[batch], px0[batch], py0[batch], seed_x[batch], seed_y[batch],
+                coarse, template, fine_jacobian, dp_t, dp_t_ss,
             )
-            dx_64 = dx_loc.astype(np.float64)
-            dy_64 = dy_loc.astype(np.float64)
-            good_c = (corr >= 0.50) & (np.hypot(dx_64, dy_64) <= 3.9)
-            dx_loc_all[c0:c1] = np.where(good_c, dx_64, 0.0)
-            dy_loc_all[c0:c1] = np.where(good_c, dy_64, 0.0)
-            good_all[c0:c1] = good_c
+            if end < count:
+                yield (end - start) / count
 
-        # Keep mean AP distortion zeroed across valid frames so global lunar geometry remains rigid
-        if np.any(good_all):
-            dx_loc_all[good_all] -= float(np.mean(dx_loc_all[good_all]))
-            dy_loc_all[good_all] -= float(np.mean(dy_loc_all[good_all]))
+        # Keep mean AP distortion zeroed across valid fits so global lunar geometry remains rigid.
+        if np.any(good):
+            dx[good] -= float(np.mean(dx[good]))
+            dy[good] -= float(np.mean(dy[good]))
+        ap_shifts[m, vis_k, 0] = dx
+        ap_shifts[m, vis_k, 1] = dy
+        yield (count - start) / count
 
-        ap_shifts[m, vis_k, 0] = dx_loc_all
-        ap_shifts[m, vis_k, 1] = dy_loc_all
-
-        if (tj + 1) % rep_step == 0 or (tj + 1) == n_tex:
-            report(52 + int(38 * (tj + 1) / max(n_tex, 1)), f"月面 AP 局部对齐 {tj + 1} / {n_tex}...")
+    tex_indices = np.flatnonzero(has_texture)
+    rep_step = max(1, min(10, n_tex // 30))
+    progress = 0.0
+    reported = 0
+    # Adjacent APs overlap. On disk-backed footage, fit their batches in frame order
+    # so the same mapped pages can serve several windows before the next batch.
+    group_size = 8 if isinstance(dataset.crops, np.memmap) and len(inc_idx) > 128 else 1
+    for start in range(0, n_tex, group_size):
+        if cancel_flag and cancel_flag():
+            raise InterruptedError("已取消")
+        fits = (fit_ap(m) for m in tex_indices[start:start + group_size])
+        for fractions in zip_longest(*fits, fillvalue=0.0):
+            progress += sum(fractions)
+            completed = min(n_tex, int(progress + 1e-7))
+            if completed >= reported + rep_step or (completed == n_tex and completed > reported):
+                report(52 + int(38 * completed / n_tex), f"月面 AP 局部对齐 {completed} / {n_tex}...")
+                reported = completed
+    del gy_ref, gx_ref
 
     # 6. Interpolate local shifts for smooth / untextured APs from 4 nearest textured APs
     untex_indices = np.where(~has_texture)[0]
@@ -909,37 +930,35 @@ def _align_lunar_surface(
             wt /= np.sum(wt)
             ap_shifts[m] = np.tensordot(wt, ap_shifts[nn_aps], axes=(0, 0))
 
-    # 7. Global frame quality score & nRMSE summary from per-AP metrics
+    # 7. Summarize the same per-AP quality scores without a second AP-by-frame matrix.
     q_sharp = np.zeros(n, dtype=np.float64)
     nrmse = np.zeros(n, dtype=np.float64)
-    ap_z = np.zeros((M, n), dtype=np.float64)
-    for m in range(M):
-        vis = ap_valid[m]
-        if np.sum(vis) >= 3:
-            sub_q = ap_quality[m, vis]
-            iqr = float(np.percentile(sub_q, 75) - np.percentile(sub_q, 25))
-            sc_v = iqr if iqr > 1e-9 else max(float(np.std(sub_q)), 1e-9)
-            ap_z[m, vis] = (sub_q - float(np.median(sub_q))) / sc_v
-
-    for k in inc_idx:
-        vis_k = ap_valid[:, k]
-        if np.any(vis_k):
-            q_sharp[k] = float(np.mean(ap_quality[vis_k, k]))
-            nrmse[k] = float(np.median(np.hypot(ap_shifts[vis_k, k, 0], ap_shifts[vis_k, k, 1])))
-
-    def robust_z(arr: np.ndarray) -> np.ndarray:
-        sub = arr[inc_idx]
-        iqr = float(np.percentile(sub, 75) - np.percentile(sub, 25))
-        scale_v = iqr if iqr > 1e-9 else max(float(np.std(sub)), 1e-9)
-        return (arr - float(np.median(sub))) / scale_v
-
     per_frame_ap_z = np.zeros(n, dtype=np.float64)
+    median_q = np.zeros(M, dtype=np.float64)
+    scale_q = np.ones(M, dtype=np.float64)
+    enough_frames = np.count_nonzero(ap_valid, axis=1) >= 3
+    for m in np.flatnonzero(enough_frames):
+        sub_q = ap_quality[m, ap_valid[m]]
+        q25, q75 = np.percentile(sub_q, [25, 75])
+        iqr = float(q75 - q25)
+        median_q[m] = float(np.median(sub_q))
+        scale_q[m] = iqr if iqr > 1e-9 else max(float(np.std(sub_q)), 1e-9)
     for k in inc_idx:
         vis_k = ap_valid[:, k]
         if np.any(vis_k):
-            per_frame_ap_z[k] = float(np.mean(ap_z[vis_k, k]))
+            quality = ap_quality[vis_k, k]
+            q_sharp[k] = float(np.mean(quality))
+            nrmse[k] = float(np.median(np.hypot(ap_shifts[vis_k, k, 0], ap_shifts[vis_k, k, 1])))
+            local_z = (quality - median_q[vis_k]) / scale_q[vis_k]
+            local_z[~enough_frames[vis_k]] = 0.0
+            per_frame_ap_z[k] = float(np.mean(local_z))
 
-    quality_score = 0.65 * per_frame_ap_z + 0.35 * robust_z(dataset.lap_norm)
+    sub = dataset.lap_norm[inc_idx]
+    q25, q75 = np.percentile(sub, [25, 75])
+    iqr = float(q75 - q25)
+    scale_v = iqr if iqr > 1e-9 else max(float(np.std(sub)), 1e-9)
+    global_z = (dataset.lap_norm - float(np.median(sub))) / scale_v
+    quality_score = 0.65 * per_frame_ap_z + 0.35 * global_z
 
     # 8. Measure sensor-fixed chromatic geometry on raw CFA samples.
     rgb_offsets = {0: (0.0, 0.0), 1: (0.0, 0.0), 2: (0.0, 0.0)}

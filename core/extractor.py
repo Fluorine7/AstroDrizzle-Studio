@@ -254,21 +254,30 @@ def _transit_center(signal: np.ndarray, x: int, y: int, crop_w: int, crop_h: int
     )
 
 
-def _phase_corr_2d(ref: np.ndarray, mov: np.ndarray) -> Tuple[float, float]:
+def _prepare_phase_correlation(ref: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    h, w = ref.shape
+    win = np.hanning(h)[:, None] * np.hanning(w)[None, :]
+    r0 = (ref - float(np.mean(ref))) * win
+    f1 = np.fft.rfft2(r0)
+    fy = np.fft.fftfreq(h)[:, None]
+    fx = np.fft.rfft_freq(w)[None, :] if hasattr(np.fft, "rfft_freq") else np.fft.rfftfreq(w)[None, :]
+    lp = np.exp(-0.5 * (fy * fy + fx * fx) / (0.28 ** 2))
+    return win, np.conj(f1), lp
+
+
+def _phase_corr_2d(
+    ref: np.ndarray,
+    mov: np.ndarray,
+    prepared: Optional[tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
+) -> Tuple[float, float]:
     """Subpixel FFT phase correlation returning (dx, dy) displacement of `mov` relative to `ref`."""
     h, w = ref.shape
     if h < 8 or w < 8:
         return 0.0, 0.0
-    win = np.hanning(h)[:, None] * np.hanning(w)[None, :]
-    r0 = (ref - float(np.mean(ref))) * win
+    win, conjugate_ref, lp = _prepare_phase_correlation(ref) if prepared is None else prepared
     m0 = (mov - float(np.mean(mov))) * win
-    f1 = np.fft.rfft2(r0)
-    f2 = np.fft.rfft2(m0)
-    cp = f2 * np.conj(f1)
+    cp = np.fft.rfft2(m0) * conjugate_ref
     mag = np.abs(cp)
-    fy = np.fft.fftfreq(h)[:, None]
-    fx = np.fft.rfft_freq(w)[None, :] if hasattr(np.fft, "rfft_freq") else np.fft.rfftfreq(w)[None, :]
-    lp = np.exp(-0.5 * (fy * fy + fx * fx) / (0.28 ** 2))
     cc = np.fft.irfft2((cp / np.maximum(mag, 1e-9)) * lp, s=(h, w))
     iy, ix = np.unravel_index(np.argmax(cc), cc.shape)
     ym, y0, yp = float(cc[(iy - 1) % h, ix]), float(cc[iy, ix]), float(cc[(iy + 1) % h, ix])

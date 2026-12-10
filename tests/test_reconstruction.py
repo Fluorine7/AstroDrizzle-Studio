@@ -456,6 +456,44 @@ class TestReconstruction(unittest.TestCase):
         self.assertGreater(np.abs(ap.ap_shifts[:, :2]).max(), 1e-5)
         np.testing.assert_array_equal(ap.ap_shifts[:, 2], 0)
 
+    def test_disk_backed_lunar_ap_batches_match_in_memory_registration(self):
+        rng = np.random.default_rng(902)
+        y, x = np.mgrid[:96, :112]
+        terrain = 1400 + 260 * np.cos(x / 3.3 + y / 6.7) + 130 * np.sin(y / 3.8)
+        count = 139
+        motion = [(k % 7 - 3 + (17 if k < 8 else 0), k % 5 - 2) for k in range(count)]
+        frames = np.array([
+            np.roll(terrain, (dy, dx), axis=(0, 1)) + rng.integers(0, 9, size=terrain.shape)
+            for dx, dy in motion
+        ], dtype=np.uint16)
+        dataset = make_dataset(frames, "lunar")
+        dataset.is_color = True
+        dataset.bayer_pattern = "BGGR"
+        dataset.raw_max = 4095
+        dataset.centroids += motion
+        dataset.included[::43] = False
+        expected = align_and_score(dataset, True, "BGGR", ap_size=32)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            mapped = np.memmap(Path(temp_dir) / "crops.bin", mode="w+", dtype=frames.dtype, shape=frames.shape)
+            try:
+                mapped[:] = frames
+                dataset.crops = mapped
+                actual = align_and_score(dataset, True, "BGGR", ap_size=32)
+                np.testing.assert_array_equal(mapped, frames)
+            finally:
+                dataset.crops = frames
+                mapped._mmap.close()
+
+        self.assertGreater(np.max(np.abs(expected.lunar_ap.ap_shifts)), 0)
+        np.testing.assert_allclose(actual.shifts_xy, expected.shifts_xy, rtol=0.0, atol=1e-12)
+        for key in ("alphas", "q_sharp", "nrmse", "quality_score", "aligned_frames"):
+            np.testing.assert_array_equal(getattr(actual, key), getattr(expected, key), err_msg=key)
+        for key in ("ap_centers", "ap_shifts", "ap_quality", "ap_valid", "has_texture", "is_sky"):
+            np.testing.assert_array_equal(getattr(actual.lunar_ap, key), getattr(expected.lunar_ap, key), err_msg=key)
+        self.assertEqual(actual.rgb_offsets_2x, expected.rgb_offsets_2x)
+        self.assertEqual(actual.rgb_scales, expected.rgb_scales)
+
     def test_stationary_lunar_mosaic_covers_sensor_edges(self):
         y, x = np.mgrid[:128, :160]
         terrain = 0.43 + 0.11 * np.cos(x / 5.1) + 0.07 * np.sin((x + y) / 7.3)
