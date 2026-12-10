@@ -190,30 +190,37 @@ QImage renderPreview(const std::vector<cv::Mat> &planes, const DisplayOptions &d
     const bool arcsinh = display.stretch == "arcsinh", gamma = display.stretch == "gamma",
                extreme = display.stretch == "extreme";
     const float a = float(display.arcsinh), denom = std::asinh(a);
-    for (int y = 0; y < size.height; ++y) {
-        auto dest = result.scanLine(y);
-        for (int x = 0; x < size.width; ++x) {
-            float values[3]{};
-            for (size_t c = 0; c < planes.size(); ++c) {
-                float value = planes[c].ptr<float>(y)[x];
-                values[c] = std::isfinite(value)
-                                ? std::clamp(std::max(value, 0.f) * display.gains[c] / peak, 0.f, 1.f)
-                                : 0;
-            }
-            if (arcsinh) {
-                float lum =
-                    color ? .2126f * values[0] + .7152f * values[1] + .0722f * values[2] : values[0];
-                float gain = lum > 1e-9f ? std::asinh(a * lum) / (denom * lum) : a / denom;
+    auto *pixels = result.bits();
+    const auto bytesPerLine = result.bytesPerLine();
+    auto renderRows = [&](const cv::Range &rows) {
+        for (int y = rows.start; y < rows.end; ++y) {
+            auto *dest = pixels + y * bytesPerLine;
+            for (int x = 0; x < size.width; ++x) {
+                float values[3]{};
+                for (size_t c = 0; c < planes.size(); ++c) {
+                    float value = planes[c].ptr<float>(y)[x];
+                    values[c] = std::isfinite(value)
+                                    ? std::clamp(std::max(value, 0.f) * display.gains[c] / peak, 0.f, 1.f)
+                                    : 0;
+                }
+                if (arcsinh) {
+                    float lum =
+                        color ? .2126f * values[0] + .7152f * values[1] + .0722f * values[2] : values[0];
+                    float gain = lum > 1e-9f ? std::asinh(a * lum) / (denom * lum) : a / denom;
+                    for (size_t c = 0; c < planes.size(); ++c)
+                        values[c] = std::pow(std::clamp(values[c] * gain, 0.f, 1.f), .90f);
+                } else if (gamma || extreme) {
+                    for (size_t c = 0; c < planes.size(); ++c)
+                        values[c] = std::pow(values[c], extreme ? .65f : float(display.gamma));
+                }
                 for (size_t c = 0; c < planes.size(); ++c)
-                    values[c] = std::pow(std::clamp(values[c] * gain, 0.f, 1.f), .90f);
-            } else if (gamma || extreme) {
-                for (size_t c = 0; c < planes.size(); ++c)
-                    values[c] = std::pow(values[c], extreme ? .65f : float(display.gamma));
+                    *dest++ = uchar(std::nearbyint(255.f * values[c]));
             }
-            for (size_t c = 0; c < planes.size(); ++c)
-                *dest++ = uchar(std::nearbyint(255.f * values[c]));
         }
-    }
+    };
+    const cv::Range rows(0, size.height);
+    const double stripes = std::clamp(planes.front().total() / 65536., 1., 16.);
+    cv::parallel_for_(rows, renderRows, stripes);
     return result;
 }
 

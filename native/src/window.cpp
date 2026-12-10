@@ -8,14 +8,18 @@
 
 namespace {
 const QString frameCounterFormat = QStringLiteral("%1/%2 (帧#%3) %4");
+const QString keepFormat = QStringLiteral("%1% (%2 帧)");
+
+QChar widestDigit(const QFontMetricsF &metrics) {
+    const QString digits = QStringLiteral("0123456789");
+    return *std::max_element(digits.begin(), digits.end(), [&](QChar a, QChar b) {
+        return metrics.horizontalAdvance(a) < metrics.horizontalAdvance(b);
+    });
+}
 
 int frameCounterWidth(const QLabel &label, qsizetype count) {
     const QFontMetricsF metrics(label.font());
-    const QString digits = QStringLiteral("0123456789");
-    const QChar widest = *std::max_element(digits.begin(), digits.end(), [&](QChar a, QChar b) {
-        return metrics.horizontalAdvance(a) < metrics.horizontalAdvance(b);
-    });
-    const QString field(QString::number(count).size(), widest);
+    const QString field(QString::number(count).size(), widestDigit(metrics));
     const QString prefix = frameCounterFormat.arg(field, field, field);
     return qCeil(std::max(metrics.horizontalAdvance(prefix.arg("✓")),
                           metrics.horizontalAdvance(prefix.arg("✗"))));
@@ -110,7 +114,10 @@ AstroWindow::AstroWindow() {
     timer = new QTimer(this);
     adviceTimer = new QTimer(this);
     adviceTimer->setSingleShot(true);
-    connect(timer, &QTimer::timeout, this, [this] { step(1); });
+    connect(timer, &QTimer::timeout, this, [this] {
+        if (!scrub->isSliderDown())
+            step(1);
+    });
     connect(adviceTimer, &QTimer::timeout, this, [this] {
         if (alignment && !worker && autoKernel->isChecked())
             requestAdvice(false);
@@ -213,8 +220,10 @@ void AstroWindow::buildControls(QWidget *pane) {
     keep = new QSlider(Qt::Horizontal);
     keep->setRange(1, 100);
     keep->setValue(50);
+    keep->setTracking(false);
     retain->addWidget(keep, 1);
     keepLabel = new QLabel;
+    keepLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     retain->addWidget(keepLabel);
     restoreButton = button("恢复全部", retain);
     auto *keepOptions = row(registration);
@@ -320,11 +329,20 @@ void AstroWindow::buildControls(QWidget *pane) {
     });
     connect(apOverlay, &QCheckBox::toggled, this, [this] { refreshFrame(); });
     connect(restoreButton, &QPushButton::clicked, this, [this] { restoreAll(); });
-    connect(keep, &QSlider::valueChanged, this, [this] {
+    connect(keep, &QSlider::sliderPressed, adviceTimer, &QTimer::stop);
+    connect(keep, &QSlider::sliderMoved, this, &AstroWindow::previewKeep);
+    connect(keep, &QSlider::sliderReleased, this, &AstroWindow::scheduleKernel);
+    connect(keep, &QSlider::valueChanged, this, [this](int percent) {
         if (!applying) {
+            const int before = frameIndex;
+            const bool hadResult = bool(image);
             clearResult();
-            refreshSelection(false);
-            refreshFrame();
+            previewKeep(percent);
+            if (filter->currentIndex() == 1)
+                rebuildPlaylist();
+            updateState();
+            if (hadResult || before != frameIndex)
+                refreshFrame();
             scheduleKernel();
         }
     });
@@ -428,13 +446,31 @@ void AstroWindow::buildViewer(QWidget *parent) {
     connect(play, &QPushButton::clicked, this, &AstroWindow::togglePlayback);
     connect(prev, &QPushButton::clicked, this, [this] { step(-1); });
     connect(next, &QPushButton::clicked, this, [this] { step(1); });
-    connect(scrub, &QSlider::valueChanged, this, [this](int n) {
+    auto *scrubPreview = new QTimer(scrub);
+    scrubPreview->setSingleShot(true);
+    scrubPreview->setInterval(16);
+    connect(scrubPreview, &QTimer::timeout, this, [this] { refreshFrame(); });
+    connect(scrub, &QSlider::sliderReleased, this, [this, scrubPreview] {
+        if (scrubPreview->isActive()) {
+            scrubPreview->stop();
+            refreshFrame();
+        }
+        if (timer->isActive())
+            timer->start();
+    });
+    connect(scrub, &QSlider::valueChanged, this, [this, scrubPreview](int n) {
         if (n < 0 || n >= int(playlist.size()))
             return;
         frameIndex = playlist[n];
         updatePlaybackLabel();
         setFrameView();
-        refreshFrame();
+        if (scrub->isSliderDown()) {
+            if (!scrubPreview->isActive())
+                scrubPreview->start();
+        } else {
+            scrubPreview->stop();
+            refreshFrame();
+        }
     });
     connect(filter, &QComboBox::currentIndexChanged, this, [this] {
         rebuildPlaylist();
@@ -872,13 +908,17 @@ void AstroWindow::runDrizzle() {
     const auto d = data;
     const auto a = alignment;
     const auto cfg = settings();
-    startJob("正在执行 Drizzle 投影重建…", [this, d, a, cfg](const astro::Progress &report) {
+    QElapsedTimer elapsed;
+    elapsed.start();
+    startJob("正在执行 Drizzle 投影重建…", [this, d, a, cfg, elapsed](const astro::Progress &report) {
         auto plan = astro::select(*d, *a, cfg, report);
+        const auto selectedMs = elapsed.elapsed();
         auto out = std::make_shared<astro::Image>(astro::project(*d, *a, plan, cfg, report));
+        const auto projectedMs = elapsed.elapsed();
         if (out->planes.empty())
             throw std::runtime_error("重建结果为空");
         auto wb = previewBalance(*out);
-        return [this, out, wb, cfg] {
+        return [this, out, wb, cfg, elapsed, selectedMs, projectedMs] {
             image = out;
             balance = wb;
             resultSettings = cfg;
@@ -916,6 +956,10 @@ void AstroWindow::runDrizzle() {
                 view->setCurrentIndex(0);
             }
             refreshFrame(true);
+            log->appendPlainText(QString("选帧 %1 s，重建与质量测量 %2 s，显示预览 %3 s")
+                                     .arg(selectedMs / 1000., 0, 'f', 2)
+                                     .arg((projectedMs - selectedMs) / 1000., 0, 'f', 2)
+                                     .arg((elapsed.elapsed() - projectedMs) / 1000., 0, 'f', 2));
         };
     });
 }
@@ -945,16 +989,22 @@ void AstroWindow::rebuildTable() {
     table->setUpdatesEnabled(true);
 }
 void AstroWindow::refreshSelection(bool tableChanged) {
-    const int n = data ? int(std::count_if(data->frames.begin(), data->frames.end(),
-                                           [](const auto &f) { return f.included; }))
-                       : 0;
-    const int selected = n ? std::max(1, int(std::nearbyint(n * keep->value() * .01))) : 0;
-    keepLabel->setText(QString("%1% (%2 帧)").arg(keep->value()).arg(selected));
-    graph->setData(data.get(), alignment.get(), keep->value());
+    graph->setData(data.get(), alignment.get());
+    const QFontMetricsF metrics(keepLabel->font());
+    const QChar digit = widestDigit(metrics);
+    const QString frames(QString::number(graph->includedCount()).size(), digit);
+    keepLabel->setMinimumWidth(qCeil(metrics.horizontalAdvance(keepFormat.arg(QString(3, digit), frames))));
+    previewKeep(keep->value());
     if (tableChanged)
         rebuildTable();
     rebuildPlaylist();
     updateState();
+}
+void AstroWindow::previewKeep(int percent) {
+    const int count = graph->includedCount();
+    const int selected = count ? std::max(1, int(std::nearbyint(double(count) * percent * .01))) : 0;
+    keepLabel->setText(keepFormat.arg(percent).arg(selected));
+    graph->setKeep(percent);
 }
 void AstroWindow::rebuildPlaylist() {
     playlist.clear();

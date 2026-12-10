@@ -138,6 +138,41 @@ void testAbortAndDimensions() {
     }
     check(refused, "Unrepresentable output reached allocation");
 }
+
+void testParallelPasses() {
+    Fixture f;
+    const cv::Point2d growth(7 * 16, 5 * 12);
+    f.seq.sensor += cv::Size(int(growth.x), int(growth.y));
+    for (auto &frame : f.seq.frames)
+        frame.raw = cv::repeat(frame.raw, 6, 8);
+    for (auto &shift : f.alignment.shifts)
+        shift += growth * .5;
+    const auto seed = std::move(f.alignment.aps);
+    f.alignment.aps.clear();
+    for (int y = 0; y < 6; ++y)
+        for (int x = 0; x < 8; ++x)
+            for (auto ap : seed) {
+                ap.center += Point(16 * x, 12 * y);
+                f.alignment.aps.push_back(std::move(ap));
+            }
+    const int defaultThreads = cv::getNumThreads();
+    for (double scale : {2.5, 3.}) {
+        f.settings.scale = scale;
+        f.settings.epochOffset = scale == 3 ? 19. : 0.;
+        f.settings.kernel = scale == 3 ? "square" : "gaussian";
+        const auto plan = selectLunar(f.seq, f.alignment, f.settings);
+        cv::setNumThreads(1);
+        const auto ordered = projectLunar(f.seq, f.alignment, plan, f.settings, {});
+        cv::setNumThreads(4);
+        const auto parallel = projectLunar(f.seq, f.alignment, plan, f.settings, {});
+        check(parallel.used == ordered.used, "Parallel projection counted different frames");
+        for (int c = 0; c < 3; ++c) {
+            check(cv::norm(parallel.planes[c], ordered.planes[c], cv::NORM_INF) == 0, "Parallel RGB drift");
+            check(cv::norm(parallel.weights[c], ordered.weights[c], cv::NORM_INF) == 0, "Parallel weight drift");
+        }
+    }
+    cv::setNumThreads(defaultThreads);
+}
 } // namespace
 
 int main() {
@@ -170,6 +205,7 @@ int main() {
                              {.262032151, 1.087585568, .903742373}});
         testMonoAndDecodedRGB();
         testAbortAndDimensions();
+        testParallelPasses();
         return 0;
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

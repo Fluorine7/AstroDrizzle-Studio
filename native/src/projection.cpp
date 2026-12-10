@@ -249,13 +249,16 @@ std::vector<PlaneSite> windowSites(int side, bool bayer, int channels, const std
     return output;
 }
 
+double projectAxis(double raw, double offset, double center, double scale, double translation, double step) {
+    return (offset + (raw - center)) * scale - (translation * step + (scale - step) * raw);
+}
+
 std::vector<double> centers(int start, int count, int stride, double offset, double center, double scale,
                             double translation, double chromaticScale, double outCenter) {
     std::vector<double> result(count);
     for (int i = 0; i < count; ++i) {
         const double raw = start + stride * i;
-        result[i] = (offset + (raw - center)) * scale -
-                    (translation * chromaticScale + (scale - chromaticScale) * raw) + outCenter;
+        result[i] = projectAxis(raw, offset, center, scale, translation, chromaticScale) + outCenter;
     }
     return result;
 }
@@ -313,6 +316,70 @@ bool projectWindow(Image &out, const Frame &frame, const Patch &patch, const Win
     }
     return hit;
 }
+
+// The transformed input square and kernel support bound every pixel a patch can write,
+// including the zero-filled gaps between taps in the separable kernel.
+cv::Rect patchBounds(const Patch &patch, const Sampling &plan, const Settings &s, cv::Size output,
+                     int channels, bool rotated) {
+    double left = output.width, right = -1, top = output.height, bottom = -1;
+    const double half = (plan.side - 1) * .5;
+    for (const auto &w : patch.windows) {
+        const double angle = rotated ? plan.angles[w.frame] * (pi / 180) : 0;
+        const double cs = std::cos(angle), sn = std::sin(angle);
+        const double extent = std::abs(cs) + std::abs(sn);
+        for (int c = 0; c < channels; ++c) {
+            const double step = s.scale / plan.colorScale[c];
+            const auto shift = plan.colorOffset[c][w.frame];
+            const double x = projectAxis(w.origin.x + half, patch.offset.x, w.center.x, s.scale, shift.x, step);
+            const double y = projectAxis(w.origin.y + half, patch.offset.y, w.center.y, s.scale, shift.y, step);
+            const double cx = cs * x - sn * y + .5 * output.width;
+            const double cy = sn * x + cs * y + .5 * output.height;
+            const double drop = s.kernelWidth * step * (s.kernel == "gaussian" ? 2.5 : .5 * extent);
+            const double radius = half * step * extent + drop + 2; // pixel edge and rounding margin
+            left = std::min(left, cx - radius);
+            right = std::max(right, cx + radius);
+            top = std::min(top, cy - radius);
+            bottom = std::max(bottom, cy + radius);
+        }
+    }
+    if (right < left || bottom < top)
+        return {};
+    const auto clip = [](double edge, int limit) { return int(std::clamp(edge, 0., double(limit))); };
+    return {cv::Point(clip(left, output.width), clip(top, output.height)),
+            cv::Point(clip(std::ceil(right + 1), output.width), clip(std::ceil(bottom + 1), output.height))};
+}
+
+// A cell records the earliest pass in which it is free. Overlapping patches therefore
+// accumulate in input order; patches in the same pass own disjoint output pixels.
+std::vector<std::vector<int>> projectionPasses(const Sampling &plan, const Settings &s, cv::Size size,
+                                                int channels, bool rotated, const Progress &progress) {
+    std::vector<std::vector<int>> passes;
+    if (cv::getNumThreads() == 1) {
+        for (int i = 0; i < int(plan.patches.size()); ++i)
+            passes.push_back({i});
+        return passes;
+    }
+    const int cell = std::max(16, int(plan.side * s.scale / 8));
+    cv::Mat1i available(1 + (size.height - 1) / cell, 1 + (size.width - 1) / cell, 0);
+    for (int i = 0; i < int(plan.patches.size()); ++i) {
+        if (i % 128 == 0)
+            report(progress, 0, QStringLiteral("安排月面 AP 投影"));
+        const cv::Rect area = patchBounds(plan.patches[i], plan, s, size, channels, rotated);
+        if (area.empty())
+            continue;
+        const cv::Point first(area.x / cell, area.y / cell);
+        const cv::Point end(1 + (area.br().x - 1) / cell, 1 + (area.br().y - 1) / cell);
+        cv::Mat cells = available(cv::Rect(first, end));
+        double next = 0;
+        cv::minMaxLoc(cells, nullptr, &next);
+        const int pass = int(next);
+        if (pass == int(passes.size()))
+            passes.emplace_back();
+        passes[pass].push_back(i);
+        cells.setTo(pass + 1);
+    }
+    return passes;
+}
 } // namespace
 
 Image projectLunar(const Sequence &seq, const Alignment &alignment, const Sampling &plan,
@@ -353,27 +420,49 @@ Image projectLunar(const Sequence &seq, const Alignment &alignment, const Sampli
     std::vector<bool> used(seq.frames.size());
     int lastPercent = -1;
     auto lastReport = std::chrono::steady_clock::now();
-    for (size_t m = 0; m < plan.patches.size(); ++m) {
-        const auto &patch = plan.patches[m];
-        for (const auto &window : patch.windows) {
-            if (progress &&
-                std::chrono::steady_clock::now() - lastReport > std::chrono::milliseconds(200)) {
-                report(progress, int(96 * m / plan.patches.size()),
-                       QStringLiteral("月面 AP 重建 %1 / %2").arg(m + 1).arg(plan.patches.size()));
-                lastReport = std::chrono::steady_clock::now();
+    const auto passes = projectionPasses(plan, settings, size, channels, rotated, progress);
+    size_t total = 0, done = 0;
+    for (const auto &pass : passes)
+        for (int m : pass)
+            total += plan.patches[m].windows.size();
+    // Bound scratch storage per active worker and return regularly to the caller for cancellation.
+    const auto pixels = size_t(plan.side) * plan.side;
+    const int workers = int(std::clamp<size_t>((128u << 20) / std::max<size_t>(1, 96 * pixels), 1, 12));
+    const size_t chunk = std::clamp<size_t>(1000000 / pixels, 1, 128);
+    for (const auto &pass : passes) {
+        std::vector<std::vector<int>> hits(pass.size());
+        size_t longest = 0;
+        for (int m : pass)
+            longest = std::max(longest, plan.patches[m].windows.size());
+        for (size_t start = 0; start < longest; start += chunk) {
+            cv::parallel_for_(cv::Range(0, int(pass.size())), [&](const cv::Range &range) {
+                for (int i = range.start; i < range.end; ++i) {
+                    const auto &patch = plan.patches[pass[i]];
+                    for (size_t j = start; j < std::min(start + chunk, patch.windows.size()); ++j) {
+                        const auto &window = patch.windows[j];
+                        const int k = window.frame;
+                        const double alpha = settings.normalize ? std::max(1e-3, alignment.alphas.at(k)) : 1.;
+                        if (projectWindow(out, seq.frames.at(k), patch, window, plan, settings, siteWindows,
+                                          rotated, bayer ? 2 : 1, alpha))
+                            hits[i].push_back(k);
+                    }
+                }
+            }, std::min(workers, int(pass.size())));
+            for (size_t i = 0; i < pass.size(); ++i) {
+                for (int k : hits[i])
+                    used[k] = true;
+                hits[i].clear();
+                const size_t n = plan.patches[pass[i]].windows.size();
+                if (n > start)
+                    done += std::min(chunk, n - start);
             }
-            const int k = window.frame;
-            double alpha = settings.normalize ? std::max(1e-3, alignment.alphas.at(k)) : 1.;
-            if (projectWindow(out, seq.frames.at(k), patch, window, plan, settings, siteWindows, rotated,
-                              bayer ? 2 : 1, alpha))
-                used.at(k) = true;
-        }
-        int percent = int(96 * (m + 1) / plan.patches.size());
-        if (percent != lastPercent) {
-            report(progress, percent,
-                   QStringLiteral("月面 AP 重建 %1 / %2").arg(m + 1).arg(plan.patches.size()));
-            lastPercent = percent;
-            lastReport = std::chrono::steady_clock::now();
+            const int percent = int(96. * done / total);
+            const auto now = std::chrono::steady_clock::now();
+            if (progress && (percent != lastPercent || now - lastReport > std::chrono::milliseconds(200))) {
+                report(progress, percent, QStringLiteral("月面 AP 重建 %1%").arg(percent));
+                lastPercent = percent;
+                lastReport = now;
+            }
         }
     }
     const float adu = float(std::max(seq.rawMax, 1e-6));

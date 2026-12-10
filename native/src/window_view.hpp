@@ -44,7 +44,9 @@ class AstroCanvas : public QWidget {
 class FrameGraph : public QWidget {
   public:
     explicit FrameGraph(QWidget *parent) : QWidget(parent) { setMinimumHeight(96); }
-    void setData(const astro::Sequence *, const astro::Alignment *, int keepPct);
+    void setData(const astro::Sequence *, const astro::Alignment *);
+    int includedCount() const { return int(sorted.size()); }
+    void setKeep(int percent);
 
   protected:
     void paintEvent(QPaintEvent *) override;

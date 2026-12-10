@@ -79,6 +79,13 @@ void checkPlayback(AstroWindow &window) {
         const QRect after = slider->geometry();
         require(before == after, "Playback track changed position or width while advancing frames");
     }
+    slider->setSliderDown(true);
+    slider->setSliderPosition(2);
+    QEventLoop drag;
+    QTimer::singleShot(180, &drag, &QEventLoop::quit);
+    drag.exec();
+    require(slider->value() == 2, "Playback timer overrode manual scrubbing");
+    slider->setSliderDown(false);
     play->click();
     require(paused == before, "Playback track moved when toggling play/pause");
     slider->setValue(originalValue);
@@ -198,6 +205,21 @@ int main(int argc, char **argv) {
         until([&] { return stack->isEnabled(); });
         auto *view = choice(window, "单帧原始 / 验色");
         require(view->currentIndex() == 1, "Aligned view not selected");
+        auto *retain = labeled<QLabel>(window, "保留比例")->parentWidget();
+        auto *keep = retain->findChild<QSlider *>();
+        const int savedPercent = keep->value();
+        keep->setSliderDown(true);
+        keep->setSliderPosition(9);
+        retain->layout()->activate();
+        const QRect dragTrack = keep->geometry();
+        keep->setSliderPosition(100);
+        retain->layout()->activate();
+        const QRect endTrack = keep->geometry();
+        require(keep->value() == savedPercent, "Keep percentage committed during the drag");
+        require(dragTrack == endTrack, "Keep percentage resized the track during a drag");
+        keep->setSliderDown(false);
+        require(keep->value() == 100, "The final keep percentage was not applied");
+        keep->setValue(savedPercent);
         stack->click();
         until([&] { return save->isEnabled(); });
         require(view->currentIndex() == 0, "Result view not selected");

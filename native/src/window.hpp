@@ -50,6 +50,7 @@ class AstroWindow final : public QMainWindow {
     void refreshFrame(bool reset = false);
     void setFrameView();
     void refreshSelection(bool table = true);
+    void previewKeep(int percent);
     void rebuildTable();
     void rebuildPlaylist();
     void updatePlaybackLabel();

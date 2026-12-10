@@ -252,11 +252,10 @@ void AstroCanvas::updateInfo(std::optional<QPointF> cursor) {
     info(text + "  |  滚轮缩放，拖拽平移，双击适应窗口");
 }
 
-void FrameGraph::setData(const astro::Sequence *ds, const astro::Alignment *ar, int percent) {
+void FrameGraph::setData(const astro::Sequence *ds, const astro::Alignment *ar) {
     quality.clear();
     light.clear();
     sorted.clear();
-    keep = percent;
     if (ds)
         for (size_t i = 0; i < ds->frames.size(); i++) {
             auto q = ar ? ar->scores.at(i) : ds->frames[i].lap;
@@ -267,6 +266,12 @@ void FrameGraph::setData(const astro::Sequence *ds, const astro::Alignment *ar, 
         }
     std::sort(sorted.rbegin(), sorted.rend());
     update();
+}
+void FrameGraph::setKeep(int percent) {
+    if (keep != percent) {
+        keep = percent;
+        update();
+    }
 }
 void FrameGraph::paintEvent(QPaintEvent *) {
     QPainter p(this);
