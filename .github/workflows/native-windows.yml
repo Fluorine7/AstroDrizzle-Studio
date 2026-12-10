@@ -63,24 +63,9 @@ jobs:
           cmake --build build/native-win --config Release --parallel 4
       - name: Regression and GUI tests
         run: ctest --test-dir build/native-win -C Release --output-on-failure
-      - uses: actions/setup-python@v5
-        id: fixture-python
-        with:
-          python-version: '3.12'
-      - name: Benchmark full-frame Bayer reconstruction
-        env:
-          FIXTURE_PYTHON: ${{ steps.fixture-python.outputs.python-path }}
-        run: |
-          & $env:FIXTURE_PYTHON -m pip install --only-binary=:all: numpy==2.2.6
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & $env:FIXTURE_PYTHON native/tests/full_frame_fixture.py "$env:RUNNER_TEMP/full.ser"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($scale in '2','2.5','3') {
-            & ./build/native-win/Release/astro-bench.exe "$env:RUNNER_TEMP/full.ser" "measurements/$scale" --scale $scale --timing-only --measure-fits
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
       - name: Test the unpacked application and Windows UI at 100% and 150%
         run: |
+          New-Item -ItemType Directory -Force measurements | Out-Null
           cmake --install build/native-win --config Release --prefix "$pwd/dist/native-win"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $install = Resolve-Path dist/native-win
@@ -106,16 +91,32 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
           "Windows x64 Release | installed $bytes bytes | ZIP $((Get-Item $zip).Length) bytes" | Tee-Object -FilePath measurements/package.txt | Out-File $env:GITHUB_STEP_SUMMARY -Append
-          Get-ChildItem measurements/*/timings.json | ForEach-Object {
-            $m = Get-Content $_ -Raw | ConvertFrom-Json
-            "* $($_.Directory.Name)× | AP $($m.aps) | reconstruction $([math]::Round($m.reconstruct_s,2)) s | peak working set $([math]::Round($m.peak_rss_bytes/1MB)) MiB | FITS $([math]::Round($m.fits_bytes/1MB)) MiB in $([math]::Round($m.fits_export_s,2)) s" | Out-File $env:GITHUB_STEP_SUMMARY -Append
-          }
       - uses: actions/upload-artifact@v4
         with:
           name: AstroDrizzle-native-Windows-x64
           path: dist/AstroDrizzle-Windows-x64.zip
           compression-level: 0
           if-no-files-found: error
+      - uses: actions/setup-python@v5
+        id: fixture-python
+        with:
+          python-version: '3.12'
+      - name: Benchmark full-frame Bayer reconstruction
+        env:
+          FIXTURE_PYTHON: ${{ steps.fixture-python.outputs.python-path }}
+        run: |
+          & $env:FIXTURE_PYTHON -m pip install --only-binary=:all: numpy==2.2.6
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $env:FIXTURE_PYTHON native/tests/full_frame_fixture.py "$env:RUNNER_TEMP/full.ser"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($scale in '2','2.5','3') {
+            & ./build/native-win/Release/astro-bench.exe "$env:RUNNER_TEMP/full.ser" "measurements/$scale" --scale $scale --timing-only --measure-fits
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          Get-ChildItem measurements/*/timings.json | ForEach-Object {
+            $m = Get-Content $_ -Raw | ConvertFrom-Json
+            "* $($_.Directory.Name)× | AP $($m.aps) | reconstruction $([math]::Round($m.reconstruct_s,2)) s | peak working set $([math]::Round($m.peak_rss_bytes/1MB)) MiB | FITS $([math]::Round($m.fits_bytes/1MB)) MiB in $([math]::Round($m.fits_export_s,2)) s" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

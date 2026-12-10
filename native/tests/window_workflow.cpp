@@ -83,8 +83,10 @@ void checkPlayback(AstroWindow &window) {
         bar->activate();
         const QRect after = slider->geometry();
         if (before != after) {
-            qWarning() << "Frame" << last + 1 << "playback track" << before << "->" << after
-                       << "counter" << play->parentWidget()->findChild<QLabel *>()->text();
+            std::fprintf(stderr, "Frame %d: slider (%d,%d %dx%d) -> (%d,%d %dx%d), bar %dx%d, window %dx%d\n",
+                         last + 1, before.x(), before.y(), before.width(), before.height(),
+                         after.x(), after.y(), after.width(), after.height(), bar->geometry().width(),
+                         bar->geometry().height(), window.width(), window.height());
             throw std::runtime_error("Playback track changed position or width while advancing frames");
         }
     }

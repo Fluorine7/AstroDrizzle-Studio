@@ -38,12 +38,12 @@ QPushButton *button(const QString &text, QLayout *layout, const char *accent = n
         item->setProperty("accent", accent);
     return item;
 }
-void reserveButtonWidth(QPushButton *item, const QString &alternate) {
+void reserveButtonSize(QPushButton *item, const QString &alternate) {
     const QString initial = item->text();
     item->ensurePolished();
-    const int width = item->sizeHint().width();
+    const QSize initialSize = item->sizeHint();
     item->setText(alternate);
-    item->setFixedWidth(std::max(width, item->sizeHint().width()));
+    item->setFixedSize(initialSize.expandedTo(item->sizeHint()));
     item->setText(initial);
 }
 QCheckBox *check(const QString &label, QLayout *layout, bool checked = false) {
@@ -432,7 +432,7 @@ void AstroWindow::buildViewer(QWidget *parent) {
     auto *bar = new QHBoxLayout(playBar);
     bar->setContentsMargins(4, 3, 4, 3);
     play = button("▶ 播放", bar);
-    reserveButtonWidth(play, "⏸ 暂停");
+    reserveButtonSize(play, "⏸ 暂停");
     prev = button("◀", bar);
     next = button("▶", bar);
     fps = combo({"5 fps", "10 fps", "15 fps", "25 fps"});
@@ -447,7 +447,7 @@ void AstroWindow::buildViewer(QWidget *parent) {
     playLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     bar->addWidget(playLabel);
     toggle = button("剔除当前帧", bar);
-    reserveButtonWidth(toggle, "恢复当前帧");
+    reserveButtonSize(toggle, "恢复当前帧");
     top->addWidget(playBar);
     connect(play, &QPushButton::clicked, this, &AstroWindow::togglePlayback);
     connect(prev, &QPushButton::clicked, this, [this] { step(-1); });
