@@ -7,7 +7,7 @@ namespace {
 struct WeightedCenter {
     double m00 = 0, m10 = 0, m01 = 0;
 };
-WeightedCenter moments(const cv::Mat &src) {
+WeightedCenter weightedCenter(const cv::Mat &src) {
     WeightedCenter sum;
     for (int y = 0; y < src.rows; y++)
         for (int x = 0; x < src.cols; x++) {
@@ -188,7 +188,7 @@ Point transitCenter(const cv::Mat &img, cv::Point p, cv::Size crop) {
     cv::Rect r = cv::Rect(p.x - rx, p.y - ry, rx * 2 + 1, ry * 2 + 1) & cv::Rect({}, img.size());
     cv::Mat weights;
     cv::sqrt(cv::max(img(r) - .10 * maximum(img(r)), 0), weights);
-    auto m = moments(weights);
+    auto m = weightedCenter(weights);
     return m.m00 > 0 ? Point(r.x + m.m10 / m.m00, r.y + m.m01 / m.m00) : Point(p);
 }
 cv::Mat borderMask(const cv::Mat &raw, const cv::Mat &valid) {
@@ -276,7 +276,7 @@ void measure(Frame &f, const cv::Mat &crop, const cv::Mat &detection, cv::Point 
     f.peak = maximum(subject);
     double floor = rawMax <= 300 ? std::max(.008 * rawMax, 3 * std::min(1., rawMax / 255))
                                  : std::max(.0015 * rawMax, 25.);
-    auto moment = moments(cv::max(subject - floor, 0));
+    auto moment = weightedCenter(cv::max(subject - floor, 0));
     f.flux = moment.m00;
     if (!transit && f.flux > 0)
         f.centroid = f.origin + Point(r.x + moment.m10 / f.flux, r.y + moment.m01 / f.flux);
