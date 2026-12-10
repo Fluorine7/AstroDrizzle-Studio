@@ -7,12 +7,34 @@
 #include <stdexcept>
 
 namespace {
+const QString frameCounterFormat = QStringLiteral("%1/%2 (帧#%3) %4");
+
+int frameCounterWidth(const QLabel &label, qsizetype count) {
+    const QFontMetricsF metrics(label.font());
+    const QString digits = QStringLiteral("0123456789");
+    const QChar widest = *std::max_element(digits.begin(), digits.end(), [&](QChar a, QChar b) {
+        return metrics.horizontalAdvance(a) < metrics.horizontalAdvance(b);
+    });
+    const QString field(QString::number(count).size(), widest);
+    const QString prefix = frameCounterFormat.arg(field, field, field);
+    return qCeil(std::max(metrics.horizontalAdvance(prefix.arg("✓")),
+                          metrics.horizontalAdvance(prefix.arg("✗"))));
+}
+
 QPushButton *button(const QString &text, QLayout *layout, const char *accent = nullptr) {
     auto *item = new QPushButton(text);
     layout->addWidget(item);
     if (accent)
         item->setProperty("accent", accent);
     return item;
+}
+void reserveButtonWidth(QPushButton *item, const QString &alternate) {
+    const QString initial = item->text();
+    item->ensurePolished();
+    const int width = item->sizeHint().width();
+    item->setText(alternate);
+    item->setMinimumWidth(std::max(width, item->sizeHint().width()));
+    item->setText(initial);
 }
 QCheckBox *check(const QString &label, QLayout *layout, bool checked = false) {
     auto *item = new QCheckBox(label);
@@ -386,6 +408,7 @@ void AstroWindow::buildViewer(QWidget *parent) {
     auto *bar = new QHBoxLayout(playBar);
     bar->setContentsMargins(4, 3, 4, 3);
     play = button("▶ 播放", bar);
+    reserveButtonWidth(play, "⏸ 暂停");
     prev = button("◀", bar);
     next = button("▶", bar);
     fps = combo({"5 fps", "10 fps", "15 fps", "25 fps"});
@@ -397,8 +420,10 @@ void AstroWindow::buildViewer(QWidget *parent) {
     scrub->setRange(0, 0);
     bar->addWidget(scrub, 1);
     playLabel = new QLabel("未提取帧");
+    playLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     bar->addWidget(playLabel);
     toggle = button("剔除当前帧", bar);
+    reserveButtonWidth(toggle, "恢复当前帧");
     top->addWidget(playBar);
     connect(play, &QPushButton::clicked, this, &AstroWindow::togglePlayback);
     connect(prev, &QPushButton::clicked, this, [this] { step(-1); });
@@ -949,6 +974,7 @@ void AstroWindow::rebuildPlaylist() {
     }
     QSignalBlocker block(scrub);
     scrub->setRange(0, std::max(0, int(playlist.size()) - 1));
+    playLabel->setMinimumWidth(data ? frameCounterWidth(*playLabel, data->frames.size()) : 0);
     if (playlist.empty())
         stopPlayback();
     else {
@@ -969,7 +995,7 @@ void AstroWindow::updatePlaybackLabel() {
     const auto pos = it != playlist.end() && *it == frameIndex ? QString::number(it - playlist.begin() + 1)
                                                                : QString("-");
     const bool included = data->frames[frameIndex].included;
-    playLabel->setText(QString("%1/%2 (帧#%3) %4")
+    playLabel->setText(frameCounterFormat
                            .arg(pos)
                            .arg(playlist.size())
                            .arg(frameIndex + 1)

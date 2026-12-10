@@ -2,9 +2,15 @@
 #include <QApplication>
 #include <QFile>
 #include <QTimer>
+#ifdef Q_OS_MACOS
+#import <AppKit/AppKit.h>
+#endif
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+#ifdef Q_OS_MACOS
+    NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+#endif
     app.setApplicationName("AstroDrizzle Studio");
 #ifdef ASTRODRIZZLE_VERSION
     app.setApplicationVersion(QStringLiteral(ASTRODRIZZLE_VERSION));

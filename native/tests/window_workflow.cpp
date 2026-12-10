@@ -56,6 +56,34 @@ void makeLunarSer(const QString &path) {
         }
 }
 
+void checkPlayback(AstroWindow &window) {
+    auto *play = labeled<QPushButton>(window, "▶ 播放");
+    auto *slider = play->parentWidget()->findChild<QSlider *>();
+    require(slider && slider->maximum() > 0, "Playback needs at least two frames");
+    const int boundary = slider->maximum() >= 99 ? 100 : std::min(10, slider->maximum() + 1);
+    auto *bar = play->parentWidget()->layout();
+    const int originalValue = slider->value();
+    slider->setValue(std::max(0, boundary - 4));
+    bar->activate();
+    const QRect paused = slider->geometry();
+    play->click();
+    require(play->text().contains("暂停"), "Playback did not start");
+    bar->activate();
+    const QRect before = slider->geometry();
+    int last = slider->value();
+    for (int tick = 0; tick < 7; ++tick) {
+        until([&] { return slider->value() != last; });
+        require(slider->value() == (last + 1) % (slider->maximum() + 1), "Playback skipped a frame");
+        last = slider->value();
+        bar->activate();
+        const QRect after = slider->geometry();
+        require(before == after, "Playback track changed position or width while advancing frames");
+    }
+    play->click();
+    require(paused == before, "Playback track moved when toggling play/pause");
+    slider->setValue(originalValue);
+}
+
 void exportThroughDialog(AstroWindow &window, const QString &path) {
     // Run actual QFileDialog interaction inside its nested event loop.
     QTimer choose;
@@ -91,6 +119,9 @@ int main(int argc, char **argv) {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     try {
+        QFile sheet(":/ui/theme.qss");
+        require(sheet.open(QIODevice::ReadOnly), "Could not load the application theme");
+        app.setStyleSheet(QString::fromUtf8(sheet.readAll()));
         QTemporaryDir dir;
         require(dir.isValid(), "Could not create test directory");
         QString source = dir.filePath("moon.ser");
@@ -99,6 +130,7 @@ int main(int argc, char **argv) {
         else
             makeLunarSer(source);
         AstroWindow window;
+        window.resize(1512, 860);
         window.show();
         auto *extract = labeled<QPushButton>(window, "1. 扫描并提取帧");
         auto *align = labeled<QPushButton>(window, "2. 亚像素配准与质量评分");
@@ -156,6 +188,7 @@ int main(int argc, char **argv) {
         until([&] { return align->isEnabled(); });
         auto *table = window.findChild<QTableWidget *>();
         require(table && table->rowCount() > 4, "Missing frame rows");
+        checkPlayback(window);
         labeled<QPushButton>(window, "剔除当前帧")->click();
         align->click();
         until([&] { return stack->isEnabled(); });
@@ -170,9 +203,6 @@ int main(int argc, char **argv) {
         require(view->currentIndex() == 0, "Result view not selected");
         const QString screenshot = qEnvironmentVariable("ASTRO_WINDOW_SCREENSHOT");
         if (!screenshot.isEmpty()) {
-            QFile sheet(":/ui/theme.qss");
-            if (sheet.open(QIODevice::ReadOnly))
-                app.setStyleSheet(QString::fromUtf8(sheet.readAll()));
             window.resize(1440, 900);
             app.processEvents();
             require(window.grab().save(screenshot), "Screenshot save failed");
