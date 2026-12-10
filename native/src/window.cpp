@@ -22,7 +22,9 @@ QChar widestDigit(const QFontMetricsF &metrics) {
 }
 
 int frameCounterWidth(const QLabel &label, qsizetype count) {
-    const QFontMetricsF metrics(label.font());
+    const QFontMetricsF metrics(label.font(), &label);
+    if (!count)
+        return qCeil(metrics.horizontalAdvance(QStringLiteral("未提取帧")));
     const QString field(QString::number(count).size(), widestDigit(metrics));
     const QString prefix = frameCounterFormat.arg(field, field, field);
     return qCeil(std::max(metrics.horizontalAdvance(prefix.arg("✓")),
@@ -41,7 +43,7 @@ void reserveButtonWidth(QPushButton *item, const QString &alternate) {
     item->ensurePolished();
     const int width = item->sizeHint().width();
     item->setText(alternate);
-    item->setMinimumWidth(std::max(width, item->sizeHint().width()));
+    item->setFixedWidth(std::max(width, item->sizeHint().width()));
     item->setText(initial);
 }
 QCheckBox *check(const QString &label, QLayout *layout, bool checked = false) {
@@ -1005,10 +1007,10 @@ void AstroWindow::rebuildTable() {
 }
 void AstroWindow::refreshSelection(bool tableChanged) {
     graph->setData(data.get(), alignment.get());
-    const QFontMetricsF metrics(keepLabel->font());
+    const QFontMetricsF metrics(keepLabel->font(), keepLabel);
     const QChar digit = widestDigit(metrics);
     const QString frames(QString::number(graph->includedCount()).size(), digit);
-    keepLabel->setMinimumWidth(qCeil(metrics.horizontalAdvance(keepFormat.arg(QString(3, digit), frames))));
+    keepLabel->setFixedWidth(qCeil(metrics.horizontalAdvance(keepFormat.arg(QString(3, digit), frames))));
     previewKeep(keep->value());
     if (tableChanged)
         rebuildTable();
@@ -1039,7 +1041,7 @@ void AstroWindow::rebuildPlaylist() {
     }
     QSignalBlocker block(scrub);
     scrub->setRange(0, std::max(0, int(playlist.size()) - 1));
-    playLabel->setMinimumWidth(data ? frameCounterWidth(*playLabel, data->frames.size()) : 0);
+    playLabel->setFixedWidth(frameCounterWidth(*playLabel, data ? data->frames.size() : 0));
     if (playlist.empty())
         stopPlayback();
     else {
