@@ -395,23 +395,48 @@ void AstroWindow::buildViewer(QWidget *parent) {
     auto *layout = new QVBoxLayout(parent);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(5);
-    auto *toolbar = row(layout);
-    toolbar->addWidget(new QLabel("视图"));
+    auto *toolbar = new QFormLayout;
+    toolbar->setContentsMargins(6, 3, 6, 3);
+    toolbar->setHorizontalSpacing(18);
+    toolbar->setVerticalSpacing(8);
+    toolbar->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    toolbar->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    toolbar->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    layout->addLayout(toolbar);
+
+    auto *selectors = new QWidget;
+    selectors->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    auto *fields = new QHBoxLayout(selectors);
+    fields->setContentsMargins(0, 0, 0, 0);
+    fields->setSpacing(6);
+    fields->addWidget(new QLabel("视图"));
     view = combo({"Drizzle 结果", "对齐后单帧 (配准居中检查)", "单帧原始 / 验色",
                   "对齐单帧 vs Drizzle 对比", "权重覆盖图 (Weight Map)"});
     view->setCurrentIndex(2);
-    toolbar->addWidget(view);
-    toolbar->addWidget(new QLabel("拉伸"));
+    fields->addWidget(view);
+    fields->addSpacing(6);
+    fields->addWidget(new QLabel("拉伸"));
     stretch =
         combo({"Gamma (0.55)", "Arcsinh 保色", "Linear 线性", "无 (不拉伸)", "极暗强拉 (查卫星/接缝)"});
-    toolbar->addWidget(stretch);
-    whiteBalance = check("中性白平衡预览", toolbar, true);
-    auto *fit = button("适应", toolbar);
-    auto *one = button("1:1", toolbar);
-    auto *four = button("4×", toolbar);
-    toolbar->addStretch();
+    fields->addWidget(stretch);
+
+    auto *actions = new QHBoxLayout;
+    actions->setSpacing(6);
+    whiteBalance = check("中性白平衡预览", actions, true);
+    whiteBalance->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    whiteBalance->setAttribute(Qt::WA_LayoutUsesWidgetRect);
+    actions->addSpacing(12);
+    auto *fit = button("适应", actions);
+    auto *one = button("1:1", actions);
+    auto *four = button("4×", actions);
+    for (auto *zoom : {fit, one, four}) {
+        zoom->setAttribute(Qt::WA_LayoutUsesWidgetRect);
+        zoom->setMinimumWidth(44);
+    }
+    actions->addStretch();
     psf = new QLabel("BXT PSF 推荐 –");
-    toolbar->addWidget(psf);
+    actions->addWidget(psf);
+    toolbar->addRow(selectors, actions);
     auto *split = new QSplitter(Qt::Vertical);
     layout->addWidget(split, 1);
     auto *preview = new QWidget;

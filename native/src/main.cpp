@@ -1,6 +1,7 @@
 #include "window.hpp"
 #include <QApplication>
 #include <QFile>
+#include <QIcon>
 #include <QTimer>
 #ifdef Q_OS_MACOS
 #import <AppKit/AppKit.h>
@@ -18,6 +19,7 @@ int main(int argc, char **argv) {
     app.setOrganizationName("FluorineZ");
 #ifdef Q_OS_WIN
     app.setStyle("Fusion");
+    app.setWindowIcon(QIcon(QStringLiteral(":/app/AstroDrizzle.ico")));
 #endif
     QFile sheet(":/ui/theme.qss");
     if (sheet.open(QIODevice::ReadOnly))

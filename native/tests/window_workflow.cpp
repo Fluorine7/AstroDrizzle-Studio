@@ -60,6 +60,37 @@ void makeLunarSer(const QString &path) {
         }
 }
 
+void checkPreviewToolbar(AstroWindow &window) {
+    auto *selector = choice(window, "Arcsinh 保色");
+    auto *balance = labeled<QCheckBox>(window, "中性白平衡预览");
+    auto *fit = labeled<QPushButton>(window, "适应");
+    auto *psf = labeled<QLabel>(window, "BXT PSF 推荐 –");
+    const auto bounds = [&window](QWidget *widget) {
+        return QRect(widget->mapTo(&window, QPoint()), widget->size());
+    };
+    const QSize initial = window.size();
+    for (int width : {initial.width(), 940, initial.width()}) {
+        window.resize(width, initial.height());
+        QApplication::processEvents();
+        const auto bar = bounds(balance);
+        const QRect field = bounds(selector);
+        if (width == initial.width()) {
+            require(bar.center().y() >= field.top() && bar.center().y() <= field.bottom(),
+                    "Wide preview toolbar should fit on one row");
+        } else {
+            require(bar.top() > field.bottom(), "Narrow preview toolbar did not wrap");
+        }
+        QStyleOptionButton option;
+        option.initFrom(balance);
+        option.text = balance->text();
+        const QRect textRect = balance->style()->subElementRect(QStyle::SE_CheckBoxContents, &option, balance);
+        require(textRect.width() >= QFontMetricsF(balance->font(), balance).horizontalAdvance(option.text),
+                "White balance label is clipped");
+        require(bounds(fit).left() - bar.right() >= 12, "Zoom buttons crowd the white balance label");
+        require(window.rect().contains(bounds(psf)), "PSF label extends past the window");
+    }
+}
+
 void checkPlayback(AstroWindow &window) {
     auto *play = labeled<QPushButton>(window, "▶ 播放");
     auto *slider = play->parentWidget()->findChild<QSlider *>();
@@ -153,6 +184,7 @@ int main(int argc, char **argv) {
         AstroWindow window;
         window.resize(1512, 860);
         window.show();
+        checkPreviewToolbar(window);
 #ifdef Q_OS_WIN
         if (QGuiApplication::platformName() == QStringLiteral("windows")) {
             BOOL dark = FALSE;
