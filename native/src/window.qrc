@@ -1,0 +1,4 @@
+<RCC><qresource prefix="/ui">
+  <file alias="check.png">../../ui/check.png</file>
+  <file alias="theme.qss">window.qss</file>
+</qresource></RCC>

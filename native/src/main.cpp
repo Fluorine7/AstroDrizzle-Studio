@@ -1,0 +1,27 @@
+#include "window.hpp"
+#include <QApplication>
+#include <QFile>
+#include <QTimer>
+
+int main(int argc, char **argv) {
+    QApplication app(argc, argv);
+    app.setApplicationName("AstroDrizzle Studio");
+#ifdef ASTRODRIZZLE_VERSION
+    app.setApplicationVersion(QStringLiteral(ASTRODRIZZLE_VERSION));
+#endif
+    app.setOrganizationName("FluorineZ");
+#ifdef Q_OS_WIN
+    app.setStyle("Fusion");
+#endif
+    QFile sheet(":/ui/theme.qss");
+    if (sheet.open(QIODevice::ReadOnly))
+        app.setStyleSheet(QString::fromUtf8(sheet.readAll()));
+    AstroWindow window;
+    window.show();
+    const auto args = app.arguments();
+    if (args.contains("--smoke-test"))
+        QTimer::singleShot(0, &app, &QCoreApplication::quit);
+    else if (args.size() == 2)
+        QTimer::singleShot(0, &window, [&window, path = args[1]] { window.openSource(path); });
+    return app.exec();
+}

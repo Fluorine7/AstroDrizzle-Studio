@@ -1,0 +1,178 @@
+#include "splat.hpp"
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+
+namespace {
+using namespace astro;
+
+void check(bool pass, const char *message) {
+    if (!pass)
+        throw std::runtime_error(message);
+}
+
+struct Fixture {
+    Sequence seq;
+    Alignment alignment;
+    Settings settings;
+    Fixture() {
+        constexpr int width = 16, height = 12, frames = 9;
+        seq.sensor = {20, 16};
+        seq.rawMax = 255;
+        alignment.apSize = 8;
+        alignment.colorScale = {1.003, 1, .998};
+        alignment.colorOffset = {Point(.32, -.06), Point{}, Point(-.19, .38)};
+        settings.pattern = "BGGR";
+        settings.qualityWeights = true;
+        settings.kernelWidth = .55;
+        for (int k = 0; k < frames; ++k) {
+            Frame f;
+            f.raw = cv::Mat(height, width, CV_8U);
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x)
+                    f.raw.at<unsigned char>(y, x) = (11 * k + 3 * x + 5 * y + 2 * x * y) % 250;
+            f.origin = {double(2 * (k % 2)), double(2 * ((k / 2) % 2))};
+            f.seconds = .5 * k;
+            f.included = k != 5;
+            Point drift{k % 3 - .7, k % 4 * .23 - .4};
+            alignment.shifts.push_back(drift + f.origin + Point(8, 6));
+            alignment.alphas.push_back(1. + k * .011);
+            seq.frames.push_back(std::move(f));
+        }
+        const std::array<Point, 3> coordinates{Point(3, 4), Point(9, 7), Point(12, 8)};
+        for (int m = 0; m < 3; ++m) {
+            AP ap;
+            ap.center = coordinates[m];
+            ap.sky = m == 1;
+            for (int k = 0; k < frames; ++k) {
+                ap.shifts.emplace_back((k % 2 + m) * .13, -(k % 3 - m) * .29);
+                ap.scores.push_back(4 + (k % 3) * .07 - m * .02 + k * .001);
+                ap.valid.push_back(!(m == 1 && k == 6));
+            }
+            alignment.aps.push_back(std::move(ap));
+        }
+    }
+};
+
+struct Baseline {
+    const char *kernel;
+    double angle, scale;
+    std::vector<int> firstAP;
+    std::array<double, 3> flux, coverage, pixel, pixelWeight;
+};
+
+void testReferenceResult(const Baseline &expected) {
+    Fixture f;
+    auto &s = f.settings;
+    s.kernel = expected.kernel;
+    s.scale = expected.scale;
+    s.epochOffset = expected.angle;
+    auto plan = selectLunar(f.seq, f.alignment, s);
+    std::vector<std::vector<int>> selected;
+    for (const auto &patch : plan.patches) {
+        selected.emplace_back();
+        for (const auto &w : patch.windows)
+            selected.back().push_back(w.frame);
+    }
+    check(selected == std::vector<std::vector<int>>{expected.firstAP, {2, 4, 7, 8}, {2, 4, 6, 7, 8}},
+          "Per-AP selection differs from Python");
+    auto result = projectLunar(f.seq, f.alignment, plan, s, {});
+    for (int c = 0; c < 3; c++) {
+        check(std::abs(cv::sum(result.planes[c])[0] - expected.flux[c]) < 3e-5, "Linear plane sum");
+        check(std::abs(cv::sum(result.weights[c])[0] - expected.coverage[c]) < 6e-5, "Coverage sum");
+        check(std::abs(result.planes[c].at<float>(7, 8) - expected.pixel[c]) < 5e-7,
+              "Asymmetric raw CFA detail");
+        check(std::abs(result.weights[c].at<float>(7, 8) - expected.pixelWeight[c]) < 5e-7, "Local weight");
+    }
+}
+
+void testMonoAndDecodedRGB() {
+    for (int channels : {1, 3}) {
+        Fixture f;
+        f.settings.pattern.clear();
+        f.settings.normalize = false;
+        f.settings.kernel = "square";
+        f.settings.epochOffset = 7.5;
+        f.settings.scale = 1.5;
+        f.settings.outputSize = {29, 21};
+        for (auto &frame : f.seq.frames) {
+            const auto type = channels == 3 ? CV_16UC3 : CV_16U;
+            frame.raw = cv::Mat(12, 16, type, cv::Scalar(13, 81, 215));
+        }
+        auto plan = selectLunar(f.seq, f.alignment, f.settings);
+        auto out = projectLunar(f.seq, f.alignment, plan, f.settings, {});
+        check(int(out.planes.size()) == channels && out.planes[0].size() == cv::Size(29, 21),
+              "Output frame shape");
+        for (int c = 0; c < channels; c++) {
+            cv::Mat covered = out.weights[c] > 1e-12f;
+            check(cv::countNonZero(covered) > 0 && cv::countNonZero(covered) < 29 * 21,
+                  "Clipped rotated support");
+            const double target = std::array<double, 3>{13, 81, 215}[c] / 255.;
+            check(cv::norm(out.planes[c], cv::Mat(out.planes[c].size(), CV_32F, cv::Scalar(target)),
+                           cv::NORM_INF, covered) < 4e-7,
+                  "Constant flux through rotated square");
+            check(cv::norm(out.planes[c], cv::NORM_INF, ~covered) == 0, "Nonzero uncovered pixel");
+        }
+    }
+}
+
+void testAbortAndDimensions() {
+    Fixture f;
+    auto plan = selectLunar(f.seq, f.alignment, f.settings);
+    bool stopped = false;
+    struct Cancelled {};
+    try {
+        projectLunar(f.seq, f.alignment, plan, f.settings, [](int, const QString &) { throw Cancelled{}; });
+    } catch (const Cancelled &) {
+        stopped = true;
+    }
+    check(stopped, "Cancellation observer was ignored");
+    f.settings.outputSize = {std::numeric_limits<int>::max(), std::numeric_limits<int>::max()};
+    bool refused = false;
+    try {
+        projectLunar(f.seq, f.alignment, plan, f.settings, {});
+    } catch (const std::length_error &) {
+        refused = true;
+    }
+    check(refused, "Unrepresentable output reached allocation");
+}
+} // namespace
+
+int main() {
+    try {
+        // Python run_drizzle on these same raw frames and shifts. Include clipped
+        // CFA windows, local weights, differential magnification and two subpixel scales.
+        testReferenceResult({"gaussian",
+                             0,
+                             2,
+                             {1, 2, 4, 7, 8},
+                             {286.69320858, 296.0866068, 281.28705133},
+                             {430.46814954, 865.42739870, 434.26973753},
+                             {.385532945, .379911602, .422650397},
+                             {2.24902844, 3.41394496, 1.90857852}});
+        testReferenceResult({"square",
+                             13,
+                             1.5,
+                             {2, 4, 6, 7, 8},
+                             {134.19171106, 149.23318770, 130.20042892},
+                             {39.00704168, 78.02795784, 38.79608415},
+                             {.571169019, .531014681, .587711096},
+                             {.258237988, .099813804, .023018705}});
+        testReferenceResult({"gaussian",
+                             -17,
+                             1.5,
+                             {0, 4, 6, 7, 8},
+                             {166.77078507, 181.12713382, 166.95156441},
+                             {225.66669755, 453.83424205, 226.32877450},
+                             {.529722571, .507557034, .544128597},
+                             {.262032151, 1.087585568, .903742373}});
+        testMonoAndDecodedRGB();
+        testAbortAndDimensions();
+        return 0;
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

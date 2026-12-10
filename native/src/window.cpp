@@ -1,0 +1,1209 @@
+#include "window.hpp"
+#include "analysis.hpp"
+#include "compact.hpp"
+#include <QtWidgets>
+#include <cmath>
+#include <numeric>
+#include <stdexcept>
+
+namespace {
+QPushButton *button(const QString &text, QLayout *layout, const char *accent = nullptr) {
+    auto *item = new QPushButton(text);
+    layout->addWidget(item);
+    if (accent)
+        item->setProperty("accent", accent);
+    return item;
+}
+QCheckBox *check(const QString &label, QLayout *layout, bool checked = false) {
+    auto *item = new QCheckBox(label);
+    item->setChecked(checked);
+    layout->addWidget(item);
+    return item;
+}
+QLabel *hint(const QString &text, QLayout *layout) {
+    auto *label = new QLabel(text);
+    label->setProperty("role", "hint");
+    label->setWordWrap(true);
+    layout->addWidget(label);
+    return label;
+}
+QComboBox *combo(const QStringList &labels) {
+    auto *item = new QComboBox;
+    item->addItems(labels);
+    return item;
+}
+QHBoxLayout *row(QVBoxLayout *parent) {
+    auto *layout = new QHBoxLayout;
+    layout->setSpacing(5);
+    parent->addLayout(layout);
+    return layout;
+}
+QFormLayout *form(QVBoxLayout *parent) {
+    auto *layout = new QFormLayout;
+    layout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    parent->addLayout(layout);
+    return layout;
+}
+QVBoxLayout *section(const QString &name, QVBoxLayout *parent) {
+    auto *box = new QGroupBox(name);
+    parent->addWidget(box);
+    auto *inner = new QVBoxLayout(box);
+    inner->setSpacing(5);
+    return inner;
+}
+QDoubleSpinBox *number(double low, double high, double value, int precision = 2,
+                       const QString &suffix = {}) {
+    auto *box = new QDoubleSpinBox;
+    box->setDecimals(precision);
+    box->setRange(low, high);
+    box->setValue(value);
+    box->setSuffix(suffix);
+    return box;
+}
+QSpinBox *sideLength(int value) {
+    auto *box = new QSpinBox;
+    box->setRange(64, 4096);
+    box->setSingleStep(16);
+    box->setSuffix(" px");
+    box->setValue(value);
+    box->hide();
+    return box;
+}
+void sizes(QComboBox *box, const std::vector<int> &sides) {
+    for (int n : sides)
+        box->addItem(QString("%1 × %1 px").arg(n), n);
+}
+} // namespace
+
+AstroWindow::AstroWindow() {
+    auto title = QStringLiteral("AstroDrizzle Studio");
+    const auto version = QCoreApplication::applicationVersion();
+    if (!version.isEmpty())
+        title += QStringLiteral(" v") + version;
+    setWindowTitle(title + QStringLiteral(" — 行星 / 月面 / 空间站幸运成像 Drizzle 工具"));
+    const auto available = screen()->availableGeometry().size();
+    resize(std::min(1440, available.width() - 32), std::min(900, available.height() - 32));
+    lastVideo = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    lastFits = QDir::homePath();
+    timer = new QTimer(this);
+    adviceTimer = new QTimer(this);
+    adviceTimer->setSingleShot(true);
+    connect(timer, &QTimer::timeout, this, [this] { step(1); });
+    connect(adviceTimer, &QTimer::timeout, this, [this] {
+        if (alignment && !worker && autoKernel->isChecked())
+            requestAdvice(false);
+    });
+    auto *center = new QWidget;
+    setCentralWidget(center);
+    auto *root = new QVBoxLayout(center);
+    root->setContentsMargins(8, 8, 8, 6);
+    root->setSpacing(6);
+    auto *split = new QSplitter(Qt::Horizontal);
+    root->addWidget(split, 1);
+    auto *scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    controls = new QWidget;
+    buildControls(controls);
+    scroll->setWidget(controls);
+    scroll->setMinimumWidth(320);
+    scroll->setMaximumWidth(440);
+    split->addWidget(scroll);
+    auto *right = new QWidget;
+    buildViewer(right);
+    split->addWidget(right);
+    split->setStretchFactor(1, 1);
+    split->setSizes({404, 980});
+    auto *statusLine = row(root);
+    status = new QLabel("就绪");
+    statusLine->addWidget(status, 1);
+    progress = new QProgressBar;
+    progress->setFixedWidth(260);
+    progress->setValue(0);
+    statusLine->addWidget(progress);
+    cancel = button("取消", statusLine);
+    connect(cancel, &QPushButton::clicked, this, [this] {
+        if (worker) {
+            stop = true;
+            cancel->setEnabled(false);
+            status->setText("正在取消…");
+        }
+    });
+    modeChanged();
+    refreshSelection();
+    log->appendPlainText("AstroDrizzle Studio 已就绪。支持 FITS 序列、SER 和 AVI 视频。");
+}
+AstroWindow::~AstroWindow() {
+    if (worker) {
+        stop = true;
+        worker->wait();
+    }
+}
+void AstroWindow::buildControls(QWidget *pane) {
+    auto *left = new QVBoxLayout(pane);
+    left->setContentsMargins(4, 2, 8, 6);
+    left->setSpacing(6);
+    auto *input = section("1. 数据导入与提取", left);
+    auto *files = row(input);
+    auto *openVideo = button("打开 AVI / SER 文件", files);
+    auto *openFits = button("打开 FITS 文件夹", files);
+    connect(openVideo, &QPushButton::clicked, this, [this] {
+        const auto file = QFileDialog::getOpenFileName(this, "打开 AVI / SER 文件", lastVideo,
+                                                       "录像 (*.avi *.ser *.AVI *.SER)");
+        if (!file.isEmpty()) {
+            lastVideo = QFileInfo(file).absolutePath();
+            openSource(file);
+        }
+    });
+    connect(openFits, &QPushButton::clicked, this, [this] {
+        const auto dir = QFileDialog::getExistingDirectory(this, "打开 FITS 文件夹", lastFits);
+        if (!dir.isEmpty()) {
+            lastFits = dir;
+            openSource(dir);
+        }
+    });
+    sourceLabel = hint("未加载数据", input);
+    auto *fields = form(input);
+    mode = combo({"行星 / 缓慢漂移 (土星/木星/火星)", "月面 / 太阳表面 (多点地貌对齐 AP)",
+                  "空间站 / 高速凌过 (自动背景抠除)"});
+    fields->addRow("目标模式", mode);
+    sensor = combo({"彩色 Bayer (OSC)", "黑白 Mono"});
+    fields->addRow("相机类型", sensor);
+    pattern = new QComboBox;
+    for (auto p : {"GBRG", "RGGB", "GRBG", "BGGR"})
+        pattern->addItem(QString("%1 (PixInsight/Siril 显示序)").arg(p), p);
+    fields->addRow("拜耳阵型", pattern);
+    auto *crops = new QHBoxLayout;
+    crop = new QComboBox;
+    crop->addItem("原分辨率 (传感器全画幅)", -2);
+    sizes(crop, {128, 192, 256, 384, 512, 768, 1024});
+    crop->addItem("最大正方形 (传感器短边)", -1);
+    crop->addItem("自定义像素…", 0);
+    crop->setCurrentIndex(1);
+    cropCustom = sideLength(320);
+    crops->addWidget(crop, 1);
+    crops->addWidget(cropCustom);
+    fields->addRow("裁切大小", crops);
+    extractButton = button("1. 扫描并提取帧", input, "primary");
+    auto *registration = section("2. 配准、筛片与消场旋", left);
+    alignButton = button("2. 亚像素配准与质量评分", registration, "primary");
+    auto *retain = row(registration);
+    retain->addWidget(new QLabel("保留比例"));
+    keep = new QSlider(Qt::Horizontal);
+    keep->setRange(1, 100);
+    keep->setValue(50);
+    retain->addWidget(keep, 1);
+    keepLabel = new QLabel;
+    retain->addWidget(keepLabel);
+    restoreButton = button("恢复全部", retain);
+    auto *keepOptions = row(registration);
+    autoKeep = check("配准后自动推荐保留比例", keepOptions, true);
+    keepButton = button("推荐比例", keepOptions);
+    keepHint = hint("完成配准后将综合质量曲线与核大小推荐保留比例。", registration);
+    apRow = new QWidget;
+    auto *apLayout = new QHBoxLayout(apRow);
+    apLayout->setContentsMargins(0, 0, 0, 0);
+    apLayout->addWidget(new QLabel("AP 区块"));
+    ap = new QComboBox;
+    ap->addItem("自动 (推荐)", 0);
+    sizes(ap, {48, 64, 96, 128, 192, 256});
+    apLayout->addWidget(ap, 1);
+    apOverlay = check("显示 AP 网格", apLayout, true);
+    registration->addWidget(apRow);
+    hint("经纬仪消场旋 (Alt–Az Derotation)", registration);
+    auto *derotForm = form(registration);
+    derot = combo({"关闭 (赤道仪 / 短时凌过)", "自动图像测算 (推荐)", "手动输入速率",
+                   "经纬仪公式计算 (纬度/高度/方位)"});
+    derotForm->addRow("消旋模式", derot);
+    angleBox = new QWidget;
+    auto *angleLayout = new QVBoxLayout(angleBox);
+    angleLayout->setContentsMargins(0, 0, 0, 0);
+    auto *angles = row(angleLayout);
+    angles->addWidget(new QLabel("速率 / 偏移"));
+    rate = number(-15, 15, 0, 3, " °/min");
+    epoch = number(-180, 180, 0, 2, " °");
+    angles->addWidget(rate);
+    angles->addWidget(epoch);
+    formulaBox = new QWidget;
+    auto *location = new QFormLayout(formulaBox);
+    location->setContentsMargins(0, 0, 0, 0);
+    latitude = number(-90, 90, 22.54);
+    altitude = number(0, 89.5, 45);
+    azimuth = number(0, 360, 180);
+    location->addRow("观测纬度", latitude);
+    location->addRow("目标高度角", altitude);
+    location->addRow("目标方位角", azimuth);
+    auto *calculate = new QPushButton("按天体位置计算速率");
+    location->addRow(calculate);
+    angleLayout->addWidget(formulaBox);
+    connect(calculate, &QPushButton::clicked, this, [this] {
+        rate->setValue(astro::altAzRate(latitude->value(), altitude->value(), azimuth->value()));
+    });
+    rotationButton = button("自动测算场旋", angleLayout);
+    registration->addWidget(angleBox);
+
+    auto *stack = section("3. Drizzle 重建与导出", left);
+    auto *projection = form(stack);
+    scale = new QComboBox;
+    for (double f : {1., 1.5, 2., 2.5, 3., 4.})
+        scale->addItem(QString("%1 ×").arg(f, 0, 'f', 1), f);
+    scale->setCurrentIndex(2);
+    projection->addRow("放大倍率", scale);
+    output = new QComboBox;
+    output->addItem("自动匹配 (裁切×倍率)", 0);
+    sizes(output, {128, 256, 384, 512, 768, 1024, 1536, 2048});
+    output->addItem("自定义像素…", -1);
+    auto *dimensions = new QHBoxLayout;
+    dimensions->addWidget(output, 1);
+    outCustom = sideLength(640);
+    dimensions->addWidget(outCustom);
+    projection->addRow("输出画幅", dimensions);
+    kernel = combo({"Gaussian 高斯核 (平滑)", "Square 方形核 (高锐)"});
+    projection->addRow("水滴核类型", kernel);
+    auto *parameters = new QHBoxLayout;
+    param = number(.15, 1.5, .35);
+    param->setSingleStep(.05);
+    parameters->addWidget(param, 1);
+    kernelButton = button("自动推荐", parameters);
+    paramLabel = new QLabel("核半径 σ");
+    projection->addRow(paramLabel, parameters);
+    autoKernel = check("配准/调参后自动推荐核参数", stack, true);
+    kernelHint = hint("完成配准后根据亚像素覆盖密度推荐核参数。", stack);
+    normalize = check("逐帧光度归一化 (消除薄云闪烁)", stack, true);
+    weighted = check("质量加权叠加", stack);
+    rgb = check("自动校正 RGB 色差", stack, true);
+    chroma = check("抑制凌过色块", stack);
+    detail = check("保留凌过细节", stack);
+    drizzleButton = button("3. 执行 Drizzle 重建", stack, "gold");
+    exportButton = button("导出结果文件…", stack);
+    left->addStretch();
+    connect(mode, &QComboBox::currentIndexChanged, this, [this] { modeChanged(); });
+    for (auto *box : {sensor, pattern, crop})
+        connect(box, &QComboBox::currentIndexChanged, this, [this] {
+            if (!applying) {
+                clearExtraction();
+                refreshSelection();
+                refreshFrame(true);
+            }
+        });
+    connect(cropCustom, &QSpinBox::valueChanged, this, [this] {
+        clearExtraction();
+        refreshSelection();
+        refreshFrame(true);
+    });
+    connect(ap, &QComboBox::currentIndexChanged, this, [this] {
+        alignment.reset();
+        clearResult();
+        refreshSelection();
+        refreshFrame();
+    });
+    connect(apOverlay, &QCheckBox::toggled, this, [this] { refreshFrame(); });
+    connect(restoreButton, &QPushButton::clicked, this, [this] { restoreAll(); });
+    connect(keep, &QSlider::valueChanged, this, [this] {
+        if (!applying) {
+            clearResult();
+            refreshSelection(false);
+            refreshFrame();
+            scheduleKernel();
+        }
+    });
+    connect(extractButton, &QPushButton::clicked, this, [this] { runExtract(); });
+    connect(alignButton, &QPushButton::clicked, this, [this] { runAlign(); });
+    connect(drizzleButton, &QPushButton::clicked, this, [this] { runDrizzle(); });
+    connect(exportButton, &QPushButton::clicked, this, [this] { exportImage(); });
+    connect(rotationButton, &QPushButton::clicked, this, [this] { requestAdvice(false, true, false); });
+    connect(keepButton, &QPushButton::clicked, this, [this] { requestAdvice(true); });
+    connect(kernelButton, &QPushButton::clicked, this, [this] { requestAdvice(false); });
+    auto change = [this] {
+        if (!applying) {
+            clearResult();
+            updateState();
+            refreshFrame();
+            scheduleKernel();
+        }
+    };
+    for (auto *box : {output, scale, derot})
+        connect(box, &QComboBox::currentIndexChanged, this, change);
+    for (auto *v : {rate, epoch})
+        connect(v, &QDoubleSpinBox::valueChanged, this, change);
+    connect(outCustom, &QSpinBox::valueChanged, this, change);
+    connect(kernel, &QComboBox::currentIndexChanged, this, [this, change] {
+        {
+            QSignalBlocker block(param);
+            param->setValue(kernel->currentIndex() ? .65 : .35);
+        }
+        change();
+    });
+    connect(param, &QDoubleSpinBox::valueChanged, this, [this] {
+        if (!applying) {
+            clearResult();
+            updateState();
+            refreshFrame();
+        }
+    });
+    for (auto *v : {rgb, normalize, weighted, chroma, detail})
+        connect(v, &QCheckBox::toggled, this, change);
+    connect(autoKernel, &QCheckBox::toggled, this, [this] { scheduleKernel(); });
+}
+
+void AstroWindow::buildViewer(QWidget *parent) {
+    auto *layout = new QVBoxLayout(parent);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(5);
+    auto *toolbar = row(layout);
+    toolbar->addWidget(new QLabel("视图"));
+    view = combo({"Drizzle 结果", "对齐后单帧 (配准居中检查)", "单帧原始 / 验色",
+                  "对齐单帧 vs Drizzle 对比", "权重覆盖图 (Weight Map)"});
+    view->setCurrentIndex(2);
+    toolbar->addWidget(view);
+    toolbar->addWidget(new QLabel("拉伸"));
+    stretch =
+        combo({"Gamma (0.55)", "Arcsinh 保色", "Linear 线性", "无 (不拉伸)", "极暗强拉 (查卫星/接缝)"});
+    toolbar->addWidget(stretch);
+    whiteBalance = check("中性白平衡预览", toolbar, true);
+    auto *fit = button("适应", toolbar);
+    auto *one = button("1:1", toolbar);
+    auto *four = button("4×", toolbar);
+    toolbar->addStretch();
+    psf = new QLabel("BXT PSF 推荐 –");
+    toolbar->addWidget(psf);
+    auto *split = new QSplitter(Qt::Vertical);
+    layout->addWidget(split, 1);
+    auto *preview = new QWidget;
+    auto *top = new QVBoxLayout(preview);
+    top->setContentsMargins(0, 0, 0, 0);
+    top->setSpacing(3);
+    canvas = new AstroCanvas(preview);
+    top->addWidget(canvas, 1);
+    zoomLabel = hint("", top);
+    canvas->info = [this](const QString &text) { zoomLabel->setText(text); };
+    connect(fit, &QPushButton::clicked, canvas, &AstroCanvas::fit);
+    connect(one, &QPushButton::clicked, this, [this] { canvas->magnify(1); });
+    connect(four, &QPushButton::clicked, this, [this] { canvas->magnify(4); });
+    connect(view, &QComboBox::currentIndexChanged, this, [this] { refreshFrame(true); });
+    connect(stretch, &QComboBox::currentIndexChanged, this, [this] { refreshFrame(); });
+    connect(whiteBalance, &QCheckBox::toggled, this, [this] { refreshFrame(); });
+    playBar = new QWidget;
+    auto *bar = new QHBoxLayout(playBar);
+    bar->setContentsMargins(4, 3, 4, 3);
+    play = button("▶ 播放", bar);
+    prev = button("◀", bar);
+    next = button("▶", bar);
+    fps = combo({"5 fps", "10 fps", "15 fps", "25 fps"});
+    fps->setCurrentIndex(1);
+    bar->addWidget(fps);
+    filter = combo({"仅有效帧 (跳过剔除)", "仅叠加保留帧 (Top N%)", "全部帧 (含已剔除)"});
+    bar->addWidget(filter);
+    scrub = new QSlider(Qt::Horizontal);
+    scrub->setRange(0, 0);
+    bar->addWidget(scrub, 1);
+    playLabel = new QLabel("未提取帧");
+    bar->addWidget(playLabel);
+    toggle = button("剔除当前帧", bar);
+    top->addWidget(playBar);
+    connect(play, &QPushButton::clicked, this, &AstroWindow::togglePlayback);
+    connect(prev, &QPushButton::clicked, this, [this] { step(-1); });
+    connect(next, &QPushButton::clicked, this, [this] { step(1); });
+    connect(scrub, &QSlider::valueChanged, this, [this](int n) {
+        if (n < 0 || n >= int(playlist.size()))
+            return;
+        frameIndex = playlist[n];
+        updatePlaybackLabel();
+        setFrameView();
+        refreshFrame();
+    });
+    connect(filter, &QComboBox::currentIndexChanged, this, [this] {
+        rebuildPlaylist();
+        updateState();
+        refreshFrame();
+    });
+    connect(fps, &QComboBox::currentIndexChanged, this, [this] {
+        if (timer->isActive()) {
+            stopPlayback();
+            togglePlayback();
+        }
+    });
+    connect(toggle, &QPushButton::clicked, this, [this] { toggleFrame(frameIndex); });
+    auto *tabs = new QTabWidget;
+    graph = new FrameGraph(tabs);
+    tabs->addTab(graph, "质量与光度曲线");
+    table = new QTableWidget(0, 5);
+    table->setHorizontalHeaderLabels({"#", "文件名 / 帧号", "总通量", "锐度评分", "状态"});
+    table->setAlternatingRowColors(true);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->verticalHeader()->hide();
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    tabs->addTab(table, "帧列表与剔除");
+    connect(table, &QTableWidget::cellClicked, this, [this](int row, int col) {
+        if (worker || !data || row < 0)
+            return;
+        frameIndex = table->item(row, 0)->data(Qt::UserRole).toInt();
+        if (col == 4) {
+            toggleFrame(frameIndex);
+            return;
+        }
+        QSignalBlocker block(scrub);
+        const auto it = std::find(playlist.begin(), playlist.end(), frameIndex);
+        if (it != playlist.end())
+            scrub->setValue(int(it - playlist.begin()));
+        setFrameView();
+        updatePlaybackLabel();
+        refreshFrame();
+    });
+    log = new QPlainTextEdit;
+    log->setReadOnly(true);
+    tabs->addTab(log, "运行日志");
+    split->addWidget(preview);
+    split->addWidget(tabs);
+    split->setSizes({580, 200});
+    split->setStretchFactor(0, 3);
+}
+astro::Settings AstroWindow::settings() const {
+    astro::Settings o;
+    o.mode = mode->currentIndex() == 1   ? astro::Mode::Lunar
+             : mode->currentIndex() == 2 ? astro::Mode::Transit
+                                         : astro::Mode::Planet;
+    const bool decoded = loaded && !loaded->frames.empty() && loaded->frames[0].raw.channels() == 3;
+    o.pattern =
+        sensor->currentIndex() == 0 && !decoded ? pattern->currentData().toString().toStdString() : "";
+    o.crop = crop->currentData().toInt();
+    if (!o.crop)
+        o.crop = cropCustom->value();
+    o.apSize = ap->currentData().toInt();
+    o.keep = keep->value() * .01;
+    o.scale = scale->currentData().toDouble();
+    int side = output->currentData().toInt();
+    if (side < 0)
+        side = outCustom->value();
+    if (side > 0)
+        o.outputSize = {side / 2 * 2, side / 2 * 2};
+    else if (data && !data->frames.empty()) {
+        const auto size = data->frames.front().raw.size();
+        auto scaled = [&](int n) { return std::max(64, int(std::nearbyint(n * o.scale)) / 2 * 2); };
+        o.outputSize = {scaled(size.width), scaled(size.height)};
+    }
+    o.kernel = kernel->currentIndex() ? "square" : "gaussian";
+    o.kernelWidth = param->value();
+    o.normalize = normalize->isChecked();
+    o.qualityWeights = weighted->isChecked();
+    o.correctColor = rgb->isChecked() && !o.pattern.empty();
+    o.preserveDetail = o.mode == astro::Mode::Transit && detail->isChecked();
+    o.smoothChroma = o.mode == astro::Mode::Transit && o.correctColor && chroma->isChecked();
+    if (derot->currentIndex() != 0) {
+        o.rotationRate = rate->value();
+        o.epochOffset = epoch->value();
+    }
+    return o;
+}
+void AstroWindow::modeChanged() {
+    applying = true;
+    const int m = mode->currentIndex();
+    if (m == 1)
+        crop->setCurrentIndex(0);
+    keep->setValue(m == 1 ? 40 : m == 2 ? 100 : 50);
+    derot->setCurrentIndex(m == 0 ? 1 : 0);
+    param->setValue(kernel->currentIndex() ? (m == 2 ? .9 : .65) : (m == 2 ? .45 : .35));
+    rate->setValue(0);
+    epoch->setValue(0);
+    applying = false;
+    clearExtraction();
+    refreshSelection();
+    refreshFrame(true);
+}
+void AstroWindow::clearResult() {
+    image.reset();
+    balance = {1, 1, 1};
+    psf->setText("BXT PSF 推荐 –");
+    psf->setToolTip({});
+    if (view->currentIndex() == 0 || view->currentIndex() >= 3) {
+        QSignalBlocker block(view);
+        view->setCurrentIndex(alignment ? 1 : 2);
+    }
+}
+void AstroWindow::clearExtraction() {
+    stopPlayback();
+    alignment.reset();
+    data.reset();
+    kernelHint->setText("完成配准后根据亚像素覆盖密度推荐核参数。");
+    keepHint->setText("完成配准后将综合质量曲线与核大小推荐保留比例。");
+    alignedFrames.clear();
+    frameIndex = 0;
+    clearResult();
+    QSignalBlocker block(view);
+    view->setCurrentIndex(2);
+}
+void AstroWindow::updateState() {
+    const bool idle = !worker;
+    const bool hasSource = loaded && !loaded->frames.empty();
+    const bool isRgb = hasSource && loaded->frames.front().raw.channels() == 3;
+    const bool bayer = sensor->currentIndex() == 0 && !isRgb;
+    const bool any = data && std::any_of(data->frames.begin(), data->frames.end(),
+                                         [](const auto &f) { return f.included; });
+    const bool lunar = mode->currentIndex() == 1, transit = mode->currentIndex() == 2;
+    controls->setEnabled(idle);
+    sensor->setEnabled(!isRgb);
+    pattern->setEnabled(bayer);
+    rgb->setEnabled(bayer);
+    apRow->setVisible(lunar);
+    cropCustom->setVisible(crop->currentData().toInt() == 0);
+    outCustom->setVisible(output->currentData().toInt() == -1);
+    angleBox->setVisible(derot->currentIndex() != 0);
+    formulaBox->setVisible(derot->currentIndex() == 3);
+    rate->setReadOnly(derot->currentIndex() == 1);
+    rotationButton->setVisible(derot->currentIndex() == 1);
+    rotationButton->setEnabled(bool(alignment));
+    chroma->setVisible(transit && bayer);
+    chroma->setEnabled(rgb->isChecked());
+    detail->setVisible(transit);
+    paramLabel->setText(kernel->currentIndex() ? "水滴 pixfrac" : "核半径 σ");
+    extractButton->setEnabled(hasSource);
+    alignButton->setEnabled(any);
+    drizzleButton->setEnabled(any && alignment);
+    keepButton->setEnabled(any && alignment);
+    kernelButton->setEnabled(any && alignment);
+    exportButton->setEnabled(bool(image));
+    restoreButton->setEnabled(data != nullptr);
+    playBar->setEnabled(idle && data);
+    play->setEnabled(!playlist.empty());
+    scrub->setEnabled(!playlist.empty());
+    prev->setEnabled(!playlist.empty());
+    next->setEnabled(!playlist.empty());
+    cancel->setEnabled(!idle && !stop);
+    auto *vm = qobject_cast<QStandardItemModel *>(view->model());
+    for (int i : {0, 3, 4})
+        vm->item(i)->setEnabled(bool(image));
+    vm->item(1)->setEnabled(bool(alignment));
+}
+void AstroWindow::startJob(const QString &caption, Job job) {
+    if (worker || closing)
+        return;
+    adviceTimer->stop();
+    stopPlayback();
+    stop = false;
+    progress->setValue(0);
+    status->setText(caption);
+    struct Outcome {
+        Completion commit;
+        QString error;
+    };
+    auto result = std::make_shared<Outcome>();
+    worker = QThread::create([this, task = std::move(job), result] {
+        auto report = [this](int pct, const QString &message) {
+            if (stop.load())
+                throw std::runtime_error("操作已取消");
+            QMetaObject::invokeMethod(
+                this,
+                [this, pct, message] {
+                    if (worker && !stop.load()) {
+                        progress->setValue(std::clamp(pct, 0, 100));
+                        status->setText(message);
+                    }
+                },
+                Qt::QueuedConnection);
+        };
+        try {
+            result->commit = task(report);
+        } catch (const std::exception &e) {
+            result->error = QString::fromUtf8(e.what());
+        } catch (...) {
+            result->error = "处理失败，发生未知错误";
+        }
+    });
+    auto *running = worker;
+    connect(running, &QThread::finished, this, [this, running, result] {
+        running->wait();
+        worker = nullptr;
+        running->deleteLater();
+        if (closing) {
+            close();
+            return;
+        }
+        if (stop.load()) {
+            status->setText("已取消");
+            progress->setValue(0);
+        } else if (!result->error.isEmpty())
+            showError(result->error);
+        else {
+            progress->setValue(100);
+            status->setText("完成");
+            try {
+                result->commit();
+            } catch (const std::exception &e) {
+                showError(QString::fromUtf8(e.what()));
+            }
+        }
+        updateState();
+    });
+    updateState();
+    worker->start();
+}
+void AstroWindow::showError(const QString &message) {
+    status->setText("处理失败");
+    log->appendPlainText(message);
+    progress->setValue(0);
+    QMessageBox::warning(this, "AstroDrizzle Studio", message);
+}
+void AstroWindow::closeEvent(QCloseEvent *e) {
+    if (worker) {
+        closing = true;
+        stop = true;
+        status->setText("正在取消…");
+        e->ignore();
+    } else
+        e->accept();
+}
+void AstroWindow::openSource(const QString &file) {
+    startJob("正在加载数据…", [this, file](const astro::Progress &report) -> Completion {
+        std::shared_ptr<astro::Sequence> next;
+        try {
+            next = std::make_shared<astro::Sequence>(astro::load(file, report));
+        } catch (const astro::NoFitsFrames &) {
+            const QDir dir(file);
+            if (!QFileInfo(file).isDir() || dir.entryList({"*.avi", "*.ser"}, QDir::Files).isEmpty())
+                throw;
+            return [this, file] {
+                const auto chosen = QFileDialog::getOpenFileName(this, "选择目录内的录像", file,
+                                                                 "录像 (*.avi *.ser *.AVI *.SER)");
+                if (!chosen.isEmpty()) {
+                    lastVideo = file;
+                    openSource(chosen);
+                }
+            };
+        }
+        if (next->frames.empty() || next->frames.front().raw.empty())
+            throw std::runtime_error("未找到可用的帧");
+        return [this, next, file] {
+            clearExtraction();
+            loaded = next;
+            path = file;
+            const auto &f = next->frames.front();
+            applying = true;
+            if (f.raw.channels() == 3) {
+                if (sensor->count() == 2)
+                    sensor->addItem("彩色 RGB（已去马赛克）");
+                sensor->setCurrentIndex(2);
+            } else if (!next->detectedPattern.empty()) {
+                const int i = pattern->findData(QString::fromStdString(next->detectedPattern));
+                if (i >= 0) {
+                    sensor->setCurrentIndex(0);
+                    pattern->setCurrentIndex(i);
+                }
+            } else
+                sensor->setCurrentIndex(QFileInfo(file).isDir() ? 0 : 1);
+            if (f.raw.channels() != 3 && sensor->count() > 2)
+                sensor->removeItem(2);
+            crop->setItemText(0,
+                              QString("原分辨率 (%1×%2)").arg(next->sensor.width).arg(next->sensor.height));
+            applying = false;
+            const QString descriptor = f.raw.channels() == 3 ? "RGB"
+                                       : next->detectedPattern.empty()
+                                           ? "Mono / 手动 Bayer"
+                                           : QString::fromStdString(next->detectedPattern);
+            sourceLabel->setText(QString("%1  (%2 帧，%3×%4，%5)")
+                                     .arg(QFileInfo(file).fileName())
+                                     .arg(next->frames.size())
+                                     .arg(next->sensor.width)
+                                     .arg(next->sensor.height)
+                                     .arg(descriptor));
+            log->appendPlainText("已加载 " + file);
+            if (!next->skippedFiles.isEmpty())
+                log->appendPlainText(QString("已跳过 %1 个不兼容文件\n").arg(next->skippedFiles.size()) +
+                                     next->skippedFiles.mid(0, 12).join('\n'));
+            const auto name = file.toLower();
+            if (name.contains("iss") && next->frames.size() < 120)
+                mode->setCurrentIndex(2);
+            else if (name.contains("moon") || name.contains("lunar") || name.contains("sun") ||
+                     name.contains("solar") || name.contains("月") || name.contains("太阳"))
+                mode->setCurrentIndex(1);
+            else if (next->frames.size() >= 300)
+                mode->setCurrentIndex(0);
+            refreshSelection();
+            refreshFrame(true);
+        };
+    });
+}
+void AstroWindow::runExtract() {
+    if (!loaded)
+        return;
+    const auto source = loaded;
+    const auto cfg = settings();
+    startJob("正在扫描并提取目标帧…", [this, source, cfg](const astro::Progress &progress) {
+        auto d = std::make_shared<astro::Sequence>(*source);
+        astro::extract(*d, cfg, progress);
+        return [this, d] {
+            clearExtraction();
+            data = d;
+            refreshSelection();
+            refreshFrame(true);
+            log->appendPlainText(QString("提取完成，共 %1 帧，画幅 %2×%3")
+                                     .arg(data->frames.size())
+                                     .arg(data->frames.front().raw.cols)
+                                     .arg(data->frames.front().raw.rows));
+        };
+    });
+}
+void AstroWindow::runAlign() {
+    if (!data)
+        return;
+    const auto d = data;
+    const auto cfg = settings();
+    startJob("正在进行亚像素配准与质量分析…", [this, d, cfg](const astro::Progress &report) {
+        auto a = std::make_shared<astro::Alignment>(astro::align(*d, cfg, report));
+        return [this, a, d] {
+            alignment = a;
+            clearResult();
+            alignedFrames.clear();
+            for (const auto &f : d->frames)
+                alignedFrames.push_back(f.included);
+            {
+                QSignalBlocker block(view);
+                view->setCurrentIndex(1);
+            }
+            log->appendPlainText(
+                QString("配准完成，参考帧 #%1，AP 数量 %2").arg(a->reference + 1).arg(a->aps.size()));
+            if (!settings().pattern.empty()) {
+                const auto &red = a->colorOffset[0], &blue = a->colorOffset[2];
+                log->appendPlainText(QString("RGB 位移（2× px）  R=(%1, %2)，B=(%3, %4)")
+                                         .arg(2 * red.x, 0, 'f', 3)
+                                         .arg(2 * red.y, 0, 'f', 3)
+                                         .arg(2 * blue.x, 0, 'f', 3)
+                                         .arg(2 * blue.y, 0, 'f', 3));
+                if (!a->aps.empty())
+                    log->appendPlainText(QString("相对 G 的倍率差  R=%1%，B=%2%")
+                                             .arg(100 * (a->colorScale[0] - 1), 0, 'f', 4)
+                                             .arg(100 * (a->colorScale[2] - 1), 0, 'f', 4));
+            }
+            refreshSelection();
+            refreshFrame(true);
+            int count = 0;
+            double first = INFINITY, last = -INFINITY;
+            for (const auto &frame : d->frames)
+                if (frame.included) {
+                    count++;
+                    first = std::min(first, frame.seconds);
+                    last = std::max(last, frame.seconds);
+                }
+            bool rotation = derot->currentIndex() == 1 && count >= 16 && last - first >= 2.;
+            if (rotation || autoKeep->isChecked() || autoKernel->isChecked())
+                requestAdvice(autoKeep->isChecked(), rotation,
+                              autoKeep->isChecked() || autoKernel->isChecked());
+        };
+    });
+}
+void AstroWindow::scheduleKernel() {
+    if (!applying && alignment && autoKernel->isChecked() && !worker)
+        adviceTimer->start(250);
+}
+void AstroWindow::requestAdvice(bool adjustKeep, bool autoRotation, bool applyAdvice) {
+    if (!data || !alignment || worker)
+        return;
+    const auto d = data;
+    const auto a = alignment;
+    auto cfg = settings();
+    const bool recommendWidth = autoKernel->isChecked() || !adjustKeep;
+    startJob("正在计算配准参数…", [this, d, a, cfg, adjustKeep, autoRotation, applyAdvice,
+                                   recommendWidth](const astro::Progress &report) mutable {
+        std::optional<astro::RotationEstimate> r;
+        std::optional<astro::KeepAdvice> k;
+        std::optional<astro::KernelAdvice> width;
+        if (autoRotation) {
+            r = astro::estimateRotation(*d, *a, cfg, report);
+            if (r->usable)
+                cfg.rotationRate = r->rate;
+        }
+        if (applyAdvice) {
+            if (adjustKeep) {
+                k = astro::recommendKeep(*d, *a, cfg, report);
+                cfg.keep = k->percent * .01;
+            }
+            if (recommendWidth)
+                width = astro::recommendKernel(*d, *a, cfg, report);
+        }
+        return [this, k, r, width] {
+            applying = true;
+            if (r) {
+                if (r->usable)
+                    rate->setValue(r->rate);
+                log->appendPlainText(r->reason);
+            }
+            if (k) {
+                keep->setValue(k->percent);
+                keepHint->setText(k->reason);
+            }
+            if (width) {
+                param->setValue(width->width);
+                kernelHint->setText(width->reason);
+            }
+            applying = false;
+            clearResult();
+            refreshSelection(false);
+            refreshFrame();
+        };
+    });
+}
+void AstroWindow::runDrizzle() {
+    if (!data || !alignment)
+        return;
+    const auto d = data;
+    const auto a = alignment;
+    const auto cfg = settings();
+    startJob("正在执行 Drizzle 投影重建…", [this, d, a, cfg](const astro::Progress &report) {
+        auto plan = astro::select(*d, *a, cfg, report);
+        auto out = std::make_shared<astro::Image>(astro::project(*d, *a, plan, cfg, report));
+        if (out->planes.empty())
+            throw std::runtime_error("重建结果为空");
+        auto wb = previewBalance(*out);
+        return [this, out, wb, cfg] {
+            image = out;
+            balance = wb;
+            resultSettings = cfg;
+            if (out->fwhm > 0) {
+                const bool theory = out->fwhmMethod == "theoretical";
+                psf->setText(QString("BXT PSF %1 %2 px")
+                                 .arg(theory ? "下限 ≥" : "推荐 ≈")
+                                 .arg(out->fwhm, 0, 'f', 1));
+                psf->setToolTip(out->fwhmDetail);
+            }
+            log->appendPlainText(QString("重建完成，%1 帧，%2×%3，倍率 %4×")
+                                     .arg(out->used)
+                                     .arg(out->planes[0].cols)
+                                     .arg(out->planes[0].rows)
+                                     .arg(cfg.scale));
+            QStringList coverage;
+            for (size_t c = 0; c < out->coverageStats.size(); ++c) {
+                const auto &stats = out->coverageStats[c];
+                const auto name =
+                    out->coverageStats.size() == 1 ? QString("Mono") : QString("RGB").mid(c, 1);
+                coverage << QString("%1  最低权重 %2，CV %3，空洞 %4")
+                                .arg(name)
+                                .arg(stats.min, 0, 'f', 2)
+                                .arg(stats.cv, 0, 'f', 3)
+                                .arg(stats.zeros);
+            }
+            if (!coverage.isEmpty())
+                log->appendPlainText(coverage.join(" | "));
+            if (out->fwhm > 0)
+                log->appendPlainText(psf->text() + "  " + out->fwhmDetail);
+            if (out->detailFrames)
+                log->appendPlainText(QString("已融合 %1 张清晰帧的亮度细节。").arg(out->detailFrames));
+            {
+                QSignalBlocker block(view);
+                view->setCurrentIndex(0);
+            }
+            refreshFrame(true);
+        };
+    });
+}
+
+void AstroWindow::rebuildTable() {
+    QSignalBlocker block(table);
+    table->setUpdatesEnabled(false);
+    int n = data ? int(data->frames.size()) : 0, rows = std::min(n, 600);
+    table->setRowCount(rows);
+    for (int i = 0; i < rows; i++) {
+        int k = rows > 1 ? int(qint64(i) * (n - 1) / (rows - 1)) : 0;
+        const auto &f = data->frames[k];
+        const QStringList values{QString::number(k + 1), f.name, QString::number(f.flux, 'f', 0),
+                                 QString::number(alignment ? alignment->scores.at(k) : f.lap, 'f', 3),
+                                 f.included ? "保留" : "剔除"};
+        for (int j = 0; j < 5; j++) {
+            auto *cell = table->item(i, j);
+            if (!cell) {
+                cell = new QTableWidgetItem;
+                table->setItem(i, j, cell);
+            }
+            cell->setText(values[j]);
+            if (!j)
+                cell->setData(Qt::UserRole, k);
+        }
+    }
+    table->setUpdatesEnabled(true);
+}
+void AstroWindow::refreshSelection(bool tableChanged) {
+    const int n = data ? int(std::count_if(data->frames.begin(), data->frames.end(),
+                                           [](const auto &f) { return f.included; }))
+                       : 0;
+    const int selected = n ? std::max(1, int(std::nearbyint(n * keep->value() * .01))) : 0;
+    keepLabel->setText(QString("%1% (%2 帧)").arg(keep->value()).arg(selected));
+    graph->setData(data.get(), alignment.get(), keep->value());
+    if (tableChanged)
+        rebuildTable();
+    rebuildPlaylist();
+    updateState();
+}
+void AstroWindow::rebuildPlaylist() {
+    playlist.clear();
+    if (data) {
+        for (int i = 0; i < int(data->frames.size()); i++)
+            if (filter->currentIndex() == 2 || data->frames[i].included)
+                playlist.push_back(i);
+        if (filter->currentIndex() == 1 && !playlist.empty()) {
+            const auto score = [this](int k) {
+                return alignment ? alignment->scores.at(k) : data->frames[k].lap;
+            };
+            std::stable_sort(playlist.begin(), playlist.end(),
+                             [&](int a, int b) { return score(a) > score(b); });
+            playlist.resize(std::max(1, int(std::nearbyint(playlist.size() * keep->value() * .01))));
+            std::sort(playlist.begin(), playlist.end());
+        }
+    }
+    QSignalBlocker block(scrub);
+    scrub->setRange(0, std::max(0, int(playlist.size()) - 1));
+    if (playlist.empty())
+        stopPlayback();
+    else {
+        auto pos = std::lower_bound(playlist.begin(), playlist.end(), frameIndex);
+        if (pos == playlist.end())
+            pos = playlist.begin();
+        frameIndex = *pos;
+        scrub->setValue(int(pos - playlist.begin()));
+    }
+    updatePlaybackLabel();
+}
+void AstroWindow::updatePlaybackLabel() {
+    if (!data) {
+        playLabel->setText("未提取帧");
+        return;
+    }
+    const auto it = std::lower_bound(playlist.begin(), playlist.end(), frameIndex);
+    const auto pos = it != playlist.end() && *it == frameIndex ? QString::number(it - playlist.begin() + 1)
+                                                               : QString("-");
+    const bool included = data->frames[frameIndex].included;
+    playLabel->setText(QString("%1/%2 (帧#%3) %4")
+                           .arg(pos)
+                           .arg(playlist.size())
+                           .arg(frameIndex + 1)
+                           .arg(included ? "✓" : "✗"));
+    toggle->setText(included ? "剔除当前帧" : "恢复当前帧");
+}
+void AstroWindow::setFrameView() {
+    if (view->currentIndex() == 0 || view->currentIndex() == 4) {
+        QSignalBlocker block(view);
+        view->setCurrentIndex(alignment ? 1 : 2);
+    }
+}
+void AstroWindow::stopPlayback() {
+    timer->stop();
+    if (play)
+        play->setText("▶ 播放");
+}
+void AstroWindow::togglePlayback() {
+    if (timer->isActive()) {
+        stopPlayback();
+        return;
+    }
+    if (playlist.empty() || worker)
+        return;
+    static constexpr int intervals[] = {200, 100, 67, 40};
+    setFrameView();
+    refreshFrame();
+    timer->start(intervals[fps->currentIndex()]);
+    play->setText("⏸ 暂停");
+}
+void AstroWindow::step(int delta) {
+    if (playlist.empty() || worker)
+        return;
+    const int n = int(playlist.size());
+    const int index = (scrub->value() + delta + n) % n;
+    setFrameView();
+    if (index == scrub->value())
+        refreshFrame();
+    else
+        scrub->setValue(index);
+}
+void AstroWindow::toggleFrame(int i) {
+    if (!data || worker || i < 0 || i >= int(data->frames.size()))
+        return;
+    auto &f = data->frames[i];
+    f.included = !f.included;
+    if (f.included && alignment && !alignedFrames.at(i)) {
+        alignment.reset();
+        status->setText("已恢复尚未配准的帧，请重新配准");
+        QSignalBlocker block(view);
+        view->setCurrentIndex(2);
+    }
+    clearResult();
+    refreshSelection();
+    refreshFrame();
+    scheduleKernel();
+}
+void AstroWindow::restoreAll() {
+    if (!data || worker)
+        return;
+    bool invalidate = false;
+    for (size_t i = 0; i < data->frames.size(); i++) {
+        invalidate |= alignment && !alignedFrames.at(i);
+        data->frames[i].included = true;
+    }
+    if (invalidate) {
+        alignment.reset();
+        QSignalBlocker block(view);
+        view->setCurrentIndex(2);
+    }
+    clearResult();
+    refreshSelection();
+    refreshFrame();
+    scheduleKernel();
+}
+void AstroWindow::keyPressEvent(QKeyEvent *event) {
+    if (worker || !data || event->modifiers() != Qt::NoModifier) {
+        QMainWindow::keyPressEvent(event);
+        return;
+    }
+    switch (event->key()) {
+    case Qt::Key_Space:
+        togglePlayback();
+        break;
+    case Qt::Key_Left:
+        step(-1);
+        break;
+    case Qt::Key_Right:
+        step(1);
+        break;
+    case Qt::Key_X: {
+        int k = frameIndex;
+        if (table->hasFocus() && table->currentRow() >= 0)
+            k = table->item(table->currentRow(), 0)->data(Qt::UserRole).toInt();
+        toggleFrame(k);
+        break;
+    }
+    default:
+        QMainWindow::keyPressEvent(event);
+        return;
+    }
+    event->accept();
+}
+void AstroWindow::refreshFrame(bool reset) {
+    if (!canvas || applying)
+        return;
+    if (!loaded) {
+        canvas->showImage({}, {}, true, false);
+        return;
+    }
+    try {
+        const int index = view->currentIndex();
+        const auto wb = whiteBalance->isChecked() ? balance : std::array<double, 3>{1, 1, 1};
+        std::vector<cv::Mat> linear;
+        std::vector<std::pair<QRectF, bool>> boxes;
+        QImage display;
+        bool cross = false;
+        if (index == 0 && image)
+            linear = image->planes;
+        else if (index == 4 && image) {
+            linear = image->weights;
+            double maxWeight = 1e-6;
+            for (const auto &p : linear) {
+                double value = 0;
+                cv::minMaxLoc(p, nullptr, &value);
+                maxWeight = std::max(maxWeight, value);
+            }
+            std::vector<cv::Mat> scaled;
+            for (const auto &p : linear)
+                scaled.push_back(p / maxWeight);
+            display = stretchPreview(scaled, 3);
+        } else {
+            const auto &ds = data ? *data : *loaded;
+            const int k = data ? frameIndex : 0;
+            const auto &f = ds.frames.at(k);
+            const bool aligned = alignment && (index == 1 || index == 3) && alignedFrames.at(k);
+            const auto cfg = settings();
+            if (!data && cfg.mode == astro::Mode::Planet && (f.raw.rows > 320 || f.raw.cols > 320)) {
+                auto region = astro::planetPreview(f, ds.rawMax);
+                auto cropFrame = f;
+                cropFrame.raw = f.raw(region);
+                cropFrame.origin += astro::Point(region.x, region.y);
+                linear = framePreview(cropFrame, cfg, ds.rawMax, nullptr);
+            } else {
+                linear = framePreview(f, cfg, ds.rawMax, aligned ? &alignment->shifts.at(k) : nullptr);
+            }
+            cross = aligned && index == 1;
+            if (data && alignment && apOverlay->isChecked() && (index == 1 || index == 2)) {
+                const int side = alignment->apSize;
+                const auto shift = aligned ? astro::Point{}
+                                           : alignment->shifts.at(k) - f.origin -
+                                                 astro::Point(f.raw.cols * .5, f.raw.rows * .5);
+                for (const auto &item : alignment->aps)
+                    if (item.textured || alignment->aps.size() <= 300) {
+                        const auto c = item.center + shift;
+                        boxes.emplace_back(QRectF(c.x - side * .5, c.y - side * .5, side, side),
+                                           item.textured);
+                    }
+            }
+            if (index == 3 && image) {
+                const auto resultPreview = stretchPreview(image->planes, stretch->currentIndex(), wb);
+                const auto single = stretchPreview(linear, stretch->currentIndex(), wb);
+                display =
+                    QImage(resultPreview.width() * 2 + 4, resultPreview.height(), QImage::Format_RGB888);
+                if (display.isNull())
+                    throw std::bad_alloc();
+                display.fill(Qt::black);
+                QPainter p(&display);
+                p.setClipRect(0, 0, resultPreview.width(), resultPreview.height());
+                const QSizeF dimensions = QSizeF(single.size()) * resultSettings.scale;
+                const QRectF dest((resultPreview.width() - dimensions.width()) * .5,
+                                  (resultPreview.height() - dimensions.height()) * .5, dimensions.width(),
+                                  dimensions.height());
+                p.drawImage(dest, single);
+                p.setClipping(false);
+                p.fillRect(QRect(resultPreview.width(), 0, 4, display.height()), QColor(70, 70, 70));
+                p.drawImage(resultPreview.width() + 4, 0, resultPreview);
+                linear.clear();
+            }
+        }
+        if (display.isNull())
+            display = stretchPreview(linear, stretch->currentIndex(), wb);
+        canvas->showImage(std::move(display), std::move(linear), reset, cross, std::move(boxes));
+    } catch (const std::exception &e) {
+        status->setText(QString("预览失败：%1").arg(QString::fromUtf8(e.what())));
+    }
+}
+
+void AstroWindow::exportImage() {
+    if (!image || worker)
+        return;
+    const QFileInfo source(path);
+    const QString dir = lastExport.isEmpty()
+                            ? (source.isDir() ? source.absoluteFilePath() : source.absolutePath())
+                            : lastExport;
+    auto base = QString("%1_%2x_%3_%4%5_P%6_N%7")
+                    .arg(source.isDir() ? source.fileName() : source.completeBaseName())
+                    .arg(resultSettings.scale, 0, 'f', 1)
+                    .arg(image->planes.size() == 1        ? "MonoDrizzle"
+                         : resultSettings.pattern.empty() ? "RGBDrizzle"
+                                                          : "BayerDrizzle")
+                    .arg(resultSettings.kernel == "gaussian" ? "gauss" : "sq")
+                    .arg(qRound(resultSettings.kernelWidth * 100), 3, 10, QChar('0'))
+                    .arg(qRound(resultSettings.keep * 100))
+                    .arg(image->used);
+    if (image->detailFrames)
+        base += "_Detail";
+    const QStringList filters{"32-bit 线性 FITS (*.fit *.fits *.fts)", "16-bit 线性 TIFF (*.tif *.tiff)",
+                              "拉伸预览 PNG (*.png)"};
+    QString chosen = filters.front();
+    const auto picked = QFileDialog::getSaveFileName(
+        this, "导出结果文件", QDir(dir).filePath(base + ".fit"), filters.join(";;"), &chosen);
+    if (picked.isEmpty())
+        return;
+    QString file = picked;
+    QString ext = QFileInfo(file).suffix().toLower();
+    const QStringList allowed{"fit", "fits", "fts", "tif", "tiff", "png"};
+    if (!allowed.contains(ext)) {
+        ext = chosen == filters[1] ? "tif" : chosen == filters[2] ? "png" : "fit";
+        file += "." + ext;
+        if (QFileInfo::exists(file) &&
+            QMessageBox::question(this, "覆盖确认", "文件已存在，是否覆盖？\n" + file,
+                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+            return;
+    }
+    const auto result = image;
+    const auto wb = whiteBalance->isChecked() ? balance : std::array<double, 3>{1, 1, 1};
+    const auto display = displayOptions(stretch->currentIndex(), wb);
+    const auto cfg = resultSettings;
+    startJob("正在导出结果…", [this, result, file, display, cfg](const astro::Progress &report) {
+        astro::saveImage(file, *result, cfg, display, report);
+        return [this, file] {
+            lastExport = QFileInfo(file).absolutePath();
+            log->appendPlainText("已导出 " + file);
+        };
+    });
+}

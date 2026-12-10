@@ -1,0 +1,245 @@
+// Regression fixtures are generated here, without astronomy libraries or external media.
+#include "image_io.hpp"
+#include "io_p.hpp"
+#include <QCoreApplication>
+#include <QDir>
+#include <QTemporaryDir>
+#include <QtEndian>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+
+namespace {
+void expect(bool condition, const char *msg) {
+    if (!condition)
+        throw std::runtime_error(msg);
+}
+template <typename T> QByteArray little(T value) {
+    QByteArray bytes(sizeof(T), Qt::Uninitialized);
+    qToLittleEndian<T>(value, bytes.data());
+    return bytes;
+}
+void writeFile(const QString &path, const QByteArray &data) {
+    QFile file(path);
+    expect(file.open(QIODevice::WriteOnly) && file.write(data) == data.size(), "Fixture write failed");
+}
+QByteArray readFile(const QString &path) {
+    QFile file(path);
+    expect(file.open(QIODevice::ReadOnly), "Fixture read failed");
+    return file.readAll();
+}
+QByteArray chunk(QByteArray id, const QByteArray &body) {
+    return id + little<quint32>(quint32(body.size())) + body + QByteArray(body.size() % 2, 0);
+}
+
+void testPalettedAvi(const QDir &root) {
+    // Two 4 x 2 pal8 DIB frames. The gray palette is intentionally inverted:
+    // Bayer ADUs must retain the indices even when the displayed gray values differ.
+    auto u16 = [](quint16 x) { return little(x); };
+    auto u32 = [](quint32 x) { return little(x); };
+    const QByteArray hd = u32(50000) + u32(160) + u32(0) + u32(0) + u32(2) + u32(0) + u32(1) + u32(8) +
+                          u32(4) + u32(2) + QByteArray(16, 0);
+    const QByteArray sh = QByteArray("vidsDIB ") + u32(0) + u16(0) + u16(0) + u32(0) + u32(1) + u32(20) +
+                          u32(0) + u32(2) + u32(8) + u32(0xffffffff) + u32(0) + u16(0) + u16(0) + u16(4) +
+                          u16(2);
+    QByteArray fmt =
+        u32(40) + u32(4) + u32(2) + u16(1) + u16(8) + u32(0) + u32(8) + u32(0) + u32(0) + u32(256) + u32(0);
+    for (int c = 255; c >= 0; --c)
+        fmt += QByteArray(3, char(c)) + QByteArray(1, 0);
+    auto streams = chunk("LIST", "strl" + chunk("strh", sh) + chunk("strf", fmt));
+    auto headers = chunk("LIST", "hdrl" + chunk("avih", hd) + streams);
+    auto frames = chunk("LIST", "movi" + chunk("00db", QByteArray::fromHex("0506070801020304")) +
+                                    chunk("00db", QByteArray::fromHex("0d0e0f10090a0b0c")));
+    auto path = root.filePath(QStringLiteral("月亮.avi"));
+    writeFile(path, chunk("RIFF", "AVI " + headers + frames));
+    auto seq = astro::load(path);
+    expect(seq.frames.size() == 2 && seq.frames[0].raw.type() == CV_8UC1, "PAL8 channel/depth");
+    for (int k = 0; k < 2; k++) {
+        for (int y = 0; y < 2; y++)
+            for (int x = 0; x < 4; x++)
+                expect(seq.frames[k].raw.at<uchar>(y, x) == 1 + 8 * k + 4 * y + x,
+                       "PAL8 flipped or palette-mapped");
+        expect(std::abs(seq.frames[k].seconds - double(k) / 20) < 1e-12, "AVI time");
+    }
+}
+
+void testSer(const QDir &root) {
+    auto path = root.filePath(QStringLiteral("原始.ser"));
+    for (quint32 flag : {0u, 1u}) {
+        QByteArray header(178, 0);
+        header.replace(0, 14, "LUCAM-RECORDER");
+        const quint32 fields[] = {9, flag, 2, 2, 16, 2};
+        for (int i = 0; i < 6; i++)
+            qToLittleEndian(fields[i], header.data() + 18 + 4 * i);
+        quint16 pixels[] = {0x1234, 0xabcd, 0xff00, 0x1af, 0xfee, 0x1001, 0xfebe, 0x9385};
+        QByteArray payload(sizeof(pixels), Qt::Uninitialized);
+        if (flag)
+            qToBigEndian<quint16>(pixels, 8, payload.data());
+        else
+            qToLittleEndian<quint16>(pixels, 8, payload.data());
+        writeFile(path, header + payload + little<quint64>(638151122333234123ULL) +
+                            little<quint64>(638151122333324125ULL));
+        auto seq = astro::load(path);
+        expect(seq.frames.size() == 2 && seq.detectedPattern == "GRBG" && seq.rawMax == 65535,
+               "SER metadata");
+        expect(std::abs(seq.frames[1].seconds - 0.0090002) < 1e-12,
+               "SER timestamps are always little endian");
+        cv::Mat second = seq.frames[1].raw;
+        seq = {}; // Simulate a preview outliving the worker that imported its mapping.
+        for (int i = 0; i < 4; i++)
+            expect(second.at<quint16>(i / 2, i % 2) == pixels[4 + i], "SER endianness or dangling view");
+    }
+}
+
+QByteArray card(QByteArray key, QByteArray value) {
+    return (key.leftJustified(8) + "= " + value).leftJustified(80);
+}
+void testFits(const QDir &root) {
+    QDir dir(root.filePath("fits"));
+    expect(dir.mkpath("."), "mkdir");
+    auto header = card("SIMPLE", "T") + card("BITPIX", "16") + card("NAXIS", "2") + card("NAXIS1", "3") +
+                  card("NAXIS2", "2") + card("BSCALE", "1") + card("BZERO", "32768") +
+                  card("BAYERPAT", "'GBRG'") + card("DATAMAX", "4.095D+03");
+    const quint16 pixels[] = {1, 16000, 2345, 32199, 40000, 65000};
+    for (int k = 0; k < 3; ++k) {
+        QByteArray payload(12, Qt::Uninitialized);
+        for (int i = 0; i < 6; i++) {
+            const auto value = pixels[k == 0 ? (i + 3) % 6 : i];
+            qToBigEndian(qint16(int(value) - 32768), payload.data() + i * 2);
+        }
+        auto meta = header + card("ROWORDER", k == 0 ? "'BOTTOM-UP'" : "'TOP-DOWN'");
+        if (k != 1)
+            meta +=
+                card("DATE-OBS", k == 0 ? "'2026-12-09T23:59:59.25Z'" : "'2026-12-10T01:00:03.25+01:00'");
+        writeFile(dir.filePath(QString::number(k) + ".fit"), (meta + "END").leftJustified(2880) + payload);
+    }
+    writeFile(dir.filePath("truncated.fts"), "bad");
+    auto sequence = astro::load(dir.path());
+    expect(sequence.frames.size() == 3 && sequence.rawMax == 4095 && sequence.skippedFiles.size() == 1,
+           "FITS sequence selection");
+    for (int k = 0; k < 3; k++) {
+        auto &frame = sequence.frames[k];
+        expect(frame.seconds == k * 2, "FITS missing timestamp interpolation");
+        for (int i = 0; i < 6; i++)
+            expect(frame.raw.at<quint16>(i / 3, i % 3) == pixels[i], "FITS row order or unsigned scaling");
+    }
+}
+
+void testOutputs(const QDir &dir) {
+    astro::Image image;
+    image.detailFrames = 3;
+    for (int c = 0; c < 3; c++) {
+        cv::Mat plane(9, 13, CV_32F);
+        for (int y = 0; y < 9; ++y)
+            for (int x = 0; x < 13; ++x)
+                plane.at<float>(y, x) = float(y * 13 + x + c * 9) / 147.f;
+        image.planes.push_back(plane);
+    }
+    auto fits = dir.filePath("rgb.fit"), tiff = dir.filePath("rgb.tif"), png = dir.filePath("rgb.png");
+    astro::Settings settings;
+    astro::DisplayOptions display;
+    display.stretch = "none";
+    astro::saveImage(fits, image, settings, display);
+    astro::saveImage(tiff, image, settings, display);
+    astro::saveImage(png, image, settings, display);
+    auto cube = readFile(fits), strip = readFile(tiff);
+    expect(cube.first(2880).contains("SWCREATE") && cube.size() % 2880 == 0, "FITS provenance or padding");
+    expect(cube.first(2880).contains("DRZDET  =                    3"), "FITS detail-fusion metadata");
+    expect(strip.startsWith("II"), "TIFF endian");
+    quint32 start = 0;
+    const int n = qFromLittleEndian<quint16>(strip.constData() + 8);
+    for (int k = 0; k < n; k++)
+        if (qFromLittleEndian<quint16>(strip.constData() + 10 + k * 12) == 273)
+            start = qFromLittleEndian<quint32>(strip.constData() + 18 + k * 12);
+    expect(start > 0, "TIFF strip missing");
+    QImage preview(png);
+    expect(preview.size() == QSize(13, 9), "PNG size");
+    for (int y = 0; y < 9; y++)
+        for (int x = 0; x < 13; x++) {
+            const auto color = preview.pixelColor(x, y);
+            int levels[] = {color.red(), color.green(), color.blue()};
+            for (int c = 0; c < 3; c++) {
+                float value = image.planes[c].at<float>(y, x);
+                auto bits =
+                    qFromBigEndian<quint32>(cube.constData() + 2880 + 4 * ((c * 9 + 8 - y) * 13 + x));
+                float decoded;
+                std::memcpy(&decoded, &bits, 4);
+                expect(value == decoded, "FITS float sample or plane order");
+                auto integer =
+                    qFromLittleEndian<quint16>(strip.constData() + start + 2 * ((y * 13 + x) * 3 + c));
+                expect(integer == std::nearbyint(value * 65535.f), "TIFF RGB16 value");
+                expect(levels[c] == std::nearbyint(255.f * value), "PNG preview value");
+            }
+        }
+    writeFile(fits, "previous completed image");
+    try {
+        astro::saveImage(fits, image, settings, display, [](int pct, const QString &) {
+            if (pct == 99)
+                throw std::runtime_error("cancel requested");
+        });
+        throw std::logic_error("Export ignored cancellation");
+    } catch (const std::runtime_error &) {
+    }
+    expect(readFile(fits) == "previous completed image", "Cancelled export replaced existing content");
+}
+
+void testSpill(const QDir &dir) {
+    astro::Sequence seq;
+    seq.sensor = cv::Size(4, 4);
+    auto append = [&](astro::io::FrameSink &sink, uchar value) {
+        astro::Frame f;
+        f.raw = cv::Mat(seq.sensor, CV_8U, cv::Scalar(value));
+        sink.append(std::move(f));
+    };
+    cv::Mat detached;
+    QString cache;
+    {
+        astro::io::FrameSink sink(seq, 2, 20);
+        append(sink, 11);
+        append(sink, 13);
+        sink.finish();
+        expect(bool(seq.storage), "Expected disk-backed frames");
+        cache = std::static_pointer_cast<QTemporaryFile>(seq.storage)->fileName();
+        detached = seq.frames[1].raw(cv::Rect(1, 1, 2, 2));
+    }
+    seq = {};
+    expect(QFile::exists(cache) && detached.at<uchar>(1, 1) == 13, "Released mapping while ROI in use");
+    detached.release();
+    expect(!QFile::exists(cache), "Mapping survived last reference");
+    // Force the real spool path on the very first decoded frame. A cancellation
+    // before finish() must not leave a temporary recording on disk.
+    seq.sensor = cv::Size(4, 4);
+    auto cacheNames = [&] { return dir.entryList({"astrodrizzle-*.raw"}, QDir::Files | QDir::Hidden); };
+    const auto before = cacheNames();
+    try {
+        astro::io::FrameSink sink(seq, 100, 20);
+        append(sink, 21);
+        expect(seq.frames[0].raw.empty(), "Large sequence was first buffered in RAM");
+        throw std::runtime_error("cancel");
+    } catch (const std::runtime_error &e) {
+        expect(std::strcmp(e.what(), "cancel") == 0, e.what());
+    }
+    expect(cacheNames() == before, "Cancelled import left staging data");
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    QCoreApplication app(argc, argv);
+    try {
+        QTemporaryDir work;
+        expect(work.isValid(), "Could not create temporary directory");
+        QDir dir(work.path());
+        qputenv("TMPDIR", QFile::encodeName(work.path()));
+        qputenv("TEMP", QFile::encodeName(work.path()));
+        qputenv("TMP", QFile::encodeName(work.path()));
+        testPalettedAvi(dir);
+        testSer(dir);
+        testFits(dir);
+        testOutputs(dir);
+        testSpill(QDir(QDir::tempPath()));
+        std::cout << "AVI, SER, FITS, linear export, cancellation and mapped lifetime checks passed\n";
+    } catch (const std::exception &e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

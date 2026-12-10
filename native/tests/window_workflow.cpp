@@ -1,0 +1,206 @@
+#include "window.hpp"
+#include <QtEndian>
+#include <QtWidgets>
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+
+namespace {
+void require(bool condition, const char *message) {
+    if (!condition)
+        throw std::runtime_error(message);
+}
+template <class T> T *labeled(QWidget &parent, const QString &caption) {
+    for (auto *child : parent.findChildren<T *>())
+        if (child->text() == caption)
+            return child;
+    throw std::runtime_error(("Missing widget " + caption).toStdString());
+}
+QComboBox *choice(QWidget &parent, const QString &label) {
+    for (auto *box : parent.findChildren<QComboBox *>())
+        if (box->findText(label) >= 0)
+            return box;
+    throw std::runtime_error(("Missing choice " + label).toStdString());
+}
+void until(const std::function<bool()> &ready) {
+    QElapsedTimer clock;
+    clock.start();
+    while (!ready()) {
+        if (auto *error = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+            throw std::runtime_error(error->text().toStdString());
+        require(clock.elapsed() < 90000, "Window workflow timed out");
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        QThread::msleep(2);
+    }
+}
+void makeLunarSer(const QString &path) {
+    constexpr int w = 128, h = 96, n = 12;
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly), "Could not create fixture");
+    QByteArray header(178, 0);
+    memcpy(header.data(), "LUCAM-RECORDER", 14);
+    for (auto [offset, value] : {std::pair{18, 8}, {26, w}, {30, h}, {34, 16}, {38, n}})
+        qToLittleEndian<quint32>(value, header.data() + offset);
+    require(file.write(header) == 178, "Incomplete SER header");
+    QByteArray row(w * 2, Qt::Uninitialized);
+    for (int k = 0; k < n; k++)
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                double a = x - .2 * k, b = y - .15 * k;
+                double s = 12000 + 4700 * std::sin(.14 * a + .07 * b) + 1800 * std::cos(.033 * a - .19 * b);
+                if ((x % 2) == (y % 2))
+                    s *= x % 2 ? .83 : 1.06;
+                qToLittleEndian<quint16>(quint16(s), row.data() + 2 * x);
+            }
+            require(file.write(row) == row.size(), "Incomplete SER frame");
+        }
+}
+
+void exportThroughDialog(AstroWindow &window, const QString &path) {
+    // Run actual QFileDialog interaction inside its nested event loop.
+    QTimer choose;
+    choose.setInterval(10);
+    QObject::connect(&choose, &QTimer::timeout, &choose, [&] {
+        if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+            choose.stop();
+            const QFileInfo target(path);
+            dialog->setDirectory(target.absolutePath());
+            for (const auto &name : dialog->nameFilters()) {
+                if (name.contains("*." + target.suffix())) {
+                    dialog->selectNameFilter(name);
+                    break;
+                }
+            }
+            if (auto *edit = dialog->findChild<QLineEdit *>("fileNameEdit"))
+                edit->setText(target.fileName());
+            else
+                dialog->selectFile(path);
+            QMetaObject::invokeMethod(dialog, "accept");
+        }
+    });
+    choose.start();
+    labeled<QPushButton>(window, "导出结果文件…")->click();
+    until([&] {
+        return QFileInfo::exists(path) && labeled<QPushButton>(window, "导出结果文件…")->isEnabled();
+    });
+    require(QFileInfo(path).size() > 0, "Export file is empty");
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    QApplication app(argc, argv);
+    try {
+        QTemporaryDir dir;
+        require(dir.isValid(), "Could not create test directory");
+        QString source = dir.filePath("moon.ser");
+        if (argc == 2)
+            source = QString::fromLocal8Bit(argv[1]);
+        else
+            makeLunarSer(source);
+        AstroWindow window;
+        window.show();
+        auto *extract = labeled<QPushButton>(window, "1. 扫描并提取帧");
+        auto *align = labeled<QPushButton>(window, "2. 亚像素配准与质量评分");
+        auto *stack = labeled<QPushButton>(window, "3. 执行 Drizzle 重建");
+        auto *cancel = labeled<QPushButton>(window, "取消");
+        auto *save = labeled<QPushButton>(window, "导出结果文件…");
+        require(!extract->isEnabled() && !stack->isEnabled(), "Empty session has actionable stages");
+        if (argc == 2) {
+            window.openSource(source);
+        } else {
+            // Opening a folder whose only observation is a video must offer that
+            // recording, even when there are no usable FITS headers in the folder.
+            auto *polling = new QTimer(&window);
+            polling->setInterval(10);
+            QObject::connect(polling, &QTimer::timeout, &window, [&, polling] {
+                if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                    polling->stop();
+                    auto *edit = dialog->findChild<QLineEdit *>("fileNameEdit");
+                    require(edit, "Video picker has no file entry");
+                    edit->setText(QFileInfo(source).fileName());
+                    QMetaObject::invokeMethod(dialog, "accept");
+                }
+            });
+            polling->start();
+            window.openSource(dir.path());
+        }
+        until([&] { return extract->isEnabled(); });
+        astro::Frame sample;
+        sample.raw = cv::Mat(8, 8, CV_32F);
+        for (int y = 0; y < 8; y++)
+            for (int x = 0; x < 8; x++)
+                sample.raw.at<float>(y, x) = x + 2.f * y;
+        astro::Settings displaySettings;
+        displaySettings.pattern.clear();
+        const astro::Point shifted(4.009, 4.014);
+        auto plane = framePreview(sample, displaySettings, 1., &shifted).at(0);
+        // A linear ramp has an analytic fractional-pixel translation.
+        require(std::abs(plane.at<float>(1, 1) - 3.037) < 2e-6 && plane.at<float>(7, 7) == 0,
+                "Aligned preview lost subpixel shift or boundary masking");
+        // Expose known untagged raw AVI Bayer geometry used in the real-data benchmark.
+        auto *mode = choice(window, "月面 / 太阳表面 (多点地貌对齐 AP)");
+        mode->setCurrentIndex(1);
+        if (argc == 2) {
+            choice(window, "彩色 Bayer (OSC)")->setCurrentIndex(0);
+            choice(window, "GRBG (PixInsight/Siril 显示序)")->setCurrentIndex(2);
+        }
+        labeled<QCheckBox>(window, "配准后自动推荐保留比例")->setChecked(false);
+        labeled<QCheckBox>(window, "配准/调参后自动推荐核参数")->setChecked(false);
+        extract->click();
+        require(cancel->isEnabled() && !align->isEnabled(), "Busy-state and cancellation unavailable");
+        cancel->click();
+        until([&] { return extract->isEnabled(); });
+        require(!align->isEnabled(), "Cancelled extraction published a dataset");
+        extract->click();
+        until([&] { return align->isEnabled(); });
+        auto *table = window.findChild<QTableWidget *>();
+        require(table && table->rowCount() > 4, "Missing frame rows");
+        labeled<QPushButton>(window, "剔除当前帧")->click();
+        align->click();
+        until([&] { return stack->isEnabled(); });
+        labeled<QPushButton>(window, "恢复全部")->click();
+        require(!stack->isEnabled(), "Restoring an unaligned frame left reconstruction enabled");
+        align->click();
+        until([&] { return stack->isEnabled(); });
+        auto *view = choice(window, "单帧原始 / 验色");
+        require(view->currentIndex() == 1, "Aligned view not selected");
+        stack->click();
+        until([&] { return save->isEnabled(); });
+        require(view->currentIndex() == 0, "Result view not selected");
+        const QString screenshot = qEnvironmentVariable("ASTRO_WINDOW_SCREENSHOT");
+        if (!screenshot.isEmpty()) {
+            QFile sheet(":/ui/theme.qss");
+            if (sheet.open(QIODevice::ReadOnly))
+                app.setStyleSheet(QString::fromUtf8(sheet.readAll()));
+            window.resize(1440, 900);
+            app.processEvents();
+            require(window.grab().save(screenshot), "Screenshot save failed");
+        }
+        for (int index : {1, 2, 3, 4})
+            view->setCurrentIndex(index);
+        labeled<QPushButton>(window, "▶")->click();
+        auto *play = labeled<QPushButton>(window, "▶ 播放");
+        play->click();
+        require(play->text().contains("暂停"), "Playback did not start");
+        play->click();
+        exportThroughDialog(window, dir.filePath("stack.fit"));
+        QFile fits(dir.filePath("stack.fit"));
+        require(fits.open(QIODevice::ReadOnly), "Export missing");
+        const auto header = fits.read(2880);
+        require(header.contains("BITPIX  =                  -32") && header.contains("DRZSCALE") &&
+                    header.contains("BAYERIN"),
+                "FITS format or reconstruction metadata missing");
+        exportThroughDialog(window, dir.filePath("stack.png"));
+        require(!QImage(dir.filePath("stack.png")).isNull(), "PNG preview is unreadable");
+        exportThroughDialog(window, dir.filePath("stack.tif"));
+        QFile tiff(dir.filePath("stack.tif"));
+        require(tiff.open(QIODevice::ReadOnly) && tiff.read(4) == QByteArray("II*\0", 4), "Bad TIFF");
+        std::puts("Qt workflow passed: source, cancel/retry, frame exclusion/restore, alignment, "
+                  "reconstruction, playback, 5 previews and FITS/TIFF/PNG export.");
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "Window workflow failed: %s\n", e.what());
+        return 1;
+    }
+}

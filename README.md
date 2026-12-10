@@ -1,6 +1,8 @@
 # AstroDrizzle Studio
 
-当前版本 **v1.3.18**。
+本分支提供 **C++17 / Qt 6 Widgets 原生版**。月面 AP、行星、空间站、原始 CFA 色差校正和 Drizzle 投影均在本地 C++ 进程内执行。macOS 构建、Windows 构建入口和同素材精度对照见[原生版说明](native/README.md)。
+
+以下为原 Python **v1.3.18** 的使用说明，保留作功能和数值对照。
 
 面向**行星、月面/太阳及国际空间站（ISS）高速凌过**的**未 Debayer 原始幸运成像 Drizzle 重建桌面工具**，基于 Python + NumPy + PyQt6 构建，原生支持 **Bayer Drizzle（彩色 OSC）**、**Mono Drizzle（黑白）**、**月面多点 AP 局部对齐** 以及 **经纬仪消场旋（Alt-Az Derotation）**。
 

@@ -1,0 +1,104 @@
+#pragma once
+
+#include <opencv2/core.hpp>
+#include <QString>
+#include <QStringList>
+#include <array>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace astro {
+using Point = cv::Point2d;
+// Calling the progress observer can throw to cancel. No partial result is published.
+using Progress = std::function<void(int, const QString &)>;
+enum class Mode { Lunar, Planet, Transit };
+
+struct Settings {
+    Mode mode = Mode::Lunar;
+    std::string pattern = "RGGB"; // Empty for mono or decoded RGB.
+    int crop = -2;                // Full sensor, -1 maximum square, otherwise side length.
+    int apSize = 0;
+    double scale = 2, keep = 0.6, kernelWidth = 0.50;
+    std::string kernel = "gaussian";
+    bool normalize = true, qualityWeights = false, correctColor = true;
+    bool preserveDetail = false, smoothChroma = false;
+    double rotationRate = 0, epochOffset = 0;
+    cv::Size outputSize;
+};
+struct Frame {
+    cv::Mat raw; // Sensor ADUs, top down; RGB channel order if decoded.
+    Point origin{}, centroid{};
+    double seconds = 0, lap = 0, flux = 0, peak = 0;
+    bool included = true;
+    QString name;
+    cv::Mat mask;
+    std::array<double, 4> background{};
+    std::array<double, 3> rgbBackground{};
+};
+struct Sequence {
+    std::vector<Frame> frames;
+    cv::Size sensor;
+    double rawMax = 255;
+    std::string detectedPattern;
+    std::shared_ptr<void> storage; // Keeps memory mapped sensor planes alive across sequence copies.
+    QStringList skippedFiles;
+};
+struct AP {
+    Point center{};
+    bool textured = false, sky = false;
+    std::vector<Point> shifts;
+    std::vector<double> scores;
+    std::vector<unsigned char> valid;
+};
+struct Alignment {
+    int reference = 0, apSize = 0;
+    std::vector<Point> shifts; // Absolute sensor coordinates, like Python shifts_xy.
+    std::vector<double> alphas, scores;
+    std::array<Point, 3> colorOffset{}; // Forward translation in raw sensor pixels.
+    std::array<double, 3> colorScale{1, 1, 1};
+    std::vector<AP> aps;
+};
+struct WeightStats {
+    double min = 0, mean = 0, cv = 0;
+    size_t zeros = 0;
+};
+struct Image {
+    std::vector<cv::Mat> planes, weights; // Float32 linear planes in RGB order.
+    int used = 0;
+    int detailFrames = 0;
+    std::vector<WeightStats> coverageStats;
+    double fwhm = 0;
+    QString fwhmMethod;
+    QString fwhmDetail;
+};
+struct Window {
+    int frame;
+    Point center;
+    cv::Point origin;
+    double weight;
+};
+struct Patch {
+    Point offset;
+    std::vector<Window> windows;
+};
+struct Sampling {
+    int side;
+    std::vector<Patch> patches;
+    std::vector<double> angles;
+    std::array<double, 3> colorScale{1, 1, 1};
+    std::array<std::vector<Point>, 3> colorOffset;
+};
+inline void report(const Progress &observer, int percent, const QString &message) {
+    if (observer)
+        observer(percent, message);
+}
+Sequence load(const QString &source, const Progress &progress = {});
+void extract(Sequence &data, const Settings &, const Progress & = {});
+Alignment align(const Sequence &, const Settings &, const Progress & = {});
+Sampling select(const Sequence &, const Alignment &, const Settings &, const Progress & = {});
+Image project(const Sequence &, const Alignment &, const Sampling &, const Settings &,
+              const Progress & = {});
+void saveImage(const QString &, const Image &);
+} // namespace astro

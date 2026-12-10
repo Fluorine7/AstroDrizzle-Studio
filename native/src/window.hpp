@@ -1,0 +1,92 @@
+#pragma once
+
+#include "astro.hpp"
+#include "window_view.hpp"
+#include <QMainWindow>
+#include <atomic>
+#include <memory>
+class QCheckBox;
+class QCloseEvent;
+class QComboBox;
+class QDoubleSpinBox;
+class QLabel;
+class QPlainTextEdit;
+class QProgressBar;
+class QPushButton;
+class QSlider;
+class QSpinBox;
+class QTableWidget;
+class QThread;
+class QTimer;
+
+class AstroWindow final : public QMainWindow {
+  public:
+    explicit AstroWindow();
+    ~AstroWindow() override;
+    void openSource(const QString &);
+
+  protected:
+    void closeEvent(QCloseEvent *) override;
+    void keyPressEvent(QKeyEvent *) override;
+
+  private:
+    using Completion = std::function<void()>;
+    using Job = std::function<Completion(const astro::Progress &)>;
+    void buildControls(QWidget *);
+    void buildViewer(QWidget *);
+    void startJob(const QString &, Job);
+    void showError(const QString &);
+    void updateState();
+    void modeChanged();
+    void clearExtraction();
+    void clearResult();
+    void runExtract();
+    void runAlign();
+    void runDrizzle();
+    void requestAdvice(bool adjustKeep, bool autoRotation = false, bool applyAdvice = true);
+    void scheduleKernel();
+    void exportImage();
+    astro::Settings settings() const;
+    void refreshFrame(bool reset = false);
+    void setFrameView();
+    void refreshSelection(bool table = true);
+    void rebuildTable();
+    void rebuildPlaylist();
+    void updatePlaybackLabel();
+    void step(int);
+    void togglePlayback();
+    void stopPlayback();
+    void toggleFrame(int);
+    void restoreAll();
+    QWidget *controls{}, *apRow{}, *angleBox{}, *formulaBox{}, *playBar{};
+    QComboBox *mode{}, *sensor{}, *pattern{}, *crop{}, *ap{}, *derot{}, *scale{}, *output{}, *kernel{},
+        *view{}, *stretch{}, *fps{}, *filter{};
+    QSpinBox *cropCustom{}, *outCustom{};
+    QDoubleSpinBox *rate{}, *epoch{}, *latitude{}, *altitude{}, *azimuth{}, *param{};
+    QCheckBox *apOverlay{}, *normalize{}, *weighted{}, *rgb{}, *detail{}, *chroma{}, *whiteBalance{},
+        *autoKeep{}, *autoKernel{};
+    QPushButton *extractButton{}, *alignButton{}, *drizzleButton{}, *exportButton{}, *restoreButton{},
+        *keepButton{}, *kernelButton{}, *rotationButton{}, *play{}, *prev{}, *next{}, *toggle{}, *cancel{};
+    QLabel *sourceLabel{}, *keepLabel{}, *status{}, *psf{}, *playLabel{}, *zoomLabel{}, *keepHint{},
+        *kernelHint{}, *paramLabel{};
+    QSlider *keep{}, *scrub{};
+    QProgressBar *progress{};
+    QTableWidget *table{};
+    QPlainTextEdit *log{};
+    QTimer *timer{}, *adviceTimer{};
+    AstroCanvas *canvas{};
+    FrameGraph *graph{};
+
+    QString path, lastVideo, lastFits, lastExport;
+    std::shared_ptr<astro::Sequence> loaded, data;
+    std::shared_ptr<astro::Alignment> alignment;
+    std::shared_ptr<astro::Image> image;
+    astro::Settings resultSettings;
+    std::vector<int> playlist;
+    std::vector<bool> alignedFrames;
+    std::array<double, 3> balance{1, 1, 1};
+    int frameIndex = 0;
+    std::atomic_bool stop{false};
+    QThread *worker{};
+    bool closing = false, applying = false;
+};

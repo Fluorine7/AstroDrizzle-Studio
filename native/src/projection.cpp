@@ -1,0 +1,401 @@
+#include "splat.hpp"
+#include "math.hpp"
+#include <chrono>
+#include <limits>
+#include <type_traits>
+
+namespace astro {
+namespace {
+
+double axisWeight(double delta, double width, bool gaussian) {
+    if (gaussian) {
+        if (std::abs(delta) > 2.5 * width)
+            return 0;
+        return std::exp((-delta * delta) * (.5 / (width * width)));
+    }
+    double half = .5 * width;
+    return std::max(0., std::min(half, delta + .5) - std::max(-half, delta - .5));
+}
+
+struct Tap {
+    int source, target;
+    float weight;
+};
+struct Axis {
+    std::vector<Tap> taps;
+    int first, last;
+};
+
+bool regular(const std::vector<double> &coords) {
+    if (coords.size() < 2)
+        return false;
+    const double pitch = coords[1] - coords[0];
+    int integer = int(std::nearbyint(pitch));
+    if (integer < 1 || std::abs(integer - pitch) >= 1e-9)
+        return false;
+    for (size_t i = 2; i < coords.size(); ++i)
+        if (std::abs(coords[i] - coords[i - 1] - pitch) > 1e-9)
+            return false;
+    return true;
+}
+
+Axis footprints(const std::vector<double> &coords, int dimension, double width, bool gaussian, bool lattice,
+                double frameWeight) {
+    const int radius = int(std::ceil(width * (gaussian ? 2.5 : .5) + .5));
+    Axis axis{{}, dimension, -1};
+    axis.taps.reserve(coords.size() * (2 * radius + 1));
+    const double latticeStart = std::floor(coords.front() + .5);
+    const double pitch = lattice ? std::nearbyint(coords[1] - coords[0]) : 0.;
+    // Retain tap-major accumulation order on both axes, including overlapping drops.
+    for (int tap = -radius; tap <= radius; ++tap) {
+        const double first = latticeStart + tap;
+        const double common = axisWeight(first - coords.front(), width, gaussian);
+        if (lattice && common <= 0)
+            continue;
+        for (int i = 0; i < int(coords.size()); ++i) {
+            const double position = lattice ? first + pitch * i : std::floor(coords[i] + .5) + tap;
+            if (!(position >= 0 && position < dimension))
+                continue;
+            const int pixel = int(position);
+            double weight = lattice ? common : axisWeight(pixel - coords[i], width, gaussian);
+            if (weight <= 0)
+                continue;
+            axis.taps.push_back({i, pixel, float(weight * frameWeight)});
+            axis.first = std::min(axis.first, pixel);
+            axis.last = std::max(axis.last, pixel);
+        }
+    }
+    return axis;
+}
+
+bool separable(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat &weights,
+               const std::vector<double> &xs, const std::vector<double> &ys, bool gaussian, double width,
+               double fw) {
+    bool lattice = regular(xs) && regular(ys);
+    Axis x = footprints(xs, num.cols, width, gaussian, lattice, 1);
+    Axis y = footprints(ys, num.rows, width, gaussian, lattice, fw);
+    if (x.taps.empty() || y.taps.empty())
+        return false;
+    const int span = x.last - x.first + 1;
+    cv::Mat tmpNum = cv::Mat::zeros(values.rows, span, CV_32F);
+    cv::Mat tmpDen = cv::Mat::zeros(values.rows, span, CV_32F);
+    for (auto &tap : x.taps)
+        tap.target -= x.first;
+    for (int row = 0; row < values.rows; ++row) {
+        auto *val = values.ptr<float>(row);
+        auto *win = weights.empty() ? nullptr : weights.ptr<float>(row);
+        float *n = tmpNum.ptr<float>(row), *d = tmpDen.ptr<float>(row);
+        for (auto tap : x.taps) {
+            const float ap = win ? win[tap.source] : 1.f;
+            n[tap.target] += (val[tap.source] * ap) * tap.weight;
+            d[tap.target] += ap * tap.weight;
+        }
+    }
+    for (auto tap : y.taps) {
+        const float *tn = tmpNum.ptr<float>(tap.source), *td = tmpDen.ptr<float>(tap.source);
+        float *n = num.ptr<float>(tap.target) + x.first, *d = den.ptr<float>(tap.target) + x.first;
+        for (int i = 0; i < span; ++i) {
+            n[i] += tn[i] * tap.weight;
+            d[i] += td[i] * tap.weight;
+        }
+    }
+    return true;
+}
+
+// Integrate the four oriented drop edges clipped to the footprint of a unit output pixel.
+double rotatedArea(double dx, double dy, double c, double s, double half) {
+    if (std::min(std::abs(c), std::abs(s)) <= 1e-14) {
+        return axisWeight(dx, 2 * half, false) * axisWeight(dy, 2 * half, false);
+    }
+    const double extent = half * (std::abs(c) + std::abs(s));
+    const double pixel = .5 * (std::abs(c) + std::abs(s));
+    const double u = std::abs(c * dx + s * dy), v = std::abs(-s * dx + c * dy);
+    const double x = std::abs(dx), y = std::abs(dy);
+    if (x >= extent + .5 || y >= extent + .5 || u >= half + pixel || v >= half + pixel)
+        return 0;
+    if (u + pixel <= half && v + pixel <= half)
+        return 1;
+    const double area = 4 * half * half;
+    if (x + extent <= .5 && y + extent <= .5)
+        return area;
+    double x0 = half * (s - c), y0 = -half * (s + c);
+    double ex = 2 * half * c, ey = 2 * half * s, integral = 0;
+    for (int side = 0; side < 4; ++side) {
+        if (ex != 0) {
+            double a = std::clamp((dx - .5 - x0) / ex, 0., 1.);
+            double b = std::clamp((dx + .5 - x0) / ex, 0., 1.);
+            if (a > b)
+                std::swap(a, b);
+            double low = y0 + ey * a - (dy - .5), high = y0 + ey * b - (dy - .5);
+            if (low > high)
+                std::swap(low, high);
+            double lo = std::clamp(low, 0., 1.), hi = std::clamp(high, 0., 1.);
+            double ramp = .5 * (hi + lo) * (hi - lo);
+            double plateau = std::max(high - std::max(low, 1.), 0.);
+            double height = high > low ? (ramp + plateau) / (high - low) : lo;
+            integral -= ex * (b - a) * height;
+        }
+        x0 += ex;
+        y0 += ey;
+        double nextX = -ey;
+        ey = ex;
+        ex = nextX;
+    }
+    return std::clamp(integral, 0., std::min(1., area));
+}
+
+struct Pixel {
+    double x, y, weightedValue, weight;
+    int ix, iy;
+};
+
+bool rotatedSplat(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat &weights,
+                  const std::vector<double> &xs, const std::vector<double> &ys, double c, double s,
+                  bool gaussian, double width, double fw) {
+    const double extent = gaussian ? 2.5 * width : .5 * width * (std::abs(c) + std::abs(s)) + .5;
+    const int radius = int(std::ceil(extent));
+    const int batchRows = std::max(1, 65536 / values.cols);
+    bool used = false;
+    std::vector<Pixel> pixels;
+    for (int start = 0; start < values.rows; start += batchRows) {
+        pixels.clear();
+        for (int i = start; i < std::min(values.rows, start + batchRows); ++i) {
+            const auto *val = values.ptr<double>(i);
+            const auto *win = weights.empty() ? nullptr : weights.ptr<float>(i);
+            for (int j = 0; j < values.cols; ++j) {
+                double x = c * xs[j] - s * ys[i] + .5 * num.cols;
+                double y = s * xs[j] + c * ys[i] + .5 * num.rows;
+                if (x < -extent || x > num.cols - 1 + extent || y < -extent || y > num.rows - 1 + extent)
+                    continue;
+                double weight = win ? double(win[j] * float(fw)) : fw;
+                if (weight <= 0)
+                    continue;
+                pixels.push_back(
+                    {x, y, val[j] * weight, weight, int(std::floor(x + .5)), int(std::floor(y + .5))});
+            }
+        }
+        for (int dy = -radius; dy <= radius; ++dy) {
+            for (int dx = -radius; dx <= radius; ++dx) {
+                for (const auto &p : pixels) {
+                    int tx = p.ix + dx, ty = p.iy + dy;
+                    if (tx < 0 || tx >= num.cols || ty < 0 || ty >= num.rows)
+                        continue;
+                    double ddx = tx - p.x, ddy = ty - p.y;
+                    double weight = gaussian ? axisWeight(ddx, width, true) * axisWeight(ddy, width, true)
+                                             : rotatedArea(ddx, ddy, c, s, .5 * width);
+                    if (weight <= 0)
+                        continue;
+                    auto &n = num.at<float>(ty, tx);
+                    auto &d = den.at<float>(ty, tx);
+                    n = float(n + weight * p.weightedValue);
+                    d = float(d + weight * p.weight);
+                    used = true;
+                }
+            }
+        }
+    }
+    return used;
+}
+
+} // namespace
+
+bool splat(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat &weights,
+           const std::vector<double> &xs, const std::vector<double> &ys, bool rotated, double cosine,
+           double sine, const std::string &kernel, double param, double step, double frameWeight) {
+    if (values.empty())
+        return false;
+    if (kernel != "gaussian" && kernel != "square")
+        throw std::invalid_argument("Unsupported Drizzle kernel");
+    const double width = param * step;
+    if (!(param > 0 && step > 0) || !std::isfinite(width) || width > std::numeric_limits<int>::max() / 8.)
+        throw std::invalid_argument("Invalid Drizzle footprint");
+    if (values.cols != int(xs.size()) || values.rows != int(ys.size()) ||
+        values.type() != (rotated ? CV_64F : CV_32F) ||
+        (!weights.empty() && (weights.size() != values.size() || weights.type() != CV_32F)))
+        throw std::invalid_argument("Invalid splat plane");
+    bool gauss = kernel == "gaussian";
+    return rotated ? rotatedSplat(num, den, values, weights, xs, ys, cosine, sine, gauss, param * step,
+                                  frameWeight)
+                   : separable(num, den, values, weights, xs, ys, gauss, param * step, frameWeight);
+}
+
+namespace {
+struct PlaneSite {
+    int channel;
+    cv::Point xy;
+    cv::Mat window;
+};
+
+std::vector<PlaneSite> windowSites(int side, bool bayer, int channels, const std::string &pattern) {
+    std::vector<double> taper(side);
+    for (int i = 0; i < side; ++i) {
+        double s = std::sin(pi * (i + .5) / side);
+        taper[i] = s * s;
+    }
+    const auto cfa = bayer ? sites(pattern) : std::array<cv::Point, 4>{};
+    int stride = bayer ? 2 : 1;
+    std::vector<PlaneSite> output;
+    for (int i = 0; i < (bayer ? 4 : channels); ++i) {
+        cv::Point xy = bayer ? cfa[i] : cv::Point{};
+        cv::Mat window((side - xy.y + stride - 1) / stride, (side - xy.x + stride - 1) / stride, CV_32F);
+        for (int y = 0; y < window.rows; ++y)
+            for (int x = 0; x < window.cols; ++x) {
+                window.at<float>(y, x) =
+                    float(std::max(.02, taper[xy.y + stride * y] * taper[xy.x + stride * x]));
+            }
+        int ch = bayer ? std::array<int, 4>{0, 1, 1, 2}[i] : i;
+        output.push_back({ch, xy, window});
+    }
+    return output;
+}
+
+std::vector<double> centers(int start, int count, int stride, double offset, double center, double scale,
+                            double translation, double chromaticScale, double outCenter) {
+    std::vector<double> result(count);
+    for (int i = 0; i < count; ++i) {
+        const double raw = start + stride * i;
+        result[i] = (offset + (raw - center)) * scale -
+                    (translation * chromaticScale + (scale - chromaticScale) * raw) + outCenter;
+    }
+    return result;
+}
+
+template <class T>
+cv::Mat extractSite(const cv::Mat &source, const PlaneSite &site, cv::Size size, int stride, double alpha) {
+    cv::Mat plane(size, source.depth());
+    const int channels = source.channels();
+    int channel = channels == 3 ? site.channel : 0;
+    const float norm = float(1. / alpha);
+    for (int y = 0; y < plane.rows; ++y) {
+        const T *src = source.ptr<T>(y * stride + site.xy.y) + site.xy.x * channels + channel;
+        T *dst = plane.ptr<T>(y);
+        for (int x = 0; x < plane.cols; ++x) {
+            if constexpr (std::is_same_v<T, float>)
+                dst[x] = src[x * stride * channels] * norm;
+            else
+                dst[x] = src[x * stride * channels] / alpha;
+        }
+    }
+    return plane;
+}
+
+bool projectWindow(Image &out, const Frame &frame, const Patch &patch, const Window &window,
+                   const Sampling &plan, const Settings &settings, const std::vector<PlaneSite> &sites,
+                   bool rotated, int stride, double alpha) {
+    const int k = window.frame;
+    const cv::Rect sensorRect(0, 0, frame.raw.cols, frame.raw.rows);
+    const cv::Rect observed = cv::Rect(window.origin, cv::Size(plan.side, plan.side)) & sensorRect;
+    if (observed.empty())
+        return false;
+    cv::Mat source;
+    frame.raw(observed).convertTo(source, rotated ? CV_64F : CV_32F);
+    const double angle = rotated ? plan.angles[k] * (pi / 180) : 0;
+    bool hit = false;
+    for (const auto &site : sites) {
+        int c = site.channel;
+        int width = (observed.width + stride - 1 - site.xy.x) / stride;
+        int height = (observed.height + stride - 1 - site.xy.y) / stride;
+        if (!width || !height)
+            continue;
+        const cv::Point local = observed.tl() - window.origin;
+        const cv::Rect region(local.x / stride, local.y / stride, width, height);
+        cv::Mat weights = site.window(region);
+        cv::Mat values = rotated ? extractSite<double>(source, site, region.size(), stride, alpha)
+                                 : extractSite<float>(source, site, region.size(), stride, alpha);
+        const double step = settings.scale / plan.colorScale[c];
+        Point shift = plan.colorOffset[c][k];
+        auto xs = centers(observed.x + site.xy.x, width, stride, patch.offset.x, window.center.x,
+                          settings.scale, shift.x, step, rotated ? 0 : .5 * out.planes[c].cols);
+        auto ys = centers(observed.y + site.xy.y, height, stride, patch.offset.y, window.center.y,
+                          settings.scale, shift.y, step, rotated ? 0 : .5 * out.planes[c].rows);
+        hit |= splat(out.planes[c], out.weights[c], values, weights, xs, ys, rotated, std::cos(angle),
+                     std::sin(angle), settings.kernel, settings.kernelWidth, step, window.weight);
+    }
+    return hit;
+}
+} // namespace
+
+Image projectLunar(const Sequence &seq, const Alignment &alignment, const Sampling &plan,
+                   const Settings &settings, const Progress &progress) {
+    if (seq.frames.empty() || plan.patches.empty() || plan.side <= 0 ||
+        plan.angles.size() != seq.frames.size())
+        throw std::invalid_argument("无有效月面采样方案");
+    const cv::Mat &raw = seq.frames.front().raw;
+    const bool bayer = !settings.pattern.empty() && raw.channels() == 1;
+    const int channels = bayer ? 3 : raw.channels();
+    if (channels != 1 && channels != 3)
+        throw std::invalid_argument("不支持的通道数量");
+    cv::Size size = settings.outputSize;
+    if (size == cv::Size{}) {
+        const auto scaled = [&](int side) {
+            double n = std::nearbyint(settings.scale * side);
+            if (!(n >= 1 && n <= std::numeric_limits<int>::max()))
+                throw std::length_error("输出画幅尺寸超出范围");
+            return int(n);
+        };
+        size = {scaled(raw.cols), scaled(raw.rows)};
+    }
+    if (size.empty())
+        throw std::invalid_argument("输出画幅为空");
+    // Guard the full numerator/weight store before allocating any of its planes.
+    if (size_t(size.height) >
+        size_t(std::numeric_limits<ptrdiff_t>::max()) / (2 * channels * sizeof(float)) / size_t(size.width))
+        throw std::length_error("输出画幅所需内存超出地址范围");
+    report(progress, 0, QStringLiteral("准备月面重建画幅与覆盖权重"));
+    auto siteWindows = windowSites(plan.side, bayer, channels, settings.pattern);
+    Image out;
+    for (int c = 0; c < channels; ++c) {
+        out.planes.push_back(cv::Mat::zeros(size, CV_32F));
+        out.weights.push_back(cv::Mat::zeros(size, CV_32F));
+    }
+    bool rotated =
+        std::any_of(plan.angles.begin(), plan.angles.end(), [](double a) { return std::abs(a) > 1e-4; });
+    std::vector<bool> used(seq.frames.size());
+    int lastPercent = -1;
+    auto lastReport = std::chrono::steady_clock::now();
+    for (size_t m = 0; m < plan.patches.size(); ++m) {
+        const auto &patch = plan.patches[m];
+        for (const auto &window : patch.windows) {
+            if (progress &&
+                std::chrono::steady_clock::now() - lastReport > std::chrono::milliseconds(200)) {
+                report(progress, int(96 * m / plan.patches.size()),
+                       QStringLiteral("月面 AP 重建 %1 / %2").arg(m + 1).arg(plan.patches.size()));
+                lastReport = std::chrono::steady_clock::now();
+            }
+            const int k = window.frame;
+            double alpha = settings.normalize ? std::max(1e-3, alignment.alphas.at(k)) : 1.;
+            if (projectWindow(out, seq.frames.at(k), patch, window, plan, settings, siteWindows, rotated,
+                              bayer ? 2 : 1, alpha))
+                used.at(k) = true;
+        }
+        int percent = int(96 * (m + 1) / plan.patches.size());
+        if (percent != lastPercent) {
+            report(progress, percent,
+                   QStringLiteral("月面 AP 重建 %1 / %2").arg(m + 1).arg(plan.patches.size()));
+            lastPercent = percent;
+            lastReport = std::chrono::steady_clock::now();
+        }
+    }
+    const float adu = float(std::max(seq.rawMax, 1e-6));
+    bool covered = false;
+    for (int c = 0; c < channels; ++c)
+        for (int y = 0; y < size.height; ++y) {
+            if (progress && y % 512 == 0)
+                report(progress, 96 + int(3. * (c + double(y) / size.height) / channels),
+                       QStringLiteral("归一化线性重建图像"));
+            float *n = out.planes[c].ptr<float>(y);
+            const float *d = out.weights[c].ptr<float>(y);
+            for (int x = 0; x < size.width; ++x) {
+                if (d[x] > 1e-12f) {
+                    n[x] = (n[x] / d[x]) / adu;
+                    covered = true;
+                } else
+                    n[x] = 0;
+            }
+        }
+    if (!covered)
+        throw std::runtime_error("月面 Drizzle 没有有效覆盖，请检查帧选择、配准和输出画幅");
+    out.used = int(std::count(used.begin(), used.end(), true));
+    return out;
+}
+} // namespace astro
