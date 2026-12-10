@@ -65,20 +65,23 @@ void checkPreviewToolbar(AstroWindow &window) {
     auto *balance = labeled<QCheckBox>(window, "中性白平衡预览");
     auto *fit = labeled<QPushButton>(window, "适应");
     auto *psf = labeled<QLabel>(window, "BXT PSF 推荐 –");
-    const auto bounds = [&window](QWidget *widget) {
-        return QRect(widget->mapTo(&window, QPoint()), widget->size());
+    auto *viewer = balance->parentWidget();
+    const auto bounds = [viewer](QWidget *widget) {
+        return QRect(widget->mapTo(viewer, QPoint()), widget->size());
     };
     const QSize initial = window.size();
-    for (int width : {initial.width(), 940, initial.width()}) {
-        window.resize(width, initial.height());
+    const int minWidth = viewer->minimumWidth(), maxWidth = viewer->maximumWidth();
+    // Exercise the actual preview pane independent of the monitor size and splitter position.
+    for (int width : {1100, 600, 1100}) {
+        viewer->setFixedWidth(width);
         QApplication::processEvents();
         const auto bar = bounds(balance);
         const QRect field = bounds(selector);
-        if (width == initial.width()) {
-            require(bar.center().y() >= field.top() && bar.center().y() <= field.bottom(),
-                    "Wide preview toolbar should fit on one row");
-        } else {
-            require(bar.top() > field.bottom(), "Narrow preview toolbar did not wrap");
+        const bool positioned = width == 1100 ? field.top() <= bar.center().y() && bar.center().y() <= field.bottom()
+                                              : bar.top() > field.bottom();
+        if (!positioned) {
+            qWarning() << "Preview pane" << viewer->size() << "stretch" << field << "white balance" << bar;
+            throw std::runtime_error("Preview toolbar did not adapt to the pane width");
         }
         QStyleOptionButton option;
         option.initFrom(balance);
@@ -87,8 +90,12 @@ void checkPreviewToolbar(AstroWindow &window) {
         require(textRect.width() >= QFontMetricsF(balance->font(), balance).horizontalAdvance(option.text),
                 "White balance label is clipped");
         require(bounds(fit).left() - bar.right() >= 12, "Zoom buttons crowd the white balance label");
-        require(window.rect().contains(bounds(psf)), "PSF label extends past the window");
+        require(viewer->rect().contains(bounds(psf)), "PSF label extends past the preview pane");
     }
+    viewer->setMinimumWidth(minWidth);
+    viewer->setMaximumWidth(maxWidth);
+    window.resize(initial);
+    QApplication::processEvents();
 }
 
 void checkPlayback(AstroWindow &window) {
