@@ -652,12 +652,12 @@ class TestReconstruction(unittest.TestCase):
                     self.assertIn("检出空洞", rec.reason)
                     self.assertNotIn("无空洞", rec.reason)
 
-    def test_bayer_sky_at_sensor_edge_keeps_the_full_frame_budget(self):
+    def test_bayer_sky_keeps_the_requested_frame_budget_inside_and_at_sensor_edge(self):
         dataset, alignment = two_ap_phase_fixture()
         alignment.lunar_ap.ap_centers[:] = ((112, 64), (24, 64))
         alignment.lunar_ap.is_sky = np.ones(2, dtype=bool)
         plan = build_lunar_sampling_plan(dataset, alignment, np.arange(32), True, "RGGB", 2.0, .5)
-        self.assertLess(plan.aps[0].indices.size, 16)
+        self.assertEqual(plan.aps[0].indices.size, 16)
         self.assertEqual(plan.aps[1].indices.size, 16)
 
     def test_recommendation_excludes_aps_outside_output(self):

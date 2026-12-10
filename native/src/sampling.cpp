@@ -26,7 +26,7 @@ int phaseCell(Point site, Point apOffset, Point center, Point translation, doubl
 
 // Preserve sharpness order for ties; a frame contributes at most two new phase cells.
 std::vector<int> diverse(const std::vector<Candidate> &candidates, const std::vector<int> &ranked,
-                         int count, bool equalScores) {
+                         int count) {
     const double cutoff = candidates[ranked[count - 1]].score;
     const double minimum = std::isfinite(cutoff) ? cutoff - .10 * std::abs(cutoff) : cutoff;
     std::array<bool, 64> seenRed{}, seenBlue{};
@@ -36,7 +36,7 @@ std::vector<int> diverse(const std::vector<Candidate> &candidates, const std::ve
         int bestGain = 0, best = -1;
         for (int i : ranked) {
             const auto &item = candidates[i];
-            if (!equalScores && item.score < minimum)
+            if (item.score < minimum)
                 break;
             int gain = int(!seenRed[item.cells[0]]) + int(!seenBlue[item.cells[1]]);
             if (gain > bestGain) {
@@ -61,8 +61,8 @@ std::vector<int> diverse(const std::vector<Candidate> &candidates, const std::ve
     return chosen;
 }
 
-std::vector<int> choose(const std::vector<Candidate> &candidates, bool sky, bool bayer, bool touchesEdge,
-                        double fraction, double scale) {
+std::vector<int> choose(const std::vector<Candidate> &candidates, bool bayer,
+                        double fraction) {
     int n = int(candidates.size());
     if (n == 0)
         return {};
@@ -70,42 +70,12 @@ std::vector<int> choose(const std::vector<Candidate> &candidates, bool sky, bool
     std::vector<int> order(n);
     std::iota(order.begin(), order.end(), 0);
     std::vector<int> chosen;
-    if (sky && !touchesEdge) {
-        int nSky = std::min(keep, std::max(4, int(std::nearbyint(3 * scale))));
-        for (int i = 0; i < nSky; i++)
-            chosen.push_back(i == nSky - 1 && nSky > 1 ? n - 1
-                                                       : int(i * (double(n - 1) / std::max(1, nSky - 1))));
-        if (bayer && nSky < keep) {
-            std::vector<bool> added(n);
-            for (int i : chosen)
-                added[i] = true;
-            auto append = [&](int i) {
-                if (!added[i] && int(chosen.size()) < keep) {
-                    chosen.push_back(i);
-                    added[i] = true;
-                }
-            };
-            for (bool maximum : {false, true}) {
-                for (bool x : {true, false}) {
-                    auto coord = [&](int i) {
-                        return x ? candidates[i].window.center.x : candidates[i].window.center.y;
-                    };
-                    int best = 0;
-                    for (int i = 1; i < n; i++) {
-                        if (maximum ? coord(i) > coord(best) : coord(i) < coord(best))
-                            best = i;
-                    }
-                    append(best);
-                }
-            }
-            for (int i : diverse(candidates, order, nSky, true))
-                append(i);
-        }
-    } else if (keep < n) {
+    // Every AP needs the requested integration depth, including featureless sky.
+    if (keep < n) {
         std::stable_sort(order.begin(), order.end(),
                          [&](int i, int j) { return candidates[i].score > candidates[j].score; });
         if (bayer && keep > 1)
-            chosen = diverse(candidates, order, keep, false);
+            chosen = diverse(candidates, order, keep);
         else
             chosen.assign(order.begin(), order.begin() + keep);
     } else {
@@ -173,7 +143,6 @@ Sampling selectLunar(const Sequence &seq, const Alignment &alignment, const Sett
         }
         Patch patch{ap.center - cropCenter, {}};
         std::vector<Candidate> candidates;
-        bool touchesEdge = false;
         for (int k = 0; k < n; ++k) {
             if (!seq.frames[k].included || !ap.valid.at(k))
                 continue;
@@ -183,9 +152,6 @@ Sampling selectLunar(const Sequence &seq, const Alignment &alignment, const Sett
             if (origin.x >= size.width || origin.y >= size.height || origin.x + result.side <= 0 ||
                 origin.y + result.side <= 0)
                 continue;
-            touchesEdge |=
-                bayer && (origin.x <= 0 || origin.y <= 0 || origin.x + result.side >= size.width ||
-                          origin.y + result.side >= size.height);
             const double score = ap.scores.at(k);
             Candidate item{{k, center, origin, 1},
                            std::isfinite(score) ? score : -std::numeric_limits<double>::infinity(),
@@ -198,8 +164,7 @@ Sampling selectLunar(const Sequence &seq, const Alignment &alignment, const Sett
                 }
             candidates.push_back(item);
         }
-        std::vector<int> selected =
-            choose(candidates, ap.sky, bayer, touchesEdge, fraction, settings.scale);
+        auto selected = choose(candidates, bayer, fraction);
         std::vector<double> scores;
         for (int i : selected) {
             patch.windows.push_back(candidates[i].window);

@@ -201,21 +201,8 @@ def build_lunar_sampling_plan(
         )
         scores = np.where(np.isfinite(lunar.ap_quality[m, cand]), lunar.ap_quality[m, cand], -np.inf)
         n_keep = min(len(cand), max(1, int(round(len(cand) * fraction))))
-        # A clipped Bayer window needs the full frame budget at the sensor edge:
-        # some output-border pixels can only be reached by a few CFA samples.
-        touches_edge = is_color and np.any((origins <= 0) | (origins + lunar.ap_size >= crop_size))
-        if is_sky and n_keep and not touches_edge:
-            n_sky = min(n_keep, max(4, int(round(3.0 * scale))))
-            positions = np.linspace(0, len(cand) - 1, n_sky, dtype=int)
-            if is_color and n_sky < n_keep:
-                # Sky does not set the lunar kernel width. Keep complementary
-                # Bayer phases in this smaller selection for the chosen width.
-                rank = np.arange(len(cand))
-                diverse = _diverse_order(rank, np.ones(len(cand)), phases, n_sky, bins)
-                choices = np.r_[positions, centers.argmin(axis=0), centers.argmax(axis=0), diverse]
-                _, first = np.unique(choices, return_index=True)
-                positions = np.sort(choices[np.sort(first)[:n_keep]])
-        elif n_keep < len(cand):
+        # Match the frame budget across sky and surface APs to keep background noise uniform.
+        if n_keep < len(cand):
             rank = np.argsort(-scores, kind="stable")
             if is_color and n_keep > 1:
                 positions = _diverse_order(rank, scores, phases, n_keep, bins)

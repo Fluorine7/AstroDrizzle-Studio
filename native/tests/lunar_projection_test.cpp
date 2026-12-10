@@ -139,6 +139,37 @@ void testAbortAndDimensions() {
     check(refused, "Unrepresentable output reached allocation");
 }
 
+void testInteriorSkyBudget() {
+    Sequence seq;
+    seq.sensor = {32, 32};
+    Alignment al;
+    al.apSize = 8;
+    AP sky;
+    sky.center = {12, 16};
+    sky.sky = true;
+    for (int i = 0; i < 86; ++i) {
+        Frame frame;
+        frame.raw = cv::Mat::zeros(seq.sensor, CV_16U);
+        seq.frames.push_back(frame);
+        al.shifts.emplace_back(16, 16);
+        sky.shifts.emplace_back();
+        sky.valid.push_back(true);
+        sky.scores.push_back(1.);
+    }
+    AP neighbor = sky;
+    neighbor.center.x += 4;
+    neighbor.sky = false;
+    al.aps = {sky, neighbor};
+    Settings s;
+    s.keep = .91;
+    for (const auto *pattern : {"RGGB", ""}) {
+        s.pattern = pattern;
+        const auto plan = selectLunar(seq, al, s);
+        for (const auto &patch : plan.patches)
+            check(patch.windows.size() == 78, "Sky and adjacent APs must both use the requested frame count");
+    }
+}
+
 void testParallelPasses() {
     Fixture f;
     const cv::Point2d growth(7 * 16, 5 * 12);
@@ -205,6 +236,7 @@ int main() {
                              {.262032151, 1.087585568, .903742373}});
         testMonoAndDecodedRGB();
         testAbortAndDimensions();
+        testInteriorSkyBudget();
         testParallelPasses();
         return 0;
     } catch (const std::exception &error) {
