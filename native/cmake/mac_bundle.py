@@ -50,8 +50,21 @@ def close_dependencies(app):
     contents = app / "Contents"
     frameworks = contents / "Frameworks"
     executables = contents / "MacOS"
+    with (contents / "Info.plist").open("rb") as stream:
+        main = executables / plistlib.load(stream)["CFBundleExecutable"]
+    architectures = set(subprocess.check_output(["/usr/bin/lipo", "-archs", main], text=True).split())
     binaries = list(macho_files(contents))
     for binary in binaries:
+        slices = set(subprocess.check_output(["/usr/bin/lipo", "-archs", binary], text=True).split())
+        if not architectures <= slices:
+            raise ValueError(f"{binary.name}: missing CPU architectures {architectures - slices}")
+        if slices != architectures and len(architectures) == 1:
+            # Official Qt ships universal frameworks. Keep the architecture of this executable.
+            tmp = binary.with_name(binary.name + ".thin")
+            subprocess.run(["/usr/bin/lipo", binary, "-thin", next(iter(architectures)), "-output", tmp],
+                           check=True)
+            tmp.chmod(binary.stat().st_mode)
+            tmp.replace(binary)
         changes = []
         load_commands = set(commands(binary))
         bundle_rpaths = {("LC_RPATH", "@executable_path/../Frameworks"), ("LC_RPATH", "@loader_path/../Frameworks")}

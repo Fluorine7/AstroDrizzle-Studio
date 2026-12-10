@@ -4,6 +4,15 @@
 
 ## macOS
 
+本机发布包使用官方 Qt 6.11.1 桌面 SDK、OpenCV 计算模块和用于本地 AVI 解码的 FFmpeg。安装 Xcode 命令行工具后，可用下列命令重建。脚本从固定提交构建第三方库，运行测试，通过后才将应用安装到 `dist/native-macOS`。打包时只保留与主程序匹配的 CPU 架构。
+
+```sh
+brew install cmake ninja pkgconf tbb libvpx dav1d xz
+native/cmake/build_macos_release.sh /path/to/Qt/6.11.1/macos
+```
+
+在 Apple Silicon 上，这个包约 55 MB。下列 Homebrew 快速开发构建约 144 MB，因为它同时部署通用 Qt、OpenCV、FFmpeg 构建所链接的 ICU、OpenBLAS 和多种视频编码库。
+
 需要 Xcode 命令行工具、CMake、Qt 6.5 或更高版本、OpenCV、FFmpeg 和 pkg-config。在使用 Homebrew 的 Mac 上，从仓库根目录运行以下命令。
 
 ```sh
