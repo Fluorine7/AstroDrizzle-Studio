@@ -60,16 +60,22 @@ void writeFits(QIODevice &file, const Image &image, const Settings *s, const Pro
     header += QByteArray("END").leftJustified(80);
     header += QByteArray((2880 - header.size() % 2880) % 2880, ' ');
     io::writeAll(file, header.constData(), header.size());
-    QByteArray row(qsizetype(size.width) * 4, Qt::Uninitialized);
+    const qsizetype rowBytes = qsizetype(size.width) * sizeof(float);
+    const int blockRows = int(std::clamp<qsizetype>((512 * 1024) / rowBytes, 1, size.height));
+    QByteArray block(blockRows * rowBytes, Qt::Uninitialized);
     qint64 rowsDone = 0;
-    for (const auto &plane : image.planes)
-        for (int y = size.height - 1; y >= 0; y--) {
-            qToBigEndian<quint32>(plane.ptr<float>(y), size.width, row.data());
-            io::writeAll(file, row.constData(), row.size());
-            if ((++rowsDone % 32) == 0)
-                report(observer, int(99 * rowsDone / (size.height * image.planes.size())),
-                       QStringLiteral("导出线性 FITS"));
+    for (const auto &plane : image.planes) {
+        for (int end = size.height; end > 0;) {
+            const int count = std::min(end, blockRows);
+            for (int row = 0; row < count; ++row)
+                qToBigEndian<quint32>(plane.ptr<float>(end - 1 - row), size.width, block.data() + row * rowBytes);
+            io::writeAll(file, block.constData(), count * rowBytes);
+            end -= count;
+            rowsDone += count;
+            report(observer, int(99 * rowsDone / (size.height * image.planes.size())),
+                   QStringLiteral("导出线性 FITS"));
         }
+    }
     const auto pad = QByteArray((2880 - file.pos() % 2880) % 2880, '\0');
     io::writeAll(file, pad.constData(), pad.size());
 }

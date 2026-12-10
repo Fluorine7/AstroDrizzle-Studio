@@ -66,16 +66,6 @@ jobs:
           cmake --build build/native-win --config Release --parallel 4
       - name: Regression and GUI tests
         run: ctest --test-dir build/native-win -C Release --output-on-failure
-      - name: Exercise Windows widgets at two display scales
-        run: |
-          New-Item -Type Directory measurements | Out-Null
-          $env:QT_QPA_PLATFORM = 'windows'
-          foreach ($factor in '1','1.5') {
-            $env:QT_SCALE_FACTOR = $factor
-            $env:ASTRO_WINDOW_SCREENSHOT = "$pwd/measurements/windows-ui-$factor.png"
-            & ./build/native-win/Release/window_workflow.exe
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
       - name: Benchmark full-frame Bayer reconstruction
         run: |
           python -m pip install numpy==2.2.6
@@ -83,16 +73,18 @@ jobs:
           python native/tests/full_frame_fixture.py "$env:RUNNER_TEMP/full.ser"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($scale in '2','2.5','3') {
-            & ./build/native-win/Release/astro-bench.exe "$env:RUNNER_TEMP/full.ser" "measurements/$scale" --scale $scale --timing-only
+            & ./build/native-win/Release/astro-bench.exe "$env:RUNNER_TEMP/full.ser" "measurements/$scale" --scale $scale --timing-only --measure-fits
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-      - name: Package and smoke-test isolated application
+      - name: Test the unpacked application and Windows UI at 100% and 150%
         run: |
           cmake --install build/native-win --config Release --prefix dist/native-win
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $install = Resolve-Path dist/native-win
           $bytes = (Get-ChildItem $install -Recurse -File | Measure-Object Length -Sum).Sum
-          if (!(Test-Path "$install/bin/AstroDrizzle.exe")) { throw 'Missing GUI' }
+          foreach ($file in 'AstroDrizzle.exe','vcruntime140.dll','msvcp140.dll') {
+            if (!(Test-Path "$install/bin/$file")) { throw "Missing $file" }
+          }
           $zip = "$pwd/dist/AstroDrizzle-Windows-x64.zip"
           Compress-Archive -Path "$install/*" -DestinationPath $zip
           $unpacked = "$env:RUNNER_TEMP/独立运行"
@@ -102,10 +94,18 @@ jobs:
           $env:QT_QPA_PLATFORM = 'windows'
           $app = Start-Process "$unpacked/bin/AstroDrizzle.exe" -ArgumentList '--smoke-test' -WorkingDirectory $env:RUNNER_TEMP -PassThru
           if (!$app.WaitForExit(30000) -or $app.ExitCode -ne 0) { throw "Portable launch failed: $($app.ExitCode)" }
+          # The test driver runs next to the shipped exe, using its Qt plugins and processing DLLs.
+          Copy-Item build/native-win/Release/window_workflow.exe "$unpacked/bin"
+          foreach ($factor in '1','1.5') {
+            $env:QT_SCALE_FACTOR = $factor
+            $env:ASTRO_WINDOW_SCREENSHOT = "$pwd/measurements/windows-ui-$factor.png"
+            & "$unpacked/bin/window_workflow.exe"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
           "Windows x64 Release | installed $bytes bytes | ZIP $((Get-Item $zip).Length) bytes" | Tee-Object -FilePath measurements/package.txt | Out-File $env:GITHUB_STEP_SUMMARY -Append
           Get-ChildItem measurements/*/timings.json | ForEach-Object {
             $m = Get-Content $_ -Raw | ConvertFrom-Json
-            "* $($_.Directory.Name)× | AP $($m.aps) | reconstruction $([math]::Round($m.reconstruct_s,2)) s | peak working set $([math]::Round($m.peak_rss_bytes/1MB)) MiB" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+            "* $($_.Directory.Name)× | AP $($m.aps) | reconstruction $([math]::Round($m.reconstruct_s,2)) s | peak working set $([math]::Round($m.peak_rss_bytes/1MB)) MiB | FITS $([math]::Round($m.fits_bytes/1MB)) MiB in $([math]::Round($m.fits_export_s,2)) s" | Out-File $env:GITHUB_STEP_SUMMARY -Append
           }
       - uses: actions/upload-artifact@v4
         with:

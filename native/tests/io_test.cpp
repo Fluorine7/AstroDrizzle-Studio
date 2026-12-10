@@ -181,6 +181,25 @@ void testOutputs(const QDir &dir) {
     } catch (const std::runtime_error &) {
     }
     expect(readFile(fits) == "previous completed image", "Cancelled export replaced existing content");
+    // Exercise a partial final export block and the transition to the next plane.
+    astro::Image tall;
+    constexpr int w = 1024, h = 131;
+    for (int c = 0; c < 3; ++c) {
+        cv::Mat plane(h, w, CV_32F);
+        for (int y = 0; y < h; ++y)
+            plane.row(y).setTo(float(1000 * c + y));
+        tall.planes.push_back(plane);
+    }
+    astro::saveImage(fits, tall);
+    const auto blocks = readFile(fits);
+    expect(blocks.size() >= 2880 + 3 * h * w * 4, "Truncated multi-block FITS export");
+    for (int c = 0; c < 3; ++c)
+        for (int row : {0, 127, 128, h - 1}) {
+            quint32 bits = qFromBigEndian<quint32>(blocks.constData() + 2880 + 4 * w * (c * h + row));
+            float value;
+            std::memcpy(&value, &bits, sizeof(value));
+            expect(value == float(1000 * c + h - 1 - row), "FITS row missing across an export block");
+        }
 }
 
 void testSpill(const QDir &dir) {

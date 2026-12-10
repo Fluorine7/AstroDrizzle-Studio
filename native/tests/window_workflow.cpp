@@ -4,6 +4,10 @@
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#include <dwmapi.h>
+#endif
 
 namespace {
 void require(bool condition, const char *message) {
@@ -125,6 +129,9 @@ void exportThroughDialog(AstroWindow &window, const QString &path) {
 int main(int argc, char **argv) {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
+#ifdef Q_OS_WIN
+    app.setStyle("Fusion");
+#endif
     try {
         QFile sheet(":/ui/theme.qss");
         require(sheet.open(QIODevice::ReadOnly), "Could not load the application theme");
@@ -139,6 +146,15 @@ int main(int argc, char **argv) {
         AstroWindow window;
         window.resize(1512, 860);
         window.show();
+#ifdef Q_OS_WIN
+        if (QGuiApplication::platformName() == QStringLiteral("windows")) {
+            BOOL dark = FALSE;
+            const auto result = DwmGetWindowAttribute(reinterpret_cast<HWND>(window.winId()),
+                                                      DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+            if (SUCCEEDED(result))
+                require(dark, "Native title bar did not use the dark appearance");
+        }
+#endif
         auto *extract = labeled<QPushButton>(window, "1. 扫描并提取帧");
         auto *align = labeled<QPushButton>(window, "2. 亚像素配准与质量评分");
         auto *stack = labeled<QPushButton>(window, "3. 执行 Drizzle 重建");
@@ -225,8 +241,12 @@ int main(int argc, char **argv) {
         require(view->currentIndex() == 0, "Result view not selected");
         const QString screenshot = qEnvironmentVariable("ASTRO_WINDOW_SCREENSHOT");
         if (!screenshot.isEmpty()) {
-            window.resize(1440, 900);
+            // A 1920 x 1080 desktop at 150% has 1280 x 720 logical pixels.
+            window.resize(1280, 720);
             app.processEvents();
+            require(window.width() <= 1280, "Window exceeds a 1280 logical-pixel desktop");
+            auto *track = labeled<QPushButton>(window, "▶ 播放")->parentWidget()->findChild<QSlider *>();
+            require(track && track->isVisible() && track->width() >= 40, "Playback track is clipped");
             require(window.grab().save(screenshot), "Screenshot save failed");
         }
         for (int index : {1, 2, 3, 4})

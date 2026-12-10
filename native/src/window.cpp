@@ -5,6 +5,10 @@
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#include <dwmapi.h>
+#endif
 
 namespace {
 const QString frameCounterFormat = QStringLiteral("%1/%2 (帧#%3) %4");
@@ -704,6 +708,17 @@ void AstroWindow::showError(const QString &message) {
     progress->setValue(0);
     QMessageBox::warning(this, "AstroDrizzle Studio", message);
 }
+#ifdef Q_OS_WIN
+void AstroWindow::showEvent(QShowEvent *e) {
+    QMainWindow::showEvent(e);
+    if (QGuiApplication::platformName() == QStringLiteral("windows")) {
+        const BOOL dark = TRUE;
+        DwmSetWindowAttribute(reinterpret_cast<HWND>(winId()), DWMWA_USE_IMMERSIVE_DARK_MODE,
+                              &dark, sizeof(dark));
+    }
+}
+#endif
+
 void AstroWindow::closeEvent(QCloseEvent *e) {
     if (worker) {
         closing = true;
@@ -1167,16 +1182,7 @@ void AstroWindow::refreshFrame(bool reset) {
             linear = image->planes;
         else if (index == 4 && image) {
             linear = image->weights;
-            double maxWeight = 1e-6;
-            for (const auto &p : linear) {
-                double value = 0;
-                cv::minMaxLoc(p, nullptr, &value);
-                maxWeight = std::max(maxWeight, value);
-            }
-            std::vector<cv::Mat> scaled;
-            for (const auto &p : linear)
-                scaled.push_back(p / maxWeight);
-            display = stretchPreview(scaled, 3);
+            display = weightPreview(linear);
         } else {
             const auto &ds = data ? *data : *loaded;
             const int k = data ? frameIndex : 0;

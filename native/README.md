@@ -19,11 +19,14 @@ open dist/native-macOS/AstroDrizzle.app
 
 ## Windows x64
 
-在 Visual Studio 2022 或更新的 C++ 开发者终端中，用 vcpkg classic 安装依赖后配置 CMake。当前分支优先验收 macOS，Windows 构建和启动仍待实机验证。
+Windows CI 在 Windows Server 2022 上用 MSVC x64 构建 Release。下载 Actions 中的 `AstroDrizzle-native-Windows-x64`，解压其中的便携 ZIP，运行 `bin/AstroDrizzle.exe`。同一次运行的 `windows-ui-and-measurements` 包含 100% 和 150% 显示缩放的截图，以及 2×、2.5×、3× 满幅合成素材的耗时、峰值工作集和 FITS 导出大小。
+
+本地构建需要 Visual Studio 2022、Qt 6 的 MSVC x64 桌面组件及 vcpkg。在开发者 PowerShell 中，将 `Qt6_DIR` 指向 Qt 的 `lib/cmake/Qt6`，将 `VCPKG_ROOT` 指向 vcpkg 安装目录，然后从仓库根目录执行以下命令。
 
 ```powershell
-vcpkg install "qtbase[core,widgets,gui,png,windeployqt]:x64-windows" "opencv4[core,intrinsics,thread]:x64-windows" "ffmpeg[core,avcodec,avformat,swscale]:x64-windows"
-cmake -S . -B build/native-win -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+$ports = Get-Content native/cmake/windows-deps.txt
+vcpkg install @ports --triplet x64-windows-release --overlay-triplets=native/cmake/triplets --clean-after-build
+cmake -S . -B build/native-win -A x64 "-DQt6_DIR=$env:Qt6_DIR" "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=x64-windows-release" "-DVCPKG_OVERLAY_TRIPLETS=$pwd/native/cmake/triplets"
 cmake --build build/native-win --config Release
 ctest --test-dir build/native-win -C Release --output-on-failure
 cmake --install build/native-win --config Release --prefix dist/native-win
@@ -51,6 +54,8 @@ build/native/astro-bench build/full.ser build/cpp-full
 ```
 
 程序将读入、提取、配准、选帧、投影、权重统计及 PSF 测量计入总耗时，记录比较文件前读取进程峰值 RSS。图像显示、用户导出和测试文件写盘在计时区间之外。每个进程的 `timings.json` 记录分段耗时和内存。重复测时时可用 `--timing-only`。比较程序逐块读取线性浮点像素及权重，同时核对 AP 中心、位移、光度、RGB 校正、逐 AP 入选集合、覆盖掩模与 PSF。
+
+加上 `--measure-fits` 会在输出目录所在磁盘导出一次线性 FITS，记录文件大小和应用完成保存的用时，再自动清理临时文件。
 
 ### macOS 本机对照结果
 

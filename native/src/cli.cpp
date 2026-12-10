@@ -1,9 +1,11 @@
-#include "astro.hpp"
+#include "image_io.hpp"
 #include <QCommandLineParser>
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
+#include <QTemporaryDir>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -100,6 +102,7 @@ int main(int argc, char **argv) {
                        {"scale", "Output scale", "scale", "2"},
                        {"sigma", "Gaussian kernel width in raw pixels", "sigma", "0.5"},
                        {"timing-only", "Skip writing image, weights and alignment"},
+                       {"measure-fits", "Measure a temporary linear FITS export on the output drive"},
                        {"no-color-correction", "Disable sensor chromatic correction"}});
     parser.process(app);
     auto args = parser.positionalArguments();
@@ -153,6 +156,16 @@ int main(int argc, char **argv) {
         QDir dir(args[1]);
         if (!dir.mkpath("."))
             throw std::runtime_error("Cannot create results directory");
+        if (parser.isSet("measure-fits")) {
+            QTemporaryDir temp(dir.absoluteFilePath("fits-bench-XXXXXX"));
+            if (!temp.isValid())
+                throw std::runtime_error(temp.errorString().toStdString());
+            auto path = temp.filePath("linear.fit");
+            timer.restart();
+            astro::saveImage(path, image, s);
+            timings.insert("fits_export_s", timer.nsecsElapsed() * 1.e-9);
+            timings.insert("fits_bytes", QFileInfo(path).size());
+        }
         writeFile(dir.filePath("timings.json"), QJsonDocument(timings).toJson());
         std::cout << QJsonDocument(timings).toJson(QJsonDocument::Compact).constData() << std::endl;
         if (!parser.isSet("timing-only"))

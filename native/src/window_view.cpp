@@ -34,6 +34,17 @@ QImage stretchPreview(const std::vector<cv::Mat> &planes, int stretch, std::arra
     return planes.empty() ? QImage{} : astro::renderPreview(planes, displayOptions(stretch, wb));
 }
 
+QImage weightPreview(const std::vector<cv::Mat> &weights) {
+    double maximum = 1.e-6;
+    for (const auto &plane : weights) {
+        double peak;
+        cv::minMaxLoc(plane, nullptr, &peak);
+        maximum = std::max(maximum, peak);
+    }
+    const double gain = 1. / maximum;
+    return stretchPreview(weights, 3, {gain, gain, gain});
+}
+
 std::array<double, 3> previewBalance(const astro::Image &image) {
     std::array<double, 3> wb{1, 1, 1};
     if (image.planes.size() != 3)

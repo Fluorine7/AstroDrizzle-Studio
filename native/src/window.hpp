@@ -26,6 +26,9 @@ class AstroWindow final : public QMainWindow {
     void openSource(const QString &);
 
   protected:
+#ifdef Q_OS_WIN
+    void showEvent(QShowEvent *) override;
+#endif
     void closeEvent(QCloseEvent *) override;
     void keyPressEvent(QKeyEvent *) override;
 
