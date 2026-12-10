@@ -60,13 +60,12 @@ void makeLunarSer(const QString &path) {
         }
 }
 
-void checkPreviewToolbar(AstroWindow &window) {
+void checkPreviewToolbar(AstroWindow &window, const QLabel *psf) {
     auto *selector = choice(window, "Arcsinh 保色");
     auto *balance = labeled<QCheckBox>(window, "中性白平衡预览");
     auto *fit = labeled<QPushButton>(window, "适应");
-    auto *psf = labeled<QLabel>(window, "BXT PSF 推荐 –");
     auto *viewer = balance->parentWidget();
-    const auto bounds = [viewer](QWidget *widget) {
+    const auto bounds = [viewer](const QWidget *widget) {
         return QRect(widget->mapTo(viewer, QPoint()), widget->size());
     };
     const QSize initial = window.size();
@@ -191,7 +190,7 @@ int main(int argc, char **argv) {
         AstroWindow window;
         window.resize(1512, 860);
         window.show();
-        checkPreviewToolbar(window);
+        auto *psf = labeled<QLabel>(window, "BXT PSF 推荐 –");
 #ifdef Q_OS_WIN
         if (QGuiApplication::platformName() == QStringLiteral("windows")) {
             BOOL dark = FALSE;
@@ -314,6 +313,7 @@ int main(int argc, char **argv) {
         exportThroughDialog(window, dir.filePath("stack.tif"));
         QFile tiff(dir.filePath("stack.tif"));
         require(tiff.open(QIODevice::ReadOnly) && tiff.read(4) == QByteArray("II*\0", 4), "Bad TIFF");
+        checkPreviewToolbar(window, psf);
         std::puts("Qt workflow passed: source, cancel/retry, frame exclusion/restore, alignment, "
                   "reconstruction, playback, 5 previews and FITS/TIFF/PNG export.");
         return 0;

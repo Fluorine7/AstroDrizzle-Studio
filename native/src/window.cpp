@@ -466,6 +466,7 @@ void AstroWindow::buildViewer(QWidget *parent) {
     filter = combo({"仅有效帧 (跳过剔除)", "仅叠加保留帧 (Top N%)", "全部帧 (含已剔除)"});
     bar->addWidget(filter);
     scrub = new QSlider(Qt::Horizontal);
+    scrub->setMinimumWidth(48);
     scrub->setRange(0, 0);
     bar->addWidget(scrub, 1);
     playLabel = new QLabel("未提取帧");
