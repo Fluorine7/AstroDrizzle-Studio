@@ -1,6 +1,6 @@
 # AstroDrizzle Studio
 
-本分支提供 **C++17 / Qt 6 Widgets 原生版**。月面 AP、行星、空间站、原始 CFA 色差校正和 Drizzle 投影均在本地 C++ 进程内执行。macOS 构建、Windows 构建入口和同素材精度对照见[原生版说明](native/README.md)。
+本分支提供 **v1.3.19 C++17 / Qt 6 Widgets 原生版**。月面 AP、行星、空间站、原始 CFA 色差校正和 Drizzle 投影均在本地 C++ 进程内执行。本版加入按月面纹理自动选择 AP 边长，并加快了多核配准、重建和 PSF 估计。[原生版说明](native/README.md)
 
 以下为原 Python **v1.3.18** 的使用说明，保留作功能和数值对照。
 

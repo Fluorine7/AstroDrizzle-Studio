@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.23)
-project(AstroDrizzleStudio VERSION 1.3.18 LANGUAGES CXX)
+project(AstroDrizzleStudio VERSION 1.3.19 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -51,7 +51,8 @@ target_compile_definitions(AstroDrizzle PRIVATE ASTRODRIZZLE_VERSION="${PROJECT_
 target_link_libraries(AstroDrizzle PRIVATE astro_processing Qt6::Widgets)
 if(WIN32)
     enable_language(RC)
-    target_sources(AstroDrizzle PRIVATE native/assets/AstroDrizzle.rc)
+    configure_file(native/assets/AstroDrizzle.rc.in AstroDrizzle.rc @ONLY)
+    target_sources(AstroDrizzle PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/AstroDrizzle.rc")
     target_include_directories(AstroDrizzle PRIVATE native/assets)
     qt_add_resources(AstroDrizzle "app_icon" PREFIX "/app" BASE native/assets
                      FILES native/assets/AstroDrizzle.ico)

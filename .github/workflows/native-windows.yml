@@ -82,6 +82,12 @@ jobs:
           Compress-Archive -Path "$install/*" -DestinationPath $zip
           $unpacked = "$env:RUNNER_TEMP/独立运行"
           Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
+          $versionLine = Select-String '^CMAKE_PROJECT_VERSION:STATIC=(.+)$' build/native-win/CMakeCache.txt
+          $version = $versionLine.Matches[0].Groups[1].Value
+          $info = (Get-Item "$unpacked/bin/AstroDrizzle.exe").VersionInfo
+          if ($info.ProductVersion -ne $version -or $info.FileVersion -ne $version) {
+            throw "Packaged EXE version differs from $version"
+          }
           $env:PATH = "$env:SystemRoot/System32;$env:SystemRoot"
           Remove-Item Env:QT_PLUGIN_PATH,Env:QT_QPA_PLATFORM_PLUGIN_PATH,Env:QTDIR -ErrorAction SilentlyContinue
           $env:QT_QPA_PLATFORM = 'windows'

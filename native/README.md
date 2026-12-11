@@ -45,13 +45,13 @@ cmake --install build/native-win --config Release --prefix "$pwd/dist/native-win
 
 ## 对照月面实拍或合成素材
 
-Python 基准为提交 `71488e8`，包含 v1.3.18 和满幅月面 AP 内存优化。两版均读取原始录像，按原画幅提取、配准和重建。以下示例使用 2×、Gaussian σ 0.50、自动 AP、每个 AP 保留 60%、逐帧光度归一化和 CFA 色差校正。缺少阵列标记的单通道彩色 AVI 需要在两条命令中指定相同的 `--pattern`。
+Python 基准为提交 `71488e8`，包含 v1.3.18 和满幅月面 AP 内存优化。两版均读取原始录像，按原画幅提取、配准和重建。以下示例使用 2×、Gaussian σ 0.50、两版指定相同的 AP 边长、每个 AP 保留 60%、逐帧光度归一化和 CFA 色差校正。缺少阵列标记的单通道彩色 AVI 需要在两条命令中指定相同的 `--pattern`。
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python native/tests/reference.py /path/to/moon.avi build/reference --pattern GRBG
-build/native/astro-bench /path/to/moon.avi build/cpp --pattern GRBG
+.venv/bin/python native/tests/reference.py /path/to/moon.avi build/reference --pattern GRBG --ap 64
+build/native/astro-bench /path/to/moon.avi build/cpp --pattern GRBG --ap 64
 .venv/bin/python native/tests/compare.py build/reference build/cpp
 ```
 
@@ -59,12 +59,14 @@ build/native/astro-bench /path/to/moon.avi build/cpp --pattern GRBG
 
 ```sh
 .venv/bin/python native/tests/full_frame_fixture.py build/full.ser
-.venv/bin/python native/tests/reference.py build/full.ser build/reference-full
-build/native/astro-bench build/full.ser build/cpp-full
+.venv/bin/python native/tests/reference.py build/full.ser build/reference-full --ap 256
+build/native/astro-bench build/full.ser build/cpp-full --ap 256
 .venv/bin/python native/tests/compare.py build/reference-full build/cpp-full
 ```
 
 程序将读入、提取、配准、选帧、投影、权重统计及 PSF 测量计入总耗时，记录比较文件前读取进程峰值 RSS。图像显示、用户导出和测试文件写盘在计时区间之外。每个进程的 `timings.json` 记录分段耗时和内存。重复测时时可用 `--timing-only`。比较程序逐块读取线性浮点像素及权重，同时核对 AP 中心、位移、光度、RGB 校正、逐 AP 入选集合、覆盖掩模与 PSF。
+
+原生版在自动模式下从参考帧采样月面区域，结合纹理的两个方向和噪声选择 AP 边长，实际边长显示在配准日志中。用 `--threads 1` 或 `--threads 4` 可以测量单线程和四线程的处理耗时。
 
 加上 `--measure-fits` 会在输出目录所在磁盘导出一次线性 FITS，记录文件大小和应用完成保存的用时，再自动清理临时文件。
 
