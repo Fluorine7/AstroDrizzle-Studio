@@ -62,9 +62,11 @@ void makeLunarSer(const QString &path) {
 
 void checkComboLabels(AstroWindow &window) {
     auto *sidebar = window.findChild<QScrollArea *>();
-    const int minimum = sidebar->minimumWidth(), maximum = sidebar->maximumWidth();
+    auto *split = qobject_cast<QSplitter *>(sidebar->parentWidget());
+    require(split, "Controls sidebar is missing its splitter");
+    const auto initial = split->sizes();
     for (int width : {404, 320}) {
-        sidebar->setFixedWidth(width);
+        split->setSizes({width, initial[0] + initial[1] - width});
         QApplication::processEvents();
         for (auto *box : window.findChildren<QComboBox *>()) {
             if (!box->isVisible())
@@ -77,7 +79,10 @@ void checkComboLabels(AstroWindow &window) {
             const QFontMetricsF metrics(box->font(), box);
             if (sidebar->isAncestorOf(box)) {
                 const int right = box->mapTo(sidebar->viewport(), box->rect().topRight()).x();
-                require(right < sidebar->viewport()->width(), "Combo extends beyond the sidebar viewport");
+                if (right >= sidebar->viewport()->width())
+                    throw std::runtime_error(QString("Sidebar clips %1: right edge %2, viewport %3, contents %4")
+                        .arg(box->currentText()).arg(right).arg(sidebar->viewport()->width())
+                        .arg(sidebar->widget()->width()).toStdString());
             }
             for (int i = 0; i < box->count(); ++i) {
                 if (qCeil(metrics.horizontalAdvance(box->itemText(i))) > field.width())
@@ -98,8 +103,7 @@ void checkComboLabels(AstroWindow &window) {
             }
         }
     }
-    sidebar->setMinimumWidth(minimum);
-    sidebar->setMaximumWidth(maximum);
+    split->setSizes(initial);
     QApplication::processEvents();
 }
 

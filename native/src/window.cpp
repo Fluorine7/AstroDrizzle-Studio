@@ -14,6 +14,24 @@ namespace {
 const QString frameCounterFormat = QStringLiteral("%1/%2 (帧#%3) %4");
 const QString keepFormat = QStringLiteral("%1% (%2 帧)");
 
+class ControlsScrollArea final : public QScrollArea {
+  public:
+    QSize minimumSizeHint() const override {
+        QSize minimum = QScrollArea::minimumSizeHint();
+        const int content = widget() ? widget()->minimumSizeHint().width() : 0;
+        const int chrome = 2 * frameWidth() + verticalScrollBar()->sizeHint().width();
+        minimum.setWidth(std::max(320, content + chrome));
+        return minimum;
+    }
+
+  protected:
+    bool eventFilter(QObject *object, QEvent *event) override {
+        if (object == widget() && event->type() == QEvent::LayoutRequest)
+            updateGeometry();
+        return QScrollArea::eventFilter(object, event);
+    }
+};
+
 QChar widestDigit(const QFontMetricsF &metrics) {
     const QString digits = QStringLiteral("0123456789");
     return *std::max_element(digits.begin(), digits.end(), [&](QChar a, QChar b) {
@@ -148,12 +166,11 @@ AstroWindow::AstroWindow() {
     root->setSpacing(6);
     auto *split = new QSplitter(Qt::Horizontal);
     root->addWidget(split, 1);
-    auto *scroll = new QScrollArea;
+    auto *scroll = new ControlsScrollArea;
     scroll->setWidgetResizable(true);
     controls = new QWidget;
     buildControls(controls);
     scroll->setWidget(controls);
-    scroll->setMinimumWidth(320);
     scroll->setMaximumWidth(440);
     split->addWidget(scroll);
     auto *right = new QWidget;
