@@ -53,6 +53,27 @@ std::optional<Point> patchShift(const cv::Mat &reference, const cv::Mat &moving,
     return {};
 }
 
+cv::Mat filteredSite(const cv::Mat &raw, cv::Point tile, cv::Point site, int side, int pad,
+                     const cv::Mat &band) {
+    cv::Mat cell(side, side, CV_64F), padded, spectrum;
+    for (int y = 0; y < side; y++) {
+        const float *src = raw.ptr<float>(2 * (tile.y + y) + site.y) + 2 * tile.x + site.x;
+        auto *row = cell.ptr<double>(y);
+        for (int x = 0; x < side; x++)
+            row[x] = src[2 * x];
+    }
+    cv::copyMakeBorder(cell, padded, pad, pad, pad, pad, cv::BORDER_REFLECT_101);
+    cv::dft(padded, spectrum, cv::DFT_COMPLEX_OUTPUT);
+    for (int y = 0; y < band.rows; y++) {
+        auto *row = spectrum.ptr<cv::Vec2d>(y);
+        const auto *factor = band.ptr<double>(y);
+        for (int x = 0; x < band.cols; x++)
+            row[x] *= factor[x];
+    }
+    cv::dft(spectrum, padded, cv::DFT_INVERSE | cv::DFT_SCALE | cv::DFT_REAL_OUTPUT);
+    return padded(cv::Rect(pad, pad, side, side));
+}
+
 struct Vote {
     Point position, shift;
 };
@@ -157,38 +178,21 @@ void estimateChromatic(const Sequence &seq, const Settings &settings, Alignment 
         for (int y = 0; y < raw.rows; y += 16)
             for (int x = 0; x < raw.cols; x += 16)
                 brightness.push_back(raw.at<float>(y, x));
-        double minTexture = std::max(1e-7 * seq.rawMax, .008 * percentile(brightness, .95));
+        double minTexture = std::max(1e-7 * seq.rawMax, .008 * percentile(std::move(brightness), .95));
         report(progress, 93 + 4 * j / samples, QStringLiteral("测量原始 CFA 位移与倍率"));
-        for (size_t t = 0; t < tiles.size(); t++) {
+        auto measureTile = [&](int t) {
             const auto tile = tiles[t];
             std::array<cv::Mat, 4> planes;
-            for (int c = 0; c < 4; c++) {
-                cv::Mat cell(side, side, CV_64F), padded, spectrum;
-                for (int y = 0; y < side; y++) {
-                    const float *src =
-                        raw.ptr<float>(2 * (tile.y + y) + grid[c].y) + 2 * tile.x + grid[c].x;
-                    auto *row = cell.ptr<double>(y);
-                    for (int x = 0; x < side; x++)
-                        row[x] = src[2 * x];
-                }
-                cv::copyMakeBorder(cell, padded, pad, pad, pad, pad, cv::BORDER_REFLECT_101);
-                cv::dft(padded, spectrum, cv::DFT_COMPLEX_OUTPUT);
-                for (int y = 0; y < n; y++) {
-                    auto *row = spectrum.ptr<cv::Vec2d>(y);
-                    const auto *factor = band.ptr<double>(y);
-                    for (int x = 0; x < n; x++)
-                        row[x] *= factor[x];
-                }
-                cv::dft(spectrum, padded, cv::DFT_INVERSE | cv::DFT_SCALE | cv::DFT_REAL_OUTPUT);
-                planes[c] = padded(cv::Rect(pad, pad, side, side));
-            }
+            for (int g : {1, 2})
+                planes[g] = filteredSite(raw, tile, grid[g], side, pad, band);
             double mean = (cv::mean(planes[1])[0] + cv::mean(planes[2])[0]) * .5;
             double second = (planes[1].dot(planes[1]) + planes[2].dot(planes[2])) / (2. * side * side);
             if (std::sqrt(std::max(0., second - mean * mean)) < minTexture)
-                continue;
+                return;
             Point center(2 * tile.x + side - .5 - seq.sensor.width * .5,
                          2 * tile.y + side - .5 - seq.sensor.height * .5);
             for (int c : {0, 3}) {
+                planes[c] = filteredSite(raw, tile, grid[c], side, pad, band);
                 std::vector<Point> shifts;
                 for (int g : {1, 2}) {
                     Point delta = grid[c] - grid[g];
@@ -200,7 +204,11 @@ void estimateChromatic(const Sequence &seq, const Settings &settings, Alignment 
                 if (shifts.size() == 2 && cv::norm(shifts[0] - shifts[1]) <= .18)
                     votes[t][c / 3].push_back({center + frame.origin, (shifts[0] + shifts[1]) * .5});
             }
-        }
+        };
+        cv::parallel_for_(cv::Range(0, int(tiles.size())), [&](const cv::Range &range) {
+            for (int t = range.start; t < range.end; ++t)
+                measureTile(t);
+        }, std::min(8, int(tiles.size())));
     }
     for (int c : {0, 2}) {
         std::vector<Vote> regional;

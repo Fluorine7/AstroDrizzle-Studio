@@ -66,22 +66,70 @@ cv::Mat skyRegions(const cv::Mat &reference, int stride, double &upper) {
     return padded(cv::Rect(1, 1, w, h));
 }
 
-std::vector<AP> placeAPs(const cv::Mat &reference, int side, int frames) {
+// Probe both directions of the local gradient. A bright straight limb alone
+// constrains motion across the edge but says little about motion along it.
+int autoSide(const cv::Mat &smooth, const cv::Mat &sky, int stride, double noise) {
+    constexpr std::array<int, 6> presets{48, 64, 96, 128, 192, 256};
+    const int nominal = chooseSide(smooth.size(), 0);
+    const auto current = std::lower_bound(presets.begin(), presets.end(), nominal);
+    if (current == presets.begin() || current == presets.end() || *current != nominal)
+        return nominal;
+    const int smaller = *(current - 1), half = smaller / 2;
+    cv::Rect subject({}, smooth.size());
+    if (!sky.empty()) {
+        int left = sky.cols, right = -1, top = sky.rows, bottom = -1;
+        for (int y = 0; y < sky.rows; ++y) {
+            const auto *row = sky.ptr<uchar>(y);
+            for (int x = 0; x < sky.cols; ++x)
+                if (row[x] != 2) {
+                    left = std::min(left, x);
+                    right = std::max(right, x);
+                    top = std::min(top, y);
+                    bottom = y;
+                }
+        }
+        if (right < left)
+            return nominal;
+        subject &= cv::Rect(left * stride, top * stride, (right - left + 1) * stride,
+                            (bottom - top + 1) * stride);
+    }
+    int probes = 0, strong = 0, usable = 0;
+    const double variance = std::max(noise * noise, 1e-18);
+    for (int j = 0; j < 7; ++j)
+        for (int i = 0; i < 7; ++i) {
+            const int cx = subject.x + (2 * i + 1) * subject.width / 14;
+            const int cy = subject.y + (2 * j + 1) * subject.height / 14;
+            if (!sky.empty() && sky.at<uchar>(cy / stride, cx / stride) == 2)
+                continue;
+            double xx = 0, xy = 0, yy = 0;
+            for (int y = std::max(1, cy - half); y < std::min(smooth.rows - 1, cy + half); y += 2) {
+                const float *row = smooth.ptr<float>(y), *up = smooth.ptr<float>(y - 1),
+                            *down = smooth.ptr<float>(y + 1);
+                for (int x = std::max(1, cx - half); x < std::min(smooth.cols - 1, cx + half); x += 2) {
+                    const double dx = .5 * (row[x + 1] - row[x - 1]), dy = .5 * (down[x] - up[x]);
+                    xx += dx * dx;
+                    xy += dx * dy;
+                    yy += dy * dy;
+                }
+            }
+            const double weakAxis = .5 * (xx + yy - std::hypot(xx - yy, 2 * xy));
+            ++probes;
+            strong += weakAxis > 64 * variance;
+            usable += weakAxis > 9 * variance;
+        }
+    if (probes >= 3 && 3 * strong >= 2 * probes)
+        return smaller;
+    if (probes >= 3 && 3 * usable < probes && current + 1 != presets.end())
+        return chooseSide(smooth.size(), *(current + 1));
+    return nominal;
+}
+
+std::vector<AP> placeAPs(const cv::Mat &reference, int &side, int frames) {
     std::array<float, 5> taps{.0625f, .25f, .375f, .25f, .0625f};
     cv::Mat kernel(1, 5, CV_32F, taps.data());
     cv::Mat smooth;
     cv::sepFilter2D(reference, smooth, -1, kernel, kernel, {-1, -1}, 0, cv::BORDER_REPLICATE);
     cv::sepFilter2D(smooth, smooth, -1, kernel, kernel, {-1, -1}, 0, cv::BORDER_REPLICATE);
-    cv::Mat energy(reference.size(), CV_32F, cv::Scalar(0));
-    for (int y = 1; y < smooth.rows - 1; ++y) {
-        const float *a = smooth.ptr<float>(y - 1), *b = smooth.ptr<float>(y), *c = smooth.ptr<float>(y + 1);
-        auto *out = energy.ptr<float>(y);
-        for (int x = 1; x < smooth.cols - 1; ++x) {
-            float dx = .5f * (b[x + 1] - b[x - 1]), dy = .5f * (c[x] - a[x]);
-            out[x] = dx * dx + dy * dy;
-        }
-    }
-    smooth.release();
     double noise = 0;
     if (reference.rows >= 7 && reference.cols >= 7) {
         std::vector<double> lap;
@@ -97,6 +145,17 @@ std::vector<AP> placeAPs(const cv::Mat &reference, int side, int frames) {
     const int stride = std::max(1, std::max(reference.rows, reference.cols) / 512);
     double upper = 0;
     cv::Mat sky = skyRegions(reference, stride, upper);
+    side = side > 0 ? chooseSide(reference.size(), side) : autoSide(smooth, sky, stride, noise / .14);
+    cv::Mat energy(reference.size(), CV_32F, cv::Scalar(0));
+    for (int y = 1; y < smooth.rows - 1; ++y) {
+        const float *a = smooth.ptr<float>(y - 1), *b = smooth.ptr<float>(y), *c = smooth.ptr<float>(y + 1);
+        auto *out = energy.ptr<float>(y);
+        for (int x = 1; x < smooth.cols - 1; ++x) {
+            float dx = .5f * (b[x + 1] - b[x - 1]), dy = .5f * (c[x] - a[x]);
+            out[x] = dx * dx + dy * dy;
+        }
+    }
+    smooth.release();
     std::vector<double> texture, positive;
     std::vector<AP> aps;
     auto xs = gridAxis(reference.cols, side);
@@ -345,13 +404,23 @@ Alignment alignLunar(const Sequence &sequence, const Settings &settings, const P
         for (int x = 0; x < reference.cols; ++x)
             row[x] /= divisor;
     }
-    int side = chooseSide(size, settings.apSize);
-    result.apSize = side;
+    int side = settings.apSize;
     result.aps = placeAPs(reference, side, n);
-    for (size_t j = 0; j < included.size(); ++j) {
-        int k = included[j];
-        scoreFrame(result.aps, k, sequence.frames[k].raw, pattern, drift[k], side, sequence.rawMax);
-        report(progress, 36 + int(14 * (j + 1) / included.size()), QStringLiteral("评估各 AP 局部锐度"));
+    result.apSize = side;
+    // A worker holds one float tracking plane, the local energy, and its double integral.
+    // Keep adjacent frames together for mapped recordings and bound scratch on large sensors.
+    const size_t bytesPerScore = first.raw.total() * (pattern.empty() ? 16 : 7);
+    const int scoreWorkers = int(std::clamp<size_t>((160u << 20) / std::max<size_t>(1, bytesPerScore), 1,
+                                                    std::clamp(cv::getNumThreads(), 1, 8)));
+    for (int start = 0; start < int(included.size()); start += scoreWorkers) {
+        const int end = std::min(start + scoreWorkers, int(included.size()));
+        cv::parallel_for_(cv::Range(start, end), [&](const cv::Range &range) {
+            for (int j = range.start; j < range.end; ++j) {
+                const int k = included[j];
+                scoreFrame(result.aps, k, sequence.frames[k].raw, pattern, drift[k], side, sequence.rawMax);
+            }
+        }, end - start);
+        report(progress, 36 + int(14 * end / included.size()), QStringLiteral("评估各 AP 局部锐度"));
     }
 
     std::vector<int> textured;

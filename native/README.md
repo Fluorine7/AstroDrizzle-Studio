@@ -2,6 +2,8 @@
 
 桌面程序和处理核心使用 C++17。Qt 6 Widgets 提供桌面窗口，FFmpeg 解码 AVI，OpenCV 用于矩阵、FFT 和图像处理。FITS、SER、CFA 采样与 Drizzle 内核在本仓库实现。可执行文件 `AstroDrizzle` 提供桌面入口，`astro-bench` 调用相同的处理核心。
 
+扫描和全画幅漂移配准使用双精度实数 FFT，直接处理每对图像的实际重叠尺寸。源码包含 [PocketFFT 固定版本](https://github.com/mreineck/pocketfft/tree/2b80f5e8f323e5c5f5aa8f4f579265d9c364728d)，编译时无需另外安装 FFT 库。
+
 ## macOS
 
 本机发布包使用官方 Qt 6.11.1 桌面 SDK、OpenCV 计算模块和用于本地 AVI 解码的 FFmpeg。安装 Xcode 命令行工具后，可用下列命令重建。脚本从固定提交构建第三方库，运行测试，通过后才将应用安装到 `dist/native-macOS`。打包时只保留与主程序匹配的 CPU 架构。

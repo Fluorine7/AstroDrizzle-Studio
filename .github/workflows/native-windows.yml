@@ -7,6 +7,11 @@ on:
   pull_request:
     paths: ['CMakeLists.txt', 'native/**', '.github/workflows/native-windows.yml']
   workflow_dispatch:
+    inputs:
+      small_benchmark:
+        description: Use only the small multicore benchmark
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -102,19 +107,33 @@ jobs:
         id: fixture-python
         with:
           python-version: '3.12'
-      - name: Benchmark full-frame Bayer reconstruction
+      - name: Measure single-core and multicore Bayer reconstruction
         env:
           FIXTURE_PYTHON: ${{ steps.fixture-python.outputs.python-path }}
         run: |
           & $env:FIXTURE_PYTHON -m pip install --only-binary=:all: numpy==2.2.6
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $env:FIXTURE_PYTHON native/tests/full_frame_fixture.py "$env:RUNNER_TEMP/small.ser" --side 512 --frames 6
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($threads in @(1, [Math]::Min(4, [Environment]::ProcessorCount)) | Select-Object -Unique) {
+            $dir = "measurements/threads-$threads"
+            & ./build/native-win/Release/astro-bench.exe "$env:RUNNER_TEMP/small.ser" $dir --scale 3 --threads $threads --timing-only
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $m = Get-Content "$dir/timings.json" -Raw | ConvertFrom-Json
+            "* 512×512 × 6 frames, 3× | $($m.parallel_backend) | $($m.threads) threads | alignment $([math]::Round(1000*$m.align_s)) ms | reconstruction $([math]::Round(1000*$m.reconstruct_s)) ms" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          }
+      - name: Benchmark full-frame Bayer reconstruction
+        if: ${{ !inputs.small_benchmark }}
+        env:
+          FIXTURE_PYTHON: ${{ steps.fixture-python.outputs.python-path }}
+        run: |
           & $env:FIXTURE_PYTHON native/tests/full_frame_fixture.py "$env:RUNNER_TEMP/full.ser"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($scale in '2','2.5','3') {
             & ./build/native-win/Release/astro-bench.exe "$env:RUNNER_TEMP/full.ser" "measurements/$scale" --scale $scale --timing-only --measure-fits
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          Get-ChildItem measurements/*/timings.json | ForEach-Object {
+          Get-ChildItem measurements/[23]*/timings.json | ForEach-Object {
             $m = Get-Content $_ -Raw | ConvertFrom-Json
             "* $($_.Directory.Name)× | AP $($m.aps) | reconstruction $([math]::Round($m.reconstruct_s,2)) s | peak working set $([math]::Round($m.peak_rss_bytes/1MB)) MiB | FITS $([math]::Round($m.fits_bytes/1MB)) MiB in $([math]::Round($m.fits_export_s,2)) s" | Out-File $env:GITHUB_STEP_SUMMARY -Append
           }

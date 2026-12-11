@@ -108,21 +108,37 @@ Measurement limb(const cv::Mat &L, const cv::Mat &weight, double scale, QString 
     if (half < 5)
         return {};
     const int step = (std::max(w, h) + 1023) / 1024;
-    cv::Mat coarse((h + step - 1) / step, (w + step - 1) / step, CV_32F);
+    cv::Mat coarse = L;
+    if (step > 1) {
+        coarse = cv::Mat((h + step - 1) / step, (w + step - 1) / step, CV_32F);
+        cv::parallel_for_(cv::Range(0, coarse.rows), [&](const cv::Range &range) {
+            for (int row = range.start; row < range.end; ++row) {
+                const int y = row * step, rows = std::min(step, h - y);
+                auto *dest = coarse.ptr<float>(row);
+                for (int col = 0; col < coarse.cols; ++col) {
+                    const int x = col * step, cols = std::min(step, w - x);
+                    double sum = 0;
+                    for (int dy = 0; dy < rows; ++dy) {
+                        const auto *src = L.ptr<float>(y + dy) + x;
+                        for (int dx = 0; dx < cols; ++dx)
+                            sum += src[dx];
+                    }
+                    dest[col] = float(sum * (1. / (double(rows) * cols)));
+                }
+            }
+        }, 8);
+    }
     if (std::min(coarse.rows, coarse.cols) < 3)
         return {};
     Samples sample;
     sample.reserve(coarse.total());
-    for (int y = 0; y < h; y += step)
-        for (int x = 0; x < w; x += step) {
-            auto block = L(cv::Rect(x, y, std::min(step, w - x), std::min(step, h - y)));
-            const float value = step == 1 ? block.at<float>(0, 0) : float(cv::mean(block)[0]);
-            coarse.at<float>(y / step, x / step) = value;
-            sample.push_back(value);
-        }
-    double sky = percentile(sample, .1),
-           span = std::max(percentile(sample, .995) - sky,
-                           .1 * (*std::max_element(sample.begin(), sample.end()) - sky));
+    for (int y = 0; y < coarse.rows; ++y) {
+        const float *row = coarse.ptr<float>(y);
+        sample.insert(sample.end(), row, row + coarse.cols);
+    }
+    const double peak = *std::max_element(sample.begin(), sample.end());
+    const double sky = percentile(sample, .1);
+    const double span = std::max(percentile(std::move(sample), .995) - sky, .1 * (peak - sky));
     if (span <= 1e-9)
         return {};
     cv::Mat mask = coarse <= sky + .15 * span;
@@ -362,11 +378,16 @@ Measurement pointSource(const Image &image, double scale, QString &detail) {
     if (h < 2 * margin + 4 || w < 2 * margin + 4 || r < 4)
         return {};
     auto inner = tile(cv::Rect(margin, margin, w - margin * 2, h - margin * 2));
-    Samples values(inner.begin<double>(), inner.end<double>());
+    Samples values;
+    values.reserve(inner.total());
+    for (int y = 0; y < inner.rows; ++y) {
+        const double *row = inner.ptr<double>(y);
+        values.insert(values.end(), row, row + inner.cols);
+    }
     double bg = median(values);
     Samples dev(values.size());
     std::transform(values.begin(), values.end(), dev.begin(), [=](double x) { return std::abs(x - bg); });
-    double noise = 1.4826 * median(dev), peak = *std::max_element(values.begin(), values.end());
+    double noise = 1.4826 * percentile(std::move(dev), .5), peak = *std::max_element(values.begin(), values.end());
     if (peak <= bg)
         return {};
     if (noise <= 1.e-12) {
@@ -496,10 +517,11 @@ std::vector<WeightStats> weightStats(const Image &image) {
         double low;
         cv::minMaxLoc(inner, &low);
         size_t empty = 0;
-        for (int y = 0; y < inner.rows; y++) {
-            const float *row = inner.ptr<float>(y);
-            empty += std::count_if(row, row + inner.cols, [](float x) { return x <= 1.e-12f; });
-        }
+        if (low <= 1.e-12f)
+            for (int y = 0; y < inner.rows; y++) {
+                const float *row = inner.ptr<float>(y);
+                empty += std::count_if(row, row + inner.cols, [](float x) { return x <= 1.e-12f; });
+            }
         out.push_back({low, mean[0], sigma[0] / std::max(mean[0], 1.e-9), empty});
     }
     return out;

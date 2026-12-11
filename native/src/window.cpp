@@ -874,8 +874,10 @@ void AstroWindow::runAlign() {
                 QSignalBlocker block(view);
                 view->setCurrentIndex(1);
             }
-            log->appendPlainText(
-                QString("配准完成，参考帧 #%1，AP 数量 %2").arg(a->reference + 1).arg(a->aps.size()));
+            QString summary = QString("配准完成，参考帧 #%1").arg(a->reference + 1);
+            if (a->apSize > 0)
+                summary += QString("，AP 区块 %1×%1 px，共 %2 个").arg(a->apSize).arg(a->aps.size());
+            log->appendPlainText(summary);
             if (!settings().pattern.empty()) {
                 const auto &red = a->colorOffset[0], &blue = a->colorOffset[2];
                 log->appendPlainText(QString("RGB 位移（2× px）  R=(%1, %2)，B=(%3, %4)")

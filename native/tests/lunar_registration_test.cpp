@@ -1,4 +1,5 @@
 #include "lunar_registration.hpp"
+#include "math.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -93,12 +94,158 @@ void testFlatSurface() {
         }
     }
 }
+
+void testPhaseCorrelationOnOverlapSizes() {
+    // Fractional-pixel wrap shift. Expected peaks are from core.extractor._phase_corr_2d.
+    struct Case {
+        int width, height;
+        astro::Point expected;
+    };
+    for (auto c : {Case{257, 263, {3.116615685664, -1.999760420929}},
+                   Case{256, 263, {3.116614465171, -2.000411344333}},
+                   Case{257, 256, {3.116405334232, -2.000125869943}},
+                   Case{256, 256, {3.117154865065, -1.999846012968}}}) {
+        cv::Mat reference(c.height, c.width, CV_64F), moving(reference.size(), CV_64F);
+        for (int y = 0; y < c.height; ++y)
+            for (int x = 0; x < c.width; ++x)
+                reference.at<double>(y, x) = (31 * x + 43 * y + 13 * x * y + 7 * x * x) % 251;
+        for (int y = 0; y < c.height; ++y) {
+            const auto *r = reference.ptr<double>((y + 2) % c.height);
+            for (int x = 0; x < c.width; ++x)
+                moving.at<double>(y, x) =
+                    .75 * r[(x + c.width - 3) % c.width] + .25 * r[(x + c.width - 4) % c.width];
+        }
+        check(cv::norm(astro::phaseShift(reference, moving) - c.expected) < 1.e-8,
+              "phase shift differs from the original-size real FFT reference");
+    }
+}
+
+void testScanStatistics() {
+    for (const auto size : {cv::Size(1032, 1032), cv::Size(1030, 94), cv::Size(99, 83)}) {
+        for (int type : {CV_8UC1, CV_16UC1, CV_8UC3, CV_32FC1}) {
+            cv::Mat sensor(size, type);
+            cv::RNG rng(8237);
+            rng.fill(sensor, cv::RNG::UNIFORM, 0, 127);
+            sensor.row(size.height - 1).setTo(cv::Scalar::all(249));
+            sensor.col(size.width - 1).setTo(cv::Scalar::all(251));
+            for (int crop : {-2, -1, 48}) {
+                astro::Sequence seq;
+                seq.sensor = size;
+                seq.frames.emplace_back().raw = sensor;
+                astro::Settings settings;
+                settings.crop = crop;
+                astro::extract(seq, settings);
+                const auto &frame = seq.frames.front();
+                const auto region = sensor(cv::Rect(frame.origin, frame.raw.size()));
+                // Match the original scan layout: explicit crops were contiguous copies.
+                const auto plane = astro::trackingPlane(crop == -2 ? region : region.clone());
+                double peak;
+                cv::minMaxLoc(plane, nullptr, &peak);
+                const double mean = cv::mean(plane)[0];
+                check(std::abs(frame.flux - mean) < 1.e-10 && frame.peak == peak,
+                      "scan statistics must cover the exact tracking-plane crop");
+                if (frame.raw.size() == size)
+                    check(frame.raw.data == sensor.data, "whole sensor was copied during extraction");
+            }
+        }
+    }
+    cv::Mat sensor(30, 35, CV_16U);
+    cv::RNG rng(5923);
+    rng.fill(sensor, cv::RNG::UNIFORM, 20000, 65000);
+    auto roi = sensor(cv::Rect(1, 2, 32, 27));
+    for (int bin : {2, 3, 4, 5}) {
+        const auto result = astro::binMean(roi, bin, true);
+        for (int y = 0; y < result.rows; ++y)
+            for (int x = 0; x < result.cols; ++x)
+                check(std::abs(result.at<double>(y, x) -
+                               cv::mean(roi(cv::Rect(x * bin, y * bin, bin, bin)))[0]) < 1.e-10,
+                      "integer binning changed the block average");
+    }
+}
+
+void testParallelAlignment() {
+    astro::Sequence seq;
+    seq.sensor = {192, 160};
+    seq.rawMax = 65535;
+    for (int k = 0; k < 5; ++k) {
+        auto &raw = seq.frames.emplace_back().raw;
+        raw.create(seq.sensor, CV_16U);
+        for (int y = 0; y < raw.rows; ++y)
+            for (int x = 0; x < raw.cols; ++x) {
+                const double u = x + .4 * k + ((x % 2 == y % 2) ? .6 : 0.);
+                raw.at<uint16_t>(y, x) = uint16_t(10000 + 2300 * std::sin(.14 * u + .11 * y)
+                                                  + 1700 * std::cos(.08 * u - .2 * y));
+            }
+    }
+    astro::Settings settings;
+    settings.apSize = 32;
+    astro::extract(seq, settings);
+    const int initialThreads = cv::getNumThreads();
+    cv::setNumThreads(1);
+    const auto serial = astro::alignLunar(seq, settings, {});
+    cv::setNumThreads(4);
+    const auto parallel = astro::alignLunar(seq, settings, {});
+    cv::setNumThreads(initialThreads);
+    check(serial.reference == parallel.reference && serial.aps.size() == parallel.aps.size() &&
+          serial.colorOffset == parallel.colorOffset && serial.colorScale == parallel.colorScale,
+          "thread count changed CFA registration or reference");
+    for (size_t i = 0; i < serial.aps.size(); ++i) {
+        const auto &a = serial.aps[i], &b = parallel.aps[i];
+        check(a.shifts == b.shifts && a.valid == b.valid && a.scores == b.scores,
+              "thread count changed AP registration or quality");
+    }
+}
+
+void testAutomaticAPArea() {
+    astro::Sequence seq;
+    seq.sensor = {320, 256};
+    seq.rawMax = 4095;
+    astro::Settings s;
+    s.pattern.clear();
+    for (int k = 0; k < 2; ++k) {
+        cv::Mat raw(seq.sensor, CV_32F);
+        for (int y = 0; y < raw.rows; ++y)
+            for (int x = 0; x < raw.cols; ++x) {
+                const double u = x - k * .9 * std::sin(y / 42.);
+                raw.at<float>(y, x) = float(1000 + 140 * std::sin(u / 4.5 + y / 7.1)
+                                            + 110 * std::cos(u / 8.3 - y / 5.4));
+            }
+        seq.frames.emplace_back().raw = raw;
+    }
+    astro::extract(seq, s);
+    auto a = astro::alignLunar(seq, s, {});
+    check(a.apSize == 48, "well textured terrain should support a smaller automatic AP");
+    std::vector<double> errors;
+    for (const auto &ap : a.aps) {
+        if (!ap.textured || ap.center.x < 40 || ap.center.x > 280 ||
+            ap.center.y < 40 || ap.center.y > 216)
+            continue;
+        const auto measured = a.shifts[1] - a.shifts[0] + ap.shifts[1] - ap.shifts[0];
+        errors.push_back(cv::norm(measured - astro::Point(.9 * std::sin(ap.center.y / 42.), 0)));
+    }
+    check(!errors.empty() && astro::percentile(errors, .5) < .15, "automatic AP lost known local motion");
+    seq.frames.resize(1);
+    auto &raw = seq.frames.front().raw;
+    cv::Mat sky(raw.size(), CV_8U, cv::Scalar(255));
+    cv::circle(sky, {160, 128}, 64, cv::Scalar(0), -1);
+    raw.setTo(0, sky);
+    check(astro::alignLunar(seq, s, {}).apSize == 48, "sky should not dilute on-target texture");
+    for (int y = 0; y < raw.rows; ++y)
+        raw.row(y).setTo(1000 + 2 * std::cos(y * .1));
+    check(astro::alignLunar(seq, s, {}).apSize == 96, "one-direction terrain needs a larger AP");
+    s.apSize = 64;
+    check(astro::alignLunar(seq, s, {}).apSize == 64, "manual AP size changed");
+}
 } // namespace
 
 int main() {
     try {
         testLocalFitAndRejectedFrames();
         testFlatSurface();
+        testPhaseCorrelationOnOverlapSizes();
+        testScanStatistics();
+        testParallelAlignment();
+        testAutomaticAPArea();
         return 0;
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';

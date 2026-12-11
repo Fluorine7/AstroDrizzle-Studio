@@ -73,7 +73,8 @@ struct Observation {
     cv::Vec3f correction{};
 };
 
-void warp(const cv::Mat &patch, cv::Mat &destination, int pad, cv::Point2f position) {
+void warp(const cv::Mat &patch, cv::Mat &destination, int pad, cv::Point2f position,
+          const cv::Mat &signal = {}, float bias = 0) {
     const double x = std::clamp(double(position.x), -pad + .001, pad - 1.001);
     const double y = std::clamp(double(position.y), -pad + .001, pad - 1.001);
     const int ix = int(std::floor(x)), iy = int(std::floor(y));
@@ -84,8 +85,11 @@ void warp(const cv::Mat &patch, cv::Mat &destination, int pad, cv::Point2f posit
         const float *a = patch.ptr<float>(row + pad + iy) + pad + ix;
         const float *b = patch.ptr<float>(row + pad + iy + 1) + pad + ix;
         float *out = destination.ptr<float>(row);
-        for (int col = 0; col < destination.cols; ++col)
-            out[col] = tl * a[col] + tr * a[col + 1] + bl * b[col] + br * b[col + 1];
+        const float *ref = signal.empty() ? nullptr : signal.ptr<float>(row);
+        for (int col = 0; col < destination.cols; ++col) {
+            const float sample = tl * a[col] + tr * a[col + 1] + bl * b[col] + br * b[col + 1];
+            out[col] = ref ? (sample - ref[col]) - bias : sample;
+        }
     }
 }
 
@@ -100,9 +104,8 @@ void refine(const Template &model, std::vector<Observation> &batch, bool coarse)
             const auto &obs = batch[j];
             cv::Point2f shift(obs.correction[0], obs.correction[1]);
             auto row = residual.row(j).reshape(1, model.width);
-            warp(coarse ? obs.coarse : obs.patch, row, model.pad, obs.seed * seedScale + shift);
-            cv::subtract(row, model.signal, row);
-            cv::subtract(row, cv::Scalar(obs.correction[2]), row);
+            warp(coarse ? obs.coarse : obs.patch, row, model.pad, obs.seed * seedScale + shift,
+                 model.signal, obs.correction[2]);
         }
         cv::Mat updates;
         cv::gemm(residual, model.inverse, 1, cv::noArray(), 0, updates, cv::GEMM_2_T);

@@ -101,6 +101,7 @@ int main(int argc, char **argv) {
                        {"keep", "Fraction of frames", "fraction", "0.6"},
                        {"scale", "Output scale", "scale", "2"},
                        {"sigma", "Gaussian kernel width in raw pixels", "sigma", "0.5"},
+                       {"threads", "Set the processing thread limit for this benchmark", "count"},
                        {"timing-only", "Skip writing image, weights and alignment"},
                        {"measure-fits", "Measure a temporary linear FITS export on the output drive"},
                        {"no-color-correction", "Disable sensor chromatic correction"}});
@@ -109,6 +110,13 @@ int main(int argc, char **argv) {
     if (args.size() != 2)
         parser.showHelp(2);
     try {
+        if (parser.isSet("threads")) {
+            bool ok = false;
+            int threads = parser.value("threads").toInt(&ok);
+            if (!ok || threads < 1 || threads > cv::getNumberOfCPUs())
+                throw std::invalid_argument("Thread count must be between 1 and the available CPU count");
+            cv::setNumThreads(threads);
+        }
         astro::Settings s;
         s.apSize = parser.value("ap").toInt();
         s.crop = parser.value("crop").toInt();
@@ -137,7 +145,12 @@ int main(int argc, char **argv) {
         auto plan = astro::select(data, alignment, s);
         auto image = astro::project(data, alignment, plan, s);
         auto total = timer.nsecsElapsed() * 1.e-9;
-        QJsonObject timings{{"extract_s", extractTime},
+        const QString buildInfo = QString::fromStdString(cv::getBuildInformation());
+        const QString backend = buildInfo.section("Parallel framework:", 1, 1).section('\n', 0, 0).trimmed();
+        QJsonObject timings{{"threads", cv::getNumThreads()},
+                            {"parallel_backend", backend},
+                            {"ap_size", alignment.apSize},
+                            {"extract_s", extractTime},
                             {"align_s", alignTime - extractTime},
                             {"reconstruct_s", total - alignTime},
                             {"processing_s", total},

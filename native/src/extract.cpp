@@ -19,102 +19,62 @@ cv::Mat green(const cv::Mat &raw, const std::string &pattern) {
     }
     return result;
 }
-template <class Pixel, class Value> static cv::Mat binRaw(const cv::Mat &src, int factor, int depth) {
-    cv::Mat result(src.rows / factor, src.cols / factor, depth);
-    for (int y = 0; y < result.rows; ++y) {
-        auto *dest = result.ptr<Value>(y);
-        std::fill(dest, dest + result.cols, Value(0));
-        for (int j = 0; j < factor; j++) {
-            const Pixel *row = src.ptr<Pixel>(y * factor + j);
-            for (int x = 0; x < result.cols; x++) {
-                unsigned sum = 0;
-                for (int i = 0; i < factor; i++)
-                    sum += row[x * factor + i];
-                dest[x] += Value(sum);
+template <class Pixel, class Value, int FixedFactor = 0>
+static cv::Mat binRaw(const cv::Mat &src, int requested = FixedFactor) {
+    const int factor = FixedFactor ? FixedFactor : requested;
+    cv::Mat result(src.rows / factor, src.cols / factor, cv::traits::Depth<Value>::value);
+    auto rows = [&](const cv::Range &range) {
+        for (int y = range.start; y < range.end; ++y) {
+            auto *dest = result.ptr<Value>(y);
+            std::fill(dest, dest + result.cols, Value(0));
+            for (int j = 0; j < factor; ++j) {
+                const Pixel *row = src.ptr<Pixel>(y * factor + j);
+                for (int x = 0; x < result.cols; ++x) {
+                    unsigned sum = 0;
+                    for (int i = 0; i < factor; ++i)
+                        sum += row[x * factor + i];
+                    dest[x] += Value(sum);
+                }
             }
+            for (int x = 0; x < result.cols; ++x)
+                dest[x] /= Value(factor * factor);
         }
-        for (int x = 0; x < result.cols; x++)
-            dest[x] /= Value(factor * factor);
-    }
+    };
+    const cv::Range allRows(0, result.rows);
+    if (src.total() >= 1024 * 1024)
+        cv::parallel_for_(allRows, rows, 8);
+    else
+        rows(allRows);
     return result;
+}
+template <class Pixel, class Value> static cv::Mat binInteger(const cv::Mat &src, int factor) {
+    switch (factor) {
+    case 2:
+        return binRaw<Pixel, Value, 2>(src);
+    case 4:
+        return binRaw<Pixel, Value, 4>(src);
+    default:
+        return binRaw<Pixel, Value>(src, factor);
+    }
 }
 cv::Mat binMean(const cv::Mat &raw, int factor, bool highPrecision) {
     cv::Mat src = trackingPlane(raw);
-    // Integer 2x2 and 4x4 sums are exact in float32. Convert only the binned frame.
     if (src.depth() == CV_8U)
-        return highPrecision ? binRaw<uint8_t, double>(src, factor, CV_64F)
-                             : binRaw<uint8_t, float>(src, factor, CV_32F);
+        return highPrecision ? binInteger<uint8_t, double>(src, factor) : binInteger<uint8_t, float>(src, factor);
     if (src.depth() == CV_16U)
-        return highPrecision ? binRaw<uint16_t, double>(src, factor, CV_64F)
-                             : binRaw<uint16_t, float>(src, factor, CV_32F);
+        return highPrecision ? binInteger<uint16_t, double>(src, factor) : binInteger<uint16_t, float>(src, factor);
     cv::Mat cropped = src(cv::Rect(0, 0, src.cols / factor * factor, src.rows / factor * factor)),
             converted, result;
     cropped.convertTo(converted, highPrecision ? CV_64F : CV_32F);
     cv::resize(converted, result, {cropped.cols / factor, cropped.rows / factor}, 0, 0, cv::INTER_AREA);
     return result;
 }
-static cv::Mat windowedSpectrum(const cv::Mat &input, const cv::Mat &window) {
-    cv::Mat centered, spectrum;
-    input.convertTo(centered, CV_64F);
-    centered -= cv::mean(input)[0];
-    cv::multiply(centered, window, centered);
-    cv::dft(centered, spectrum, cv::DFT_COMPLEX_OUTPUT);
-    return spectrum;
-}
-PhaseReference::PhaseReference(const cv::Mat &ref) {
-    const int w = ref.cols, h = ref.rows;
-    window.create(ref.size(), CV_64F);
-    lowpass.create(ref.size(), CV_64F);
-    std::vector<double> wx(w), frequencyX(w);
-    for (int x = 0; x < w; x++) {
-        wx[x] = hann(x, w);
-        double fx = double(std::min(x, w - x)) / w;
-        frequencyX[x] = std::exp(-.5 * fx * fx / (.28 * .28));
-    }
-    for (int y = 0; y < h; y++) {
-        double wy = hann(y, h), fy = double(std::min(y, h - y)) / h;
-        double frequencyY = std::exp(-.5 * fy * fy / (.28 * .28));
-        auto *win = window.ptr<double>(y);
-        auto *lp = lowpass.ptr<double>(y);
-        for (int x = 0; x < w; x++) {
-            win[x] = wy * wx[x];
-            lp[x] = frequencyY * frequencyX[x];
-        }
-    }
-    spectrum = windowedSpectrum(ref, window);
-}
-Point PhaseReference::measure(const cv::Mat &mov) const {
-    const int w = mov.cols, h = mov.rows;
-    if (w < 8 || h < 8)
-        return {};
-    cv::Mat r, m = windowedSpectrum(mov, window);
-    cv::mulSpectrums(m, spectrum, m, 0, true);
-    for (int y = 0; y < h; y++) {
-        auto *row = m.ptr<cv::Vec2d>(y);
-        const auto *lp = lowpass.ptr<double>(y);
-        for (int x = 0; x < w; x++)
-            row[x] *= lp[x] / std::max(1e-9, std::hypot(row[x][0], row[x][1]));
-    }
-    cv::dft(m, r, cv::DFT_INVERSE | cv::DFT_SCALE | cv::DFT_REAL_OUTPUT);
-    cv::Point peak;
-    cv::minMaxLoc(r, nullptr, nullptr, nullptr, &peak);
-    auto value = [&](int x, int y) { return r.at<double>((y + h) % h, (x + w) % w); };
-    double middle = value(peak.x, peak.y);
-    auto parabola = [&](double a, double b) {
-        double denom = a - 2 * middle + b;
-        return std::abs(denom) > 1e-12 ? std::clamp(.5 * (a - b) / denom, -.5, .5) : 0.;
-    };
-    return {
-        peak.x - (peak.x > w / 2 ? w : 0) + parabola(value(peak.x - 1, peak.y), value(peak.x + 1, peak.y)),
-        peak.y - (peak.y > h / 2 ? h : 0) + parabola(value(peak.x, peak.y - 1), value(peak.x, peak.y + 1))};
-}
-Point phaseShift(const cv::Mat &ref, const cv::Mat &mov) { return PhaseReference(ref).measure(mov); }
 static double lapScore(const cv::Mat &raw, const std::string &pattern, double maxADU) {
     const int w = raw.cols, h = raw.rows;
     int bw = std::min({640, w, std::max(16, w * 7 / 10 / 2 * 2)}),
         bh = std::min({640, h, std::max(16, h * 7 / 10 / 2 * 2)});
     cv::Mat sample;
-    trackingPlane(raw)(cv::Rect((w - bw) / 4 * 2, (h - bh) / 4 * 2, bw, bh)).convertTo(sample, CV_64F);
+    trackingPlane(raw(cv::Rect((w - bw) / 4 * 2, (h - bh) / 4 * 2, bw, bh))).convertTo(sample, CV_64F);
     cv::max(sample, 0, sample);
     double flux = 0, energy = 0;
     if (pattern.empty() || raw.channels() == 3) {
@@ -183,10 +143,15 @@ void extract(Sequence &data, const Settings &s, const Progress &observer) {
              frame.centroid.x <= w - roi.width * .25 && frame.centroid.y <= h - roi.height * .25 &&
              std::abs(o.x - dx) <= roi.width / 4 && std::abs(o.y - dy) <= roi.height / 4);
         auto crop = frame.raw(cv::Rect(o, roi));
-        frame.raw = s.crop == -2 ? crop : crop.clone();
+        const bool wholeFrame = crop.size() == frame.raw.size();
+        frame.raw = s.crop == -2 || wholeFrame ? crop : crop.clone();
         frame.lap = lapScore(frame.raw, s.pattern, data.rawMax);
         auto plane = trackingPlane(frame.raw);
-        frame.flux = cv::mean(plane)[0];
+        // A 2x2 or 4x4 integer block mean is exact in binary. Reuse it only when
+        // the blocks cover every pixel of this ROI, including the right/bottom edges.
+        const bool exactBins = wholeFrame && (plane.depth() == CV_8U || plane.depth() == CV_16U) &&
+                               plane.cols % bin == 0 && plane.rows % bin == 0;
+        frame.flux = cv::mean(exactBins ? binned : plane)[0];
         cv::minMaxLoc(plane, nullptr, &frame.peak);
         report(observer, int(100 * (k + 1) / data.frames.size()), QStringLiteral("月面提取与追踪"));
     }

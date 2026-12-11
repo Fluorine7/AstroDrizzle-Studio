@@ -1,5 +1,6 @@
 #include "splat.hpp"
 #include "math.hpp"
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <type_traits>
@@ -79,15 +80,21 @@ bool separable(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat 
     const int span = x.last - x.first + 1;
     cv::Mat tmpNum = cv::Mat::zeros(values.rows, span, CV_32F);
     cv::Mat tmpDen = cv::Mat::zeros(values.rows, span, CV_32F);
+    std::vector<float> weighted(weights.empty() ? 0 : values.cols);
     for (auto &tap : x.taps)
         tap.target -= x.first;
     for (int row = 0; row < values.rows; ++row) {
         auto *val = values.ptr<float>(row);
         auto *win = weights.empty() ? nullptr : weights.ptr<float>(row);
+        if (win) {
+            for (int i = 0; i < values.cols; ++i)
+                weighted[i] = val[i] * win[i];
+            val = weighted.data();
+        }
         float *n = tmpNum.ptr<float>(row), *d = tmpDen.ptr<float>(row);
         for (auto tap : x.taps) {
             const float ap = win ? win[tap.source] : 1.f;
-            n[tap.target] += (val[tap.source] * ap) * tap.weight;
+            n[tap.target] += val[tap.source] * tap.weight;
             d[tap.target] += ap * tap.weight;
         }
     }
@@ -466,23 +473,33 @@ Image projectLunar(const Sequence &seq, const Alignment &alignment, const Sampli
         }
     }
     const float adu = float(std::max(seq.rawMax, 1e-6));
-    bool covered = false;
-    for (int c = 0; c < channels; ++c)
-        for (int y = 0; y < size.height; ++y) {
-            if (progress && y % 512 == 0)
-                report(progress, 96 + int(3. * (c + double(y) / size.height) / channels),
-                       QStringLiteral("归一化线性重建图像"));
-            float *n = out.planes[c].ptr<float>(y);
-            const float *d = out.weights[c].ptr<float>(y);
-            for (int x = 0; x < size.width; ++x) {
-                if (d[x] > 1e-12f) {
-                    n[x] = (n[x] / d[x]) / adu;
-                    covered = true;
-                } else
-                    n[x] = 0;
-            }
+    std::atomic<bool> covered{false};
+    for (int c = 0; c < channels; ++c) {
+        for (int start = 0; start < size.height; start += 512) {
+            report(progress, 96 + int(3. * (c + double(start) / size.height) / channels),
+                   QStringLiteral("归一化线性重建图像"));
+            const cv::Range rows(start, std::min(start + 512, size.height));
+            auto normalize = [&](const cv::Range &range) {
+                bool hit = false;
+                for (int y = range.start; y < range.end; ++y) {
+                    float *n = out.planes[c].ptr<float>(y);
+                    const float *d = out.weights[c].ptr<float>(y);
+                    for (int x = 0; x < size.width; ++x) {
+                        const bool valid = d[x] > 1e-12f;
+                        n[x] = valid ? (n[x] / d[x]) / adu : 0.f;
+                        hit |= valid;
+                    }
+                }
+                if (hit)
+                    covered.store(true, std::memory_order_relaxed);
+            };
+            if (size_t(rows.size()) * size.width >= 256 * 1024)
+                cv::parallel_for_(rows, normalize, 8);
+            else
+                normalize(rows);
         }
-    if (!covered)
+    }
+    if (!covered.load(std::memory_order_relaxed))
         throw std::runtime_error("月面 Drizzle 没有有效覆盖，请检查帧选择、配准和输出画幅");
     out.used = int(std::count(used.begin(), used.end(), true));
     return out;

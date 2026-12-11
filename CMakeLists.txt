@@ -19,12 +19,14 @@ endif()
 set(src native/src)
 add_library(astro_processing STATIC
     ${src}/io.cpp ${src}/avi.cpp ${src}/export.cpp
-    ${src}/extract.cpp ${src}/registration.cpp ${src}/lunar_fit.cpp ${src}/chromatic.cpp
+    ${src}/extract.cpp ${src}/phase.cpp ${src}/registration.cpp ${src}/lunar_fit.cpp ${src}/chromatic.cpp
     ${src}/compact_extract.cpp ${src}/compact_align.cpp ${src}/compact_transit.cpp
     ${src}/compact_project.cpp ${src}/compact_detail.cpp
     ${src}/sampling.cpp ${src}/projection.cpp ${src}/pipeline.cpp
     ${src}/analysis_advice.cpp ${src}/analysis_rotation.cpp ${src}/analysis_psf.cpp)
 target_include_directories(astro_processing PUBLIC ${src} ${OpenCV_INCLUDE_DIRS})
+target_include_directories(astro_processing SYSTEM PRIVATE native/third_party/pocketfft)
+target_compile_definitions(astro_processing PRIVATE POCKETFFT_CACHE_SIZE=16)
 target_link_libraries(astro_processing PUBLIC Qt6::Core Qt6::Gui ${OpenCV_LIBS})
 if(MSVC)
     target_include_directories(astro_processing PRIVATE ${FFMPEG_INCLUDE_DIRS})
@@ -58,13 +60,17 @@ endif()
 set_target_properties(AstroDrizzle PROPERTIES MACOSX_BUNDLE_GUI_IDENTIFIER org.astrodrizzle.studio
     MACOSX_BUNDLE_BUNDLE_NAME "AstroDrizzle Studio" MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION} MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION})
 include(GNUInstallDirs)
+set(pocketfft_notice native/third_party/pocketfft/LICENSE-pocketfft.txt)
 if(APPLE)
+    set_source_files_properties(${pocketfft_notice} PROPERTIES MACOSX_PACKAGE_LOCATION Resources/licenses)
+    target_sources(AstroDrizzle PRIVATE ${pocketfft_notice})
     set_source_files_properties(native/assets/AstroDrizzle.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
     target_sources(AstroDrizzle PRIVATE native/assets/AstroDrizzle.icns)
     set_target_properties(AstroDrizzle PROPERTIES MACOSX_BUNDLE_ICON_FILE AstroDrizzle.icns)
     target_link_libraries(AstroDrizzle PRIVATE "-framework AppKit")
     include(native/cmake/MacBundle.cmake)
 else()
+    install(FILES ${pocketfft_notice} DESTINATION ${CMAKE_INSTALL_BINDIR}/licenses)
     install(TARGETS AstroDrizzle BUNDLE DESTINATION . RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     if(WIN32 AND VCPKG_APPLOCAL_DEPS)
         # vcpkg stages OpenCV and FFmpeg DLLs next to the executable at build time.
