@@ -60,6 +60,49 @@ void makeLunarSer(const QString &path) {
         }
 }
 
+void checkComboLabels(AstroWindow &window) {
+    auto *sidebar = window.findChild<QScrollArea *>();
+    const int minimum = sidebar->minimumWidth(), maximum = sidebar->maximumWidth();
+    for (int width : {404, 320}) {
+        sidebar->setFixedWidth(width);
+        QApplication::processEvents();
+        for (auto *box : window.findChildren<QComboBox *>()) {
+            if (!box->isVisible())
+                continue;
+            QStyleOptionComboBox option;
+            option.initFrom(box);
+            option.frame = box->hasFrame();
+            const QRect field = box->style()->subControlRect(QStyle::CC_ComboBox, &option,
+                                                             QStyle::SC_ComboBoxEditField, box);
+            const QFontMetricsF metrics(box->font(), box);
+            if (sidebar->isAncestorOf(box)) {
+                const int right = box->mapTo(sidebar->viewport(), box->rect().topRight()).x();
+                require(right < sidebar->viewport()->width(), "Combo extends beyond the sidebar viewport");
+            }
+            for (int i = 0; i < box->count(); ++i) {
+                if (qCeil(metrics.horizontalAdvance(box->itemText(i))) > field.width())
+                    throw std::runtime_error(("Combo label clipped: " + box->itemText(i)).toStdString());
+            }
+            if (width == 320 && box->isEnabled()) {
+                box->showPopup();
+                QApplication::processEvents();
+                auto *items = box->view();
+                const int available = items->viewport()->width();
+                for (int i = 0; i < box->count(); ++i) {
+                    const auto index = box->model()->index(i, box->modelColumn());
+                    if (items->sizeHintForIndex(index).width() > available ||
+                        items->visualRect(index).right() >= available)
+                        throw std::runtime_error(("Popup row clipped: " + box->itemText(i)).toStdString());
+                }
+                box->hidePopup();
+            }
+        }
+    }
+    sidebar->setMinimumWidth(minimum);
+    sidebar->setMaximumWidth(maximum);
+    QApplication::processEvents();
+}
+
 void checkPreviewToolbar(AstroWindow &window, const QLabel *psf) {
     auto *selector = choice(window, "Arcsinh 保色");
     auto *balance = labeled<QCheckBox>(window, "中性白平衡预览");
@@ -316,6 +359,7 @@ int main(int argc, char **argv) {
         exportThroughDialog(window, dir.filePath("stack.tif"));
         QFile tiff(dir.filePath("stack.tif"));
         require(tiff.open(QIODevice::ReadOnly) && tiff.read(4) == QByteArray("II*\0", 4), "Bad TIFF");
+        checkComboLabels(window);
         checkPreviewToolbar(window, psf);
         std::puts("Qt workflow passed: source, cancel/retry, frame exclusion/restore, alignment, "
                   "reconstruction, playback, 5 previews and FITS/TIFF/PNG export.");

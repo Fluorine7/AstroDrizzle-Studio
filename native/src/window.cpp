@@ -59,8 +59,9 @@ QLabel *hint(const QString &text, QLayout *layout) {
     layout->addWidget(label);
     return label;
 }
-QComboBox *combo(const QStringList &labels) {
+QComboBox *combo(const QStringList &labels = {}) {
     auto *item = new QComboBox;
+    item->setSizeAdjustPolicy(QComboBox::AdjustToContents);
     item->addItems(labels);
     return item;
 }
@@ -72,6 +73,8 @@ QHBoxLayout *row(QVBoxLayout *parent) {
 }
 QFormLayout *form(QVBoxLayout *parent) {
     auto *layout = new QFormLayout;
+    layout->setHorizontalSpacing(0);
+    layout->setRowWrapPolicy(QFormLayout::WrapLongRows);
     layout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     parent->addLayout(layout);
     return layout;
@@ -213,12 +216,12 @@ void AstroWindow::buildControls(QWidget *pane) {
     fields->addRow("目标模式", mode);
     sensor = combo({"彩色 Bayer (OSC)", "黑白 Mono"});
     fields->addRow("相机类型", sensor);
-    pattern = new QComboBox;
+    pattern = combo();
     for (auto p : {"GBRG", "RGGB", "GRBG", "BGGR"})
         pattern->addItem(QString("%1 (PixInsight/Siril 显示序)").arg(p), p);
     fields->addRow("拜耳阵型", pattern);
     auto *crops = new QHBoxLayout;
-    crop = new QComboBox;
+    crop = combo();
     crop->addItem("原分辨率 (传感器全画幅)", -2);
     sizes(crop, {128, 192, 256, 384, 512, 768, 1024});
     crop->addItem("最大正方形 (传感器短边)", -1);
@@ -250,7 +253,7 @@ void AstroWindow::buildControls(QWidget *pane) {
     auto *apLayout = new QHBoxLayout(apRow);
     apLayout->setContentsMargins(0, 0, 0, 0);
     apLayout->addWidget(new QLabel("AP 区块"));
-    ap = new QComboBox;
+    ap = combo();
     ap->addItem("自动 (推荐)", 0);
     sizes(ap, {48, 64, 96, 128, 192, 256});
     apLayout->addWidget(ap, 1);
@@ -290,12 +293,12 @@ void AstroWindow::buildControls(QWidget *pane) {
 
     auto *stack = section("3. Drizzle 重建与导出", left);
     auto *projection = form(stack);
-    scale = new QComboBox;
+    scale = combo();
     for (double f : {1., 1.5, 2., 2.5, 3., 4.})
         scale->addItem(QString("%1 ×").arg(f, 0, 'f', 1), f);
     scale->setCurrentIndex(2);
     projection->addRow("放大倍率", scale);
-    output = new QComboBox;
+    output = combo();
     output->addItem("自动匹配 (裁切×倍率)", 0);
     sizes(output, {128, 256, 384, 512, 768, 1024, 1536, 2048});
     output->addItem("自定义像素…", -1);
@@ -322,6 +325,14 @@ void AstroWindow::buildControls(QWidget *pane) {
     detail = check("保留凌过细节", stack);
     drizzleButton = button("3. 执行 Drizzle 重建", stack, "gold");
     exportButton = button("导出结果文件…", stack);
+    // QFormLayout excludes inter-column spacing from its wrap decision. Include
+    // the gap in the label width so a field that just fits still shows its text.
+    for (auto *layout : {fields, derotForm, projection}) {
+        for (int i = 0; i < layout->rowCount(); ++i) {
+            if (auto *label = layout->itemAt(i, QFormLayout::LabelRole); label && label->widget())
+                label->widget()->setContentsMargins(0, 0, 6, 0);
+        }
+    }
     left->addStretch();
     connect(mode, &QComboBox::currentIndexChanged, this, [this] { modeChanged(); });
     for (auto *box : {sensor, pattern, crop})
