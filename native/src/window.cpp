@@ -595,6 +595,7 @@ void AstroWindow::buildViewer(QWidget *parent) {
     top->setContentsMargins(0, 0, 0, 0);
     top->setSpacing(4);
     canvas = new AstroCanvas(preview);
+    canvas->setObjectName("previewCanvas");
     top->addWidget(canvas, 1);
     auto *readout = row(top);
     readout->setContentsMargins(10, 2, 10, 2);
@@ -602,6 +603,10 @@ void AstroWindow::buildViewer(QWidget *parent) {
     zoomLabel->setProperty("role", "hint");
     zoomLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     readout->addWidget(zoomLabel, 1);
+    angleLabel = new QLabel;
+    angleLabel->setObjectName("previewRotation");
+    angleLabel->hide();
+    readout->addWidget(angleLabel);
     psf = new QLabel("BXT PSF 推荐 –");
     psf->setProperty("role", "psf");
     readout->addWidget(psf);
@@ -633,6 +638,10 @@ void AstroWindow::buildViewer(QWidget *parent) {
     filter = combo({"仅有效帧 (跳过剔除)", "全局质量 Top N%", "全部帧 (含已剔除)"});
     filter->setToolTip("全局质量按整帧排序。月面各 AP 按局部质量和采样位置独立选帧。");
     bar->addWidget(filter);
+    playbackOrder = combo({"帧号排序", "质量排序"});
+    playbackOrder->setObjectName("playbackOrder");
+    playbackOrder->setToolTip("按原始帧号或质量从高到低浏览。切换顺序保留当前帧，不影响叠加选帧。");
+    bar->addWidget(playbackOrder);
     auto *timeline = new QHBoxLayout;
     timeline->setSpacing(14);
     scrub = new WheelPassthrough<QSlider>(Qt::Horizontal);
@@ -681,6 +690,10 @@ void AstroWindow::buildViewer(QWidget *parent) {
         updateState();
         refreshFrame();
     });
+    connect(playbackOrder, &QComboBox::currentIndexChanged, this, [this] {
+        frameList->resetFrames(data, alignment, graph->qualityOrder(), playbackOrder->currentIndex() == 1);
+        rebuildPlaylist(true);
+    });
     connect(fps, &QComboBox::currentIndexChanged, this, [this] {
         if (timer->isActive()) {
             stopPlayback();
@@ -692,27 +705,29 @@ void AstroWindow::buildViewer(QWidget *parent) {
     tabs->setDocumentMode(true);
     tabs->tabBar()->setDrawBase(false);
     graph = new FrameGraph(tabs);
+    graph->setObjectName("frameGraph");
     tabs->addTab(graph, "质量与光度曲线");
-    table = new QTableWidget(0, 5);
-    table->setHorizontalHeaderLabels({"#", "文件名 / 帧号", "总通量", "锐度评分", "状态"});
+    table = new QTableView;
+    table->setObjectName("frameList");
+    frameList = new FrameListModel(table);
+    table->setModel(frameList);
     table->setAlternatingRowColors(true);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->verticalHeader()->hide();
     table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     tabs->addTab(table, "帧列表与剔除");
-    connect(table, &QTableWidget::cellClicked, this, [this](int row, int col) {
-        if (worker || !data || row < 0)
+    connect(table, &QTableView::clicked, this, [this](const QModelIndex &cell) {
+        if (worker || !data || !cell.isValid())
             return;
-        frameIndex = table->item(row, 0)->data(Qt::UserRole).toInt();
-        if (col == 4) {
+        frameIndex = frameList->frameAt(cell.row());
+        if (cell.column() == 4) {
             toggleFrame(frameIndex);
             return;
         }
         QSignalBlocker block(scrub);
-        const auto it = std::find(playlist.begin(), playlist.end(), frameIndex);
-        if (it != playlist.end())
-            scrub->setValue(int(it - playlist.begin()));
+        scrub->setValue(playlistPosition());
         setFrameView();
         updatePlaybackLabel();
         refreshFrame();
@@ -788,6 +803,7 @@ void AstroWindow::clearResult() {
 }
 void AstroWindow::resetRotation() {
     automaticRate.reset();
+    rotationWarning.clear();
     if (derot->currentIndex() == 1) {
         QSignalBlocker block(rate);
         rate->setValue(0);
@@ -1121,8 +1137,14 @@ void AstroWindow::requestAdvice(Advice action) {
             applying = true;
             if (r) {
                 automaticRate = r->usable ? r->rate : 0.;
+                rotationWarning = r->usable ? QString{} : r->reason;
                 rate->setValue(*automaticRate);
-                log->appendPlainText(r->reason);
+                log->appendPlainText(r->usable ? QString("%1，%2°/min，%3 秒内场旋 %4°")
+                                                     .arg(r->reason)
+                                                     .arg(r->rate, 0, 'f', 5)
+                                                     .arg(r->duration, 0, 'f', 2)
+                                                     .arg(r->total, 0, 'f', 4)
+                                               : r->reason);
             }
             if (k) {
                 keep->setValue(k->percent);
@@ -1205,39 +1227,17 @@ void AstroWindow::runDrizzle() {
     });
 }
 
-void AstroWindow::rebuildTable() {
-    QSignalBlocker block(table);
-    table->setUpdatesEnabled(false);
-    int n = data ? int(data->frames.size()) : 0, rows = std::min(n, 600);
-    table->setRowCount(rows);
-    for (int i = 0; i < rows; i++) {
-        int k = rows > 1 ? int(qint64(i) * (n - 1) / (rows - 1)) : 0;
-        const auto &f = data->frames[k];
-        const QStringList values{QString::number(k + 1), f.name, QString::number(f.flux, 'f', 0),
-                                 QString::number(alignment ? alignment->scores.at(k) : f.lap, 'f', 3),
-                                 f.included ? "保留" : "剔除"};
-        for (int j = 0; j < 5; j++) {
-            auto *cell = table->item(i, j);
-            if (!cell) {
-                cell = new QTableWidgetItem;
-                table->setItem(i, j, cell);
-            }
-            cell->setText(values[j]);
-            if (!j)
-                cell->setData(Qt::UserRole, k);
-        }
-    }
-    table->setUpdatesEnabled(true);
-}
 void AstroWindow::refreshSelection(bool tableChanged) {
-    graph->setData(data.get(), alignment.get());
+    if (tableChanged) {
+        graph->setData(data.get(), alignment.get());
+        frameList->resetFrames(data, alignment, graph->qualityOrder(), playbackOrder->currentIndex() == 1);
+        rotationMidpoint = graph->includedCount() ? astro::rotationMidpoint(*data) : 0;
+    }
     const QFontMetricsF metrics(keepLabel->font(), keepLabel);
     const QChar digit = widestDigit(metrics);
     const QString frames(QString::number(graph->includedCount()).size(), digit);
     keepLabel->setFixedWidth(qCeil(metrics.horizontalAdvance(keepFormat.arg(QString(3, digit), frames))));
     previewKeep(keep->value());
-    if (tableChanged)
-        rebuildTable();
     rebuildPlaylist();
     updateState();
 }
@@ -1247,16 +1247,20 @@ void AstroWindow::previewKeep(int percent) {
     keepLabel->setText(keepFormat.arg(percent).arg(selected));
     graph->setKeep(percent);
 }
-void AstroWindow::rebuildPlaylist() {
+int AstroWindow::playlistPosition() const {
+    const auto pos = std::lower_bound(playlist.begin(), playlist.end(), frameIndex, [this](int a, int b) {
+        return frameList->rowForFrame(a) < frameList->rowForFrame(b);
+    });
+    return pos == playlist.end() ? 0 : int(pos - playlist.begin());
+}
+void AstroWindow::rebuildPlaylist(bool keepCurrent) {
     playlist.clear();
-    if (data) {
-        for (int i = 0; i < int(data->frames.size()); i++)
-            if (filter->currentIndex() == 2 || data->frames[i].included)
-                playlist.push_back(i);
-        if (filter->currentIndex() == 1 && !playlist.empty()) {
-            astro::retainTopFrames(playlist, *data, alignment.get(), keep->value() / 100.);
-            std::sort(playlist.begin(), playlist.end());
-        }
+    const int limit = astro::retainedFrameCount(graph->includedCount(), keep->value() / 100.);
+    for (int row = 0; row < frameList->rowCount(); ++row) {
+        const int k = frameList->frameAt(row);
+        const int rank = graph->rankOf(k);
+        if (filter->currentIndex() == 2 || (rank >= 0 && (filter->currentIndex() != 1 || rank < limit)))
+            playlist.push_back(k);
     }
     QSignalBlocker block(scrub);
     scrub->setRange(0, std::max(0, int(playlist.size()) - 1));
@@ -1266,22 +1270,25 @@ void AstroWindow::rebuildPlaylist() {
     if (playlist.empty())
         stopPlayback();
     else {
-        auto pos = std::lower_bound(playlist.begin(), playlist.end(), frameIndex);
-        if (pos == playlist.end())
-            pos = playlist.begin();
-        frameIndex = *pos;
-        scrub->setValue(int(pos - playlist.begin()));
+        const int pos = playlistPosition();
+        if (!keepCurrent)
+            frameIndex = playlist[pos];
+        scrub->setValue(pos);
     }
     updatePlaybackLabel();
 }
 void AstroWindow::updatePlaybackLabel() {
+    graph->setCurrentFrame(data ? frameIndex : -1);
     if (!data) {
         playLabel->setText("未提取帧");
         return;
     }
-    const auto it = std::lower_bound(playlist.begin(), playlist.end(), frameIndex);
-    const auto pos = it != playlist.end() && *it == frameIndex ? QString::number(it - playlist.begin() + 1)
-                                                               : QString("-");
+    const int row = frameList->rowForFrame(frameIndex);
+    if (row != table->currentIndex().row())
+        table->setCurrentIndex(frameList->index(row, 0));
+    const int i = scrub->value();
+    const auto pos = i < int(playlist.size()) && playlist[i] == frameIndex ? QString::number(i + 1)
+                                                                         : QStringLiteral("-");
     const bool included = data->frames[frameIndex].included;
     playLabel->setText(frameCounterFormat
                            .arg(pos)
@@ -1318,11 +1325,17 @@ void AstroWindow::step(int delta) {
     if (playlist.empty() || worker)
         return;
     const int n = int(playlist.size());
-    const int index = (scrub->value() + delta + n) % n;
+    // A click on a filtered-out row previews it with the slider parked at the next playable row.
+    const int here = scrub->value();
+    if (delta > 0 && playlist[here] != frameIndex)
+        --delta;
+    const int index = (here + delta + n) % n;
     setFrameView();
-    if (index == scrub->value())
+    if (index == here) {
+        frameIndex = playlist[index];
+        updatePlaybackLabel();
         refreshFrame();
-    else
+    } else
         scrub->setValue(index);
 }
 void AstroWindow::toggleFrame(int i) {
@@ -1384,8 +1397,8 @@ void AstroWindow::keyPressEvent(QKeyEvent *event) {
         break;
     case Qt::Key_X: {
         int k = frameIndex;
-        if (table->hasFocus() && table->currentRow() >= 0)
-            k = table->item(table->currentRow(), 0)->data(Qt::UserRole).toInt();
+        if (table->hasFocus() && table->currentIndex().isValid())
+            k = frameList->frameAt(table->currentIndex().row());
         toggleFrame(k);
         break;
     }
@@ -1399,11 +1412,15 @@ void AstroWindow::refreshFrame(bool reset) {
     if (!canvas || applying)
         return;
     if (!loaded) {
+        angleLabel->hide();
         canvas->showImage({}, {}, true, false);
         return;
     }
     try {
         const int index = view->currentIndex();
+        const bool aligned = data && alignment && (index == 1 || index == 3) && alignedFrames.at(frameIndex);
+        const bool showRotation = aligned && derot->currentIndex() != 0 && graph->includedCount();
+        angleLabel->setVisible(showRotation);
         const auto wb = whiteBalance->isChecked() ? balance : std::array<double, 3>{1, 1, 1};
         std::vector<cv::Mat> linear;
         std::vector<std::pair<QRectF, bool>> boxes;
@@ -1418,8 +1435,20 @@ void AstroWindow::refreshFrame(bool reset) {
             const auto &ds = data ? *data : *loaded;
             const int k = data ? frameIndex : 0;
             const auto &f = ds.frames.at(k);
-            const bool aligned = alignment && (index == 1 || index == 3) && alignedFrames.at(k);
             const auto cfg = settings();
+            const double angle = showRotation ? cfg.correctionDegrees(f.seconds, rotationMidpoint) : 0.;
+            if (showRotation) {
+                const bool unavailable = derot->currentIndex() == 1 && !rotationWarning.isEmpty();
+                angleLabel->setToolTip(unavailable ? rotationWarning
+                                                   : QStringLiteral("相对有效帧时间中点的校正角，包含手动偏移。"));
+                if (derot->currentIndex() == 1 && !automaticRate)
+                    angleLabel->setText("场旋待测");
+                else if (unavailable)
+                    angleLabel->setText(angle == 0 ? QStringLiteral("未测得场旋")
+                                                   : QString("仅偏移 %1°").arg(angle, 0, 'f', 2));
+                else
+                    angleLabel->setText(QString("当前帧消旋 %1°").arg(angle, 0, 'f', 4));
+            }
             if (!data && cfg.mode == astro::Mode::Planet && (f.raw.rows > 320 || f.raw.cols > 320)) {
                 auto region = astro::planetPreview(f, ds.rawMax);
                 auto cropFrame = f;
@@ -1427,7 +1456,7 @@ void AstroWindow::refreshFrame(bool reset) {
                 cropFrame.origin += astro::Point(region.x, region.y);
                 linear = framePreview(cropFrame, cfg, ds.rawMax, nullptr);
             } else {
-                linear = framePreview(f, cfg, ds.rawMax, aligned ? &alignment->shifts.at(k) : nullptr);
+                linear = framePreview(f, cfg, ds.rawMax, aligned ? &alignment->shifts.at(k) : nullptr, angle);
             }
             cross = aligned && index == 1;
             if (data && alignment && apOverlay->isChecked() && (index == 1 || index == 2)) {

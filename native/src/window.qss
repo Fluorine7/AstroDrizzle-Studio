@@ -202,12 +202,14 @@ QTabBar::tab:selected {
     font-weight: 600;
 }
 
-QTableWidget {
+QTableView {
     background-color: #121418;
     alternate-background-color: #161920;
     gridline-color: #242832;
     border: none;
     color: #D5D9E2;
+    selection-background-color: #2B4C7E;
+    selection-color: #FFFFFF;
 }
 
 QHeaderView::section {

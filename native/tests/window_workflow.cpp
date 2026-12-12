@@ -284,6 +284,75 @@ void checkPlayback(AstroWindow &window) {
     slider->setValue(originalValue);
 }
 
+void checkRankedPlayback(AstroWindow &window) {
+    auto *order = window.findChild<QComboBox *>("playbackOrder");
+    auto *filter = choice(window, "仅有效帧 (跳过剔除)");
+    auto *track = window.findChild<QSlider *>("playbackSlider");
+    auto *keep = window.findChild<QSlider *>("keepSlider");
+    auto *table = window.findChild<QTableView *>("frameList");
+    auto *graph = static_cast<FrameGraph *>(window.findChild<QWidget *>("frameGraph"));
+    require(order && order->isEnabled() && order->currentIndex() == 0 && track && keep && table && graph,
+            "Missing playback controls or unexpected default order");
+    const auto ranked = graph->qualityOrder();
+    const int count = int(ranked.size());
+    require(count > 4 && track->maximum() == count - 1 && table->model()->rowCount() == count,
+            "Quality ranking lost frames");
+    const int saved = track->value();
+    auto frameAt = [&](int row) { return table->model()->index(row, 0).data(Qt::UserRole).toInt(); };
+    auto scoreAt = [&](int row) { return table->model()->index(row, 3).data().toDouble(); };
+    auto checkFrame = [&](int position, int frame, int rank) {
+        const auto index = table->currentIndex();
+        require(track->value() == position && graph->currentRank() == rank && index.isValid() &&
+                    table->selectionModel()->isSelected(index) && frameAt(index.row()) == frame,
+                "Playback position, quality marker and selected source frame disagree");
+    };
+    const int middle = count / 2;
+    track->setValue(ranked[middle]);
+    checkFrame(ranked[middle], ranked[middle], middle);
+    order->setCurrentIndex(1);
+    order->setFocus();
+    require(!sendWheel(order, 120) && order->currentIndex() == 1, "Wheel changed playback order");
+    checkFrame(middle, ranked[middle], middle);
+    for (int i = 0; i < count; ++i) {
+        require(frameAt(i) == ranked[i], "Frame list and quality order disagree");
+        if (i)
+            require(scoreAt(i - 1) >= scoreAt(i), "Quality order is not best first");
+    }
+    const auto before = graph->grab().toImage();
+    track->setSliderDown(true);
+    track->setSliderPosition(0);
+    track->setSliderDown(false);
+    checkFrame(0, ranked[0], 0);
+    const auto after = graph->grab().toImage();
+    // Ignore captions. Both the quality and time plots must visibly follow a seek.
+    for (int x : {0, before.width() / 2}) {
+        const QRect plot(x, before.height() / 2, before.width() / 2, before.height() / 2);
+        require(before.copy(plot) != after.copy(plot), "Playback did not move both graph markers");
+    }
+    auto *play = labeled<QPushButton>(window, "▶ 播放");
+    play->click();
+    until([&] { return track->value() != 0; });
+    play->click();
+    checkFrame(1, ranked[1], 1);
+    filter->setCurrentIndex(2);
+    labeled<QPushButton>(window, "剔除当前帧")->click();
+    checkFrame(1, ranked[1], -1);
+    filter->setCurrentIndex(0);
+    track->setValue(1);
+    checkFrame(1, ranked[2], 1);
+    labeled<QPushButton>(window, "恢复全部")->click();
+    checkFrame(2, ranked[2], 2);
+    filter->setCurrentIndex(1);
+    const int last = astro::retainedFrameCount(count, keep->value() / 100.) - 1;
+    require(track->maximum() == last, "Top N filter ignored in quality order");
+    track->setValue(last);
+    checkFrame(last, ranked[last], last);
+    filter->setCurrentIndex(0);
+    order->setCurrentIndex(0);
+    checkFrame(ranked[last], ranked[last], last);
+    track->setValue(saved);
+}
+
 void exportThroughDialog(AstroWindow &window, const QString &path) {
     // Run actual QFileDialog interaction inside its nested event loop.
     QTimer choose;
@@ -350,6 +419,91 @@ void checkComparisonCanvas() {
     require(sendWheel(&canvas, 120) && zoom.startsWith("缩放 120%"), "Preview wheel zoom stopped working");
 }
 
+void checkRotatingPlayback(AstroWindow &window, const QTemporaryDir &dir) {
+    // A ten-minute time lapse with two off-axis targets. Recover the actual angle
+    // between them from the rendered view, independent of the global XY shift.
+    constexpr int w = 192, h = 160, n = 24;
+    constexpr double speed = .157;
+    QFile file(dir.filePath("moon-rotation.ser"));
+    require(file.open(QIODevice::WriteOnly), "Could not write rotating fixture");
+    QByteArray header(178, 0), pixels(w * h, Qt::Uninitialized), times(n * 8, Qt::Uninitialized);
+    memcpy(header.data(), "LUCAM-RECORDER", 14);
+    for (auto [offset, value] : {std::pair{26, w}, {30, h}, {34, 8}, {38, n}})
+        qToLittleEndian<quint32>(value, header.data() + offset);
+    file.write(header);
+    for (int i = 0; i < n; ++i) {
+        const double minutes = 10. * i / (n - 1);
+        qToLittleEndian<quint64>(quint64(6.e8 * minutes), times.data() + 8 * i);
+        const double angle = speed * minutes * CV_PI / 180.;
+        const double dx = 54 * std::cos(angle) - 22 * std::sin(angle);
+        const double dy = 54 * std::sin(angle) + 22 * std::cos(angle);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const int side = x < w / 2 ? -1 : 1;
+                const double u = x - w / 2 - side * dx, v = y - h / 2 - side * dy;
+                pixels[y * w + x] = char(qRound((210 + 20 * side) * std::exp(-(u * u + v * v) / 40)));
+            }
+        file.write(pixels);
+    }
+    file.write(times);
+    file.close();
+    auto *scan = labeled<QPushButton>(window, "1. 扫描并提取帧");
+    auto *align = labeled<QPushButton>(window, "2. 亚像素配准与质量评分");
+    auto *stack = labeled<QPushButton>(window, "3. 执行 Drizzle 重建");
+    auto *view = choice(window, "单帧原始 / 验色");
+    auto *rotation = choice(window, "手动输入速率");
+    auto *track = window.findChild<QSlider *>("playbackSlider");
+    auto *canvas = window.findChild<QWidget *>("previewCanvas");
+    auto *angleLabel = window.findChild<QLabel *>("previewRotation");
+    require(track && canvas && angleLabel, "Missing registered preview controls");
+    window.openSource(file.fileName());
+    until([&] { return scan->isEnabled(); });
+    scan->click();
+    until([&] { return align->isEnabled(); });
+    align->click();
+    until([&] { return stack->isEnabled(); });
+    rotation->setCurrentIndex(1);
+    align->click();
+    until([&] { return stack->isEnabled(); });
+    labeled<QCheckBox>(window, "显示 AP 网格")->setChecked(false);
+    choice(window, "无 (不拉伸)")->setCurrentText("无 (不拉伸)");
+    auto measure = [&](int frame) {
+        track->setValue(frame);
+        labeled<QPushButton>(window, "1:1")->click();
+        QImage rendered(canvas->size(), QImage::Format_RGB32);
+        canvas->render(&rendered);
+        QPointF centers[2];
+        for (int i = 0; i < 2; ++i) {
+            const QPoint p = rendered.rect().center() + (2 * i - 1) * QPoint(54, 22);
+            double weight = 0;
+            for (int y = p.y() - 16; y <= p.y() + 16; ++y)
+                for (int x = p.x() - 16; x <= p.x() + 16; ++x) {
+                    const double v = qGreen(rendered.pixel(x, y));
+                    weight += v;
+                    centers[i] += QPointF(x, y) * v;
+                }
+            require(weight > 1000, "Missing target in rotation preview");
+            centers[i] /= weight;
+        }
+        const QPointF delta = centers[1] - centers[0];
+        return std::atan2(delta.y(), delta.x()) * 180 / CV_PI;
+    };
+    auto sweep = [&] {
+        const double first = measure(0);
+        return measure(n - 1) - first;
+    };
+    const double corrected = sweep();
+    require(angleLabel->isVisible(), "No correction readout after re-alignment");
+    view->setCurrentIndex(2);
+    const double raw = sweep();
+    std::printf("Preview rotation (degrees): raw %.5f, corrected %.5f\n", raw, corrected);
+    require(!angleLabel->isVisible() && std::abs(raw - speed * 10) < .03 && std::abs(corrected) < .06,
+            "Auto derotation failed in playback or changed the raw preview");
+    rotation->setCurrentIndex(0);
+    view->setCurrentIndex(1);
+    require(std::abs(sweep() - raw) < .03, "Disabled derotation still applied a correction");
+}
+
 void checkLunarSettings(AstroWindow &window, const QTemporaryDir &dir) {
     // Identical frames make the selected set the same for every AP. The union in
     // NFRAMES can then be compared with the global playback count.
@@ -375,6 +529,7 @@ void checkLunarSettings(AstroWindow &window, const QTemporaryDir &dir) {
     align->click();
     until([&] { return stack->isEnabled(); });
     require(rate->value() == 0, "An undersized sequence reused a stale rotation estimate");
+    require(labeled<QLabel>(window, "未测得场旋")->isVisible(), "Missing rotation estimation warning");
     rotation->setCurrentText("经纬仪公式计算 (纬度/高度/方位)");
     auto setAngle = [&](const QString &caption, double value) {
         auto *spin = qobject_cast<QDoubleSpinBox *>(labeled<QLabel>(window, caption)->buddy());
@@ -520,6 +675,10 @@ int main(int argc, char **argv) {
         // A linear ramp has an analytic fractional-pixel translation.
         require(std::abs(plane.at<float>(1, 1) - 3.037) < 2e-6 && plane.at<float>(7, 7) == 0,
                 "Aligned preview lost subpixel shift or boundary masking");
+        sample.origin = {42, 80};
+        const auto center = shifted + sample.origin;
+        plane = framePreview(sample, displaySettings, 1., &center, 90.).at(0);
+        require(std::abs(plane.at<float>(4, 5) - 10.037) < 2e-6, "Wrong preview rotation center or sign");
         // Expose known untagged raw AVI Bayer geometry used in the real-data benchmark.
         auto *mode = choice(window, "月面 / 太阳表面 (多点地貌对齐 AP)");
         mode->setCurrentIndex(1);
@@ -538,8 +697,8 @@ int main(int argc, char **argv) {
         require(!align->isEnabled(), "Cancelled extraction published a dataset");
         extract->click();
         until([&] { return align->isEnabled(); });
-        auto *table = window.findChild<QTableWidget *>();
-        require(table && table->rowCount() > 4, "Missing frame rows");
+        auto *table = window.findChild<QTableView *>("frameList");
+        require(table && table->model() && table->model()->rowCount() > 4, "Missing frame rows");
         require(counter->minimumWidth() == reservedWidth && counter->maximumWidth() == reservedWidth &&
                     QFontMetricsF(counter->font(), counter).horizontalAdvance(counter->text()) <= reservedWidth,
                 "Playback counter width was not reserved before extraction");
@@ -554,6 +713,8 @@ int main(int argc, char **argv) {
         until([&] { return stack->isEnabled(); });
         auto *view = choice(window, "单帧原始 / 验色");
         require(view->currentIndex() == 1, "Aligned view not selected");
+        if (argc != 2)
+            checkRankedPlayback(window);
         auto *keep = window.findChild<QSlider *>("keepSlider");
         require(keep, "Missing keep slider");
         auto *retain = keep->parentWidget();
@@ -604,8 +765,10 @@ int main(int argc, char **argv) {
         require(tiff.open(QIODevice::ReadOnly) && tiff.read(4) == QByteArray("II*\0", 4), "Bad TIFF");
         checkComboLabels(window);
         checkPreviewToolbar(window, psf);
-        if (argc != 2)
+        if (argc != 2) {
+            checkRotatingPlayback(window, dir);
             checkLunarSettings(window, dir);
+        }
         checkExpandedSidebar(window, stack, save);
         std::puts("Qt workflow passed: source, cancel/retry, frame exclusion/restore, alignment, "
                   "reconstruction, playback, 5 previews and FITS/TIFF/PNG export.");

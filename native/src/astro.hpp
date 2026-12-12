@@ -25,6 +25,10 @@ struct Settings {
     bool normalize = true, qualityWeights = false, correctColor = true;
     bool preserveDetail = false, smoothChroma = false;
     double rotationRate = 0, epochOffset = 0;
+    // Forward correction in top-down image coordinates. Rate is in degrees per minute.
+    double correctionDegrees(double seconds, double midpoint) const {
+        return epochOffset - (rotationRate / 60.) * (seconds - midpoint);
+    }
     cv::Size outputSize;
     // Workers can poll this thread-safe flag without invoking the UI progress callback.
     std::function<bool()> cancelled;
@@ -97,6 +101,7 @@ inline void report(const Progress &observer, int percent, const QString &message
         observer(percent, message);
 }
 Sequence load(const QString &source, const Progress &progress = {});
+double rotationMidpoint(const Sequence &);
 cv::Size automaticOutputSize(cv::Size crop, double scale);
 int retainedFrameCount(int available, double fraction);
 void retainTopFrames(std::vector<int> &indices, const Sequence &, const Alignment *, double fraction);

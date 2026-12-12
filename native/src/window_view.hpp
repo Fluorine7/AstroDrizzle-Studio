@@ -1,5 +1,6 @@
 #pragma once
 #include "image_io.hpp"
+#include <QAbstractTableModel>
 #include <QImage>
 #include <QMouseEvent>
 #include <QWidget>
@@ -12,7 +13,7 @@ QImage stretchPreview(const std::vector<cv::Mat> &planes, int stretch,
 QImage weightPreview(const std::vector<cv::Mat> &weights);
 std::array<double, 3> previewBalance(const astro::Image &);
 std::vector<cv::Mat> framePreview(const astro::Frame &, const astro::Settings &, double rawMax,
-                                  const astro::Point *alignment);
+                                  const astro::Point *alignment, double correctionDegrees = 0);
 class AstroCanvas : public QWidget {
   public:
     explicit AstroCanvas(QWidget *);
@@ -55,6 +56,10 @@ class FrameGraph : public QWidget {
   public:
     explicit FrameGraph(QWidget *parent) : QWidget(parent) { setMinimumHeight(96); }
     void setData(const astro::Sequence *, const astro::Alignment *);
+    void setCurrentFrame(int frame);
+    const std::vector<int> &qualityOrder() const { return order; }
+    int rankOf(int frame) const { return rank.at(frame); }
+    int currentRank() const { return current < 0 ? -1 : rankOf(current); }
     int includedCount() const { return int(sorted.size()); }
     void setKeep(int percent);
 
@@ -63,5 +68,27 @@ class FrameGraph : public QWidget {
 
   private:
     std::vector<double> quality, light, sorted;
-    int keep = 50;
+    std::vector<int> order, rank;
+    int current = -1, keep = 50;
+    QImage curves;
+    QRectF cachedPlot;
+};
+
+// Rows can include excluded frames. Keep original frame IDs independent of the playlist.
+class FrameListModel final : public QAbstractTableModel {
+  public:
+    using QAbstractTableModel::QAbstractTableModel;
+    void resetFrames(std::shared_ptr<const astro::Sequence>, std::shared_ptr<const astro::Alignment>,
+                     const std::vector<int> &qualityOrder, bool byQuality);
+    int rowCount(const QModelIndex &parent = {}) const override;
+    int columnCount(const QModelIndex &parent = {}) const override { return parent.isValid() ? 0 : 5; }
+    QVariant data(const QModelIndex &, int role) const override;
+    QVariant headerData(int, Qt::Orientation, int role) const override;
+    int frameAt(int row) const { return order.empty() ? row : order.at(row); }
+    int rowForFrame(int frame) const { return rows.empty() ? frame : rows.at(frame); }
+
+  private:
+    std::shared_ptr<const astro::Sequence> frames;
+    std::shared_ptr<const astro::Alignment> alignment;
+    std::vector<int> order, rows;
 };

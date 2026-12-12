@@ -111,19 +111,10 @@ Sampling selectLunar(const Sequence &seq, const Alignment &alignment, const Sett
                 offsets[k] = alignment.colorOffset[c] +
                              (seq.frames[k].origin - sensorCenter) * (result.colorScale[c] - 1);
     }
-    double lo = std::numeric_limits<double>::infinity(), hi = -lo;
-    for (const auto &frame : seq.frames)
-        if (frame.included) {
-            lo = std::min(lo, frame.seconds);
-            hi = std::max(hi, frame.seconds);
-        }
-    if (!std::isfinite(lo))
-        throw std::invalid_argument("没有有效帧");
-    const double mid = (lo + hi) * .5;
+    const double mid = rotationMidpoint(seq);
     bool rotated = false;
     for (const auto &frame : seq.frames) {
-        result.angles.push_back(settings.epochOffset -
-                                (settings.rotationRate / 60.) * (frame.seconds - mid));
+        result.angles.push_back(settings.correctionDegrees(frame.seconds, mid));
         rotated |= frame.included && std::abs(result.angles.back()) > 1e-4;
     }
     if (!rotated)

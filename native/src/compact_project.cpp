@@ -18,13 +18,9 @@ Image projectCompact(const Sequence &data, const Alignment &ar, const Settings &
     if (out.empty())
         throw std::invalid_argument("输出画幅无效");
     std::vector<int> selected;
-    double earliest = std::numeric_limits<double>::infinity(), latest = -earliest;
     for (int i = 0; i < int(n); i++)
-        if (data.frames[i].included) {
+        if (data.frames[i].included)
             selected.push_back(i);
-            earliest = std::min(earliest, data.frames[i].seconds);
-            latest = std::max(latest, data.frames[i].seconds);
-        }
     if (selected.empty())
         throw std::invalid_argument("没有可用帧");
     retainTopFrames(selected, data, &ar, s.keep);
@@ -58,10 +54,8 @@ Image projectCompact(const Sequence &data, const Alignment &ar, const Settings &
             denom[i] = cv::Mat::zeros(detailROI.size(), CV_32F);
         }
     }
-    double middle = .5 * (earliest + latest);
-    auto angle = [&](int k) {
-        return s.epochOffset - s.rotationRate / 60 * (data.frames[k].seconds - middle);
-    };
+    const double middle = rotationMidpoint(data);
+    auto angle = [&](int k) { return s.correctionDegrees(data.frames[k].seconds, middle); };
     bool rotated =
         std::any_of(selected.begin(), selected.end(), [&](int k) { return std::abs(angle(k)) > 1.e-4; });
     const int stride = bayer ? 2 : 1;

@@ -8,6 +8,18 @@
 #include <stdexcept>
 
 namespace astro {
+double rotationMidpoint(const Sequence &seq) {
+    double first = std::numeric_limits<double>::infinity(), last = -first;
+    for (const auto &frame : seq.frames)
+        if (frame.included) {
+            first = std::min(first, frame.seconds);
+            last = std::max(last, frame.seconds);
+        }
+    if (!std::isfinite(first) || !std::isfinite(last))
+        throw std::invalid_argument("没有有效帧时间");
+    return .5 * (first + last);
+}
+
 cv::Size automaticOutputSize(cv::Size crop, double scale) {
     auto side = [scale](int input) {
         const double n = std::nearbyint(scale * input);

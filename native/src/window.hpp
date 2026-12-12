@@ -16,7 +16,7 @@ class QProgressBar;
 class QPushButton;
 class QSlider;
 class QSpinBox;
-class QTableWidget;
+class QTableView;
 class QThread;
 class QTimer;
 
@@ -58,8 +58,8 @@ class AstroWindow final : public QMainWindow {
     void setFrameView();
     void refreshSelection(bool table = true);
     void previewKeep(int percent);
-    void rebuildTable();
-    void rebuildPlaylist();
+    void rebuildPlaylist(bool keepCurrent = false);
+    int playlistPosition() const;
     void updatePlaybackLabel();
     void step(int);
     void togglePlayback();
@@ -68,7 +68,7 @@ class AstroWindow final : public QMainWindow {
     void restoreAll();
     QWidget *controls{}, *apRow{}, *angleBox{}, *formulaBox{}, *playBar{};
     QComboBox *mode{}, *sensor{}, *pattern{}, *crop{}, *ap{}, *derot{}, *scale{}, *output{}, *kernel{},
-        *view{}, *stretch{}, *fps{}, *filter{};
+        *view{}, *stretch{}, *fps{}, *filter{}, *playbackOrder{};
     QSpinBox *cropCustom{}, *outCustom{};
     QDoubleSpinBox *rate{}, *epoch{}, *latitude{}, *altitude{}, *azimuth{}, *param{};
     QCheckBox *apOverlay{}, *normalize{}, *weighted{}, *rgb{}, *detail{}, *chroma{}, *whiteBalance{},
@@ -76,16 +76,17 @@ class AstroWindow final : public QMainWindow {
     QPushButton *extractButton{}, *alignButton{}, *drizzleButton{}, *exportButton{}, *restoreButton{},
         *keepButton{}, *kernelButton{}, *rotationButton{}, *play{}, *prev{}, *next{}, *toggle{}, *cancel{};
     QLabel *sourceLabel{}, *keepLabel{}, *status{}, *psf{}, *playLabel{}, *zoomLabel{}, *keepHint{},
-        *kernelHint{}, *paramLabel{};
+        *kernelHint{}, *paramLabel{}, *angleLabel{};
     QSlider *keep{}, *scrub{};
     QProgressBar *progress{};
-    QTableWidget *table{};
+    QTableView *table{};
+    FrameListModel *frameList{};
     QPlainTextEdit *log{};
     QTimer *timer{}, *adviceTimer{};
     AstroCanvas *canvas{};
     FrameGraph *graph{};
 
-    QString path, lastVideo, lastFits, lastExport;
+    QString path, lastVideo, lastFits, lastExport, rotationWarning;
     std::shared_ptr<astro::Sequence> loaded, data;
     std::shared_ptr<astro::Alignment> alignment;
     std::shared_ptr<astro::Image> image;
@@ -94,7 +95,7 @@ class AstroWindow final : public QMainWindow {
     std::vector<bool> alignedFrames;
     std::array<double, 3> balance{1, 1, 1};
     std::optional<double> automaticRate;
-    double manualRate = 0, formulaRate = 0;
+    double manualRate = 0, formulaRate = 0, rotationMidpoint = 0;
     bool kernelPending = false;
     int frameIndex = 0;
     std::atomic_bool stop{false};

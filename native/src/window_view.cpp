@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <opencv2/imgproc.hpp>
+#include <stdexcept>
 
 namespace {
 template <class T> double quantile(std::vector<T> &samples, double q) {
@@ -75,7 +76,7 @@ std::array<double, 3> previewBalance(const astro::Image &image) {
 }
 
 std::vector<cv::Mat> framePreview(const astro::Frame &f, const astro::Settings &s, double rawMax,
-                                  const astro::Point *alignment) {
+                                  const astro::Point *alignment, double correctionDegrees) {
     std::vector<cv::Mat> planes;
     if (f.raw.empty())
         return planes;
@@ -115,30 +116,35 @@ std::vector<cv::Mat> framePreview(const astro::Frame &f, const astro::Settings &
         }
     }
     if (alignment) {
-        const astro::Point delta = f.origin + astro::Point(source.cols * .5, source.rows * .5) - *alignment;
-        // Use the same fractional displacement as scientific registration. OpenCV's
-        // standard affine resampler quantizes the displayed shift to 1/32 pixel.
+        if (!std::isfinite(correctionDegrees))
+            throw std::invalid_argument("当前帧的消旋角度无效");
+        const astro::Point center = *alignment - f.origin;
+        const double radians = correctionDegrees * (CV_PI / 180.);
+        const double co = std::cos(radians), si = std::sin(radians);
+        // Invert the forward projection about the registered center in a single
+        // interpolation. Standard warpAffine rounds the sampling phase to 1/32 px.
         for (auto &p : planes) {
             if (!f.mask.empty())
                 p.setTo(0, f.mask == 0);
             cv::Mat shifted = cv::Mat::zeros(p.size(), CV_32F);
-            for (int y = 0; y < p.rows; y++) {
-                float sy = float(y) - float(delta.y);
-                if (sy < 0 || sy >= p.rows - 1)
-                    continue;
-                int iy = int(std::floor(sy));
-                double wy = sy - iy;
-                auto top = p.ptr<float>(iy), bottom = p.ptr<float>(iy + 1), dest = shifted.ptr<float>(y);
-                for (int x = 0; x < p.cols; x++) {
-                    float sx = float(x) - float(delta.x);
-                    if (sx < 0 || sx >= p.cols - 1)
-                        continue;
-                    int ix = int(std::floor(sx));
-                    double wx = sx - ix;
-                    dest[x] = float((1 - wy) * (1 - wx) * top[ix] + (1 - wy) * wx * top[ix + 1] +
-                                    wy * (1 - wx) * bottom[ix] + wy * wx * bottom[ix + 1]);
+            cv::parallel_for_(cv::Range(0, p.rows), [&](const cv::Range &range) {
+                for (int y = range.start; y < range.end; ++y) {
+                    const double dy = y - p.rows * .5;
+                    const double x0 = center.x + si * dy - co * (p.cols * .5);
+                    const double y0 = center.y + co * dy + si * (p.cols * .5);
+                    auto *dest = shifted.ptr<float>(y);
+                    for (int x = 0; x < p.cols; x++) {
+                        const double sx = x0 + co * x, sy = y0 - si * x;
+                        if (sx < 0 || sx >= p.cols - 1 || sy < 0 || sy >= p.rows - 1)
+                            continue;
+                        const int ix = int(sx), iy = int(sy);
+                        const double wx = sx - ix, wy = sy - iy;
+                        const auto *a = p.ptr<float>(iy) + ix, *b = p.ptr<float>(iy + 1) + ix;
+                        dest[x] = float((1 - wy) * ((1 - wx) * a[0] + wx * a[1]) +
+                                        wy * ((1 - wx) * b[0] + wx * b[1]));
+                    }
                 }
-            }
+            }, std::max(1., double(p.total()) / 65536.));
             p = std::move(shifted);
         }
     }
@@ -314,20 +320,89 @@ void AstroCanvas::updateInfo(std::optional<QPointF> cursor) {
     info(text + "  |  滚轮缩放，拖拽平移，双击适应窗口");
 }
 
+void FrameListModel::resetFrames(std::shared_ptr<const astro::Sequence> seq,
+                                 std::shared_ptr<const astro::Alignment> ar,
+                                 const std::vector<int> &qualityOrder, bool byQuality) {
+    beginResetModel();
+    frames = std::move(seq);
+    alignment = std::move(ar);
+    order.clear();
+    rows.clear();
+    if (byQuality) {
+        order = qualityOrder;
+        rows.resize(order.size());
+        for (int row = 0; row < int(order.size()); ++row)
+            rows[order[row]] = row;
+    }
+    endResetModel();
+}
+int FrameListModel::rowCount(const QModelIndex &parent) const {
+    return parent.isValid() || !frames ? 0 : int(frames->frames.size());
+}
+QVariant FrameListModel::headerData(int section, Qt::Orientation orientation, int role) const {
+    if (orientation == Qt::Horizontal && role == Qt::DisplayRole && section >= 0 && section < columnCount()) {
+        static const QStringList headers{"帧号", "文件名 / 帧号", "总通量", "锐度评分", "状态"};
+        return headers[section];
+    }
+    return QAbstractTableModel::headerData(section, orientation, role);
+}
+QVariant FrameListModel::data(const QModelIndex &index, int role) const {
+    if (!index.isValid() || index.row() >= rowCount())
+        return {};
+    const int k = frameAt(index.row());
+    if (role == Qt::UserRole)
+        return k;
+    if (role != Qt::DisplayRole)
+        return {};
+    const auto &frame = frames->frames[k];
+    switch (index.column()) {
+    case 0: return k + 1;
+    case 1: return frame.name;
+    case 2: return QString::number(frame.flux, 'f', 0);
+    case 3: return QString::number(alignment ? alignment->scores.at(k) : frame.lap, 'f', 3);
+    case 4: return frame.included ? QStringLiteral("保留") : QStringLiteral("剔除");
+    default: return {};
+    }
+}
+
 void FrameGraph::setData(const astro::Sequence *ds, const astro::Alignment *ar) {
     quality.clear();
     light.clear();
     sorted.clear();
-    if (ds)
-        for (size_t i = 0; i < ds->frames.size(); i++) {
-            auto q = ar ? ar->scores.at(i) : ds->frames[i].lap;
-            quality.push_back(q);
-            light.push_back(ds->frames[i].flux);
-            if (ds->frames[i].included)
-                sorted.push_back(q);
+    order.clear();
+    rank.assign(ds ? ds->frames.size() : 0, -1);
+    curves = {};
+    if (current >= int(rank.size()))
+        current = -1;
+    for (int i = 0; i < int(rank.size()); ++i) {
+        quality.push_back(ar ? ar->scores.at(i) : ds->frames[i].lap);
+        light.push_back(ds->frames[i].flux);
+        order.push_back(i);
+    }
+    // retainTopFrames takes the tail of a stable ascending sort, so later frames win ties.
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return quality[a] < quality[b]; });
+    std::reverse(order.begin(), order.end());
+    for (int i : order)
+        if (ds->frames[i].included) {
+            rank[i] = includedCount();
+            sorted.push_back(quality[i]);
         }
-    std::sort(sorted.rbegin(), sorted.rend());
+    for (auto *series : {&quality, &light, &sorted}) {
+        if (series->empty())
+            continue;
+        const auto [lo, hi] = std::minmax_element(series->begin(), series->end());
+        const double base = *lo, range = std::max(1e-12, *hi - base);
+        for (double &v : *series)
+            v = (v - base) / range;
+    }
     update();
+}
+void FrameGraph::setCurrentFrame(int frame) {
+    const int next = frame >= 0 && frame < int(rank.size()) ? frame : -1;
+    if (current != next) {
+        current = next;
+        update();
+    }
 }
 void FrameGraph::setKeep(int percent) {
     if (keep != percent) {
@@ -343,33 +418,15 @@ void FrameGraph::paintEvent(QPaintEvent *) {
         p.drawText(rect(), Qt::AlignCenter, "提取帧后显示质量与光度曲线");
         return;
     }
-    auto curve = [&](const QRectF &region, const std::vector<double> &samples, const QColor &color) {
-        if (samples.empty())
-            return;
-        const auto [lo, hi] = std::minmax_element(samples.begin(), samples.end());
-        QPainterPath path;
-        for (size_t i = 0; i < samples.size(); i++) {
-            QPointF pos(region.left() + region.width() * i / std::max<size_t>(1, samples.size() - 1),
-                        region.bottom() -
-                            region.height() * (samples[i] - *lo) / std::max(1e-12, *hi - *lo));
-            if (i == 0)
-                path.moveTo(pos);
-            else
-                path.lineTo(pos);
-        }
-        p.setPen(QPen(color, 1.4));
-        p.drawPath(path);
-    };
     const QColor gold("#D0B68C"), blue("#51AADE"), text("#ABB4C4");
     const auto bounds = QRectF(rect()).adjusted(12, 8, -12, -10);
     const int line = p.fontMetrics().height();
     const double half = (bounds.width() - 28) * .5;
     const QRectF leftHeader(bounds.topLeft(), QSizeF(half, line));
     const QRectF rightHeader = leftHeader.translated(half + 28, 0);
-    p.drawText(leftHeader, Qt::AlignLeft | Qt::AlignVCenter, "质量排序");
-    p.drawText(rightHeader, Qt::AlignLeft | Qt::AlignVCenter, "时间轴");
+    const QString retained = QString("保留 %1%").arg(keep);
     p.setPen(QColor("#70C6AC"));
-    p.drawText(leftHeader, Qt::AlignRight | Qt::AlignVCenter, QString("保留 %1%").arg(keep));
+    p.drawText(leftHeader, Qt::AlignRight | Qt::AlignVCenter, retained);
     double x = rightHeader.right();
     auto legend = [&](const QString &name, const QColor &color) {
         const double width = p.fontMetrics().horizontalAdvance(name);
@@ -382,6 +439,28 @@ void FrameGraph::paintEvent(QPaintEvent *) {
     };
     legend("光度", blue);
     legend("锐度", gold);
+    auto heading = [&](QRectF area, double limit, const QString &title, const QString &position) {
+        area.setRight(limit - 8);
+        if (area.width() <= 0)
+            return;
+        const int titleWidth = p.fontMetrics().horizontalAdvance(title) + 12;
+        if (position.isEmpty() || area.width() >= titleWidth + p.fontMetrics().horizontalAdvance(position)) {
+            p.setPen(text);
+            p.drawText(area, Qt::AlignLeft | Qt::AlignVCenter, title);
+            area.setLeft(area.left() + titleWidth);
+        }
+        if (!position.isEmpty() && area.width() > 0) {
+            p.setPen(Qt::white);
+            p.drawText(area, Qt::AlignLeft | Qt::AlignVCenter,
+                       p.fontMetrics().elidedText(position, Qt::ElideRight, int(area.width())));
+        }
+    };
+    const int r = currentRank();
+    QString place;
+    if (current >= 0)
+        place = r >= 0 ? QString("第 %1/%2 名").arg(r + 1).arg(includedCount()) : QString("已剔除");
+    heading(leftHeader, leftHeader.right() - p.fontMetrics().horizontalAdvance(retained), "质量排序", place);
+    heading(rightHeader, x, "时间轴", current >= 0 ? QString("帧 #%1").arg(current + 1) : QString());
     const QRectF left(bounds.left(), leftHeader.bottom() + 8, half, bounds.height() - line - 8);
     const QRectF right = left.translated(half + 28, 0);
     for (const auto &area : {left, right}) {
@@ -392,9 +471,51 @@ void FrameGraph::paintEvent(QPaintEvent *) {
             p.drawLine(QPointF(area.left(), y), QPointF(area.right(), y));
         }
     }
-    p.fillRect(QRectF(left.left(), left.top(), left.width() * keep / 100., left.height()),
-               QColor(18, 102, 84, 80));
-    curve(left, sorted, gold);
-    curve(right, light, blue);
-    curve(right, quality, gold);
+    const int selected = astro::retainedFrameCount(includedCount(), keep / 100.);
+    if (selected > 0) {
+        // Place the cutoff between adjacent samples, even for very short sequences.
+        const double fraction = selected == includedCount() ? 1. : (selected - .5) / (includedCount() - 1);
+        p.fillRect(QRectF(left.left(), left.top(), left.width() * fraction, left.height()),
+                   QColor(18, 102, 84, 80));
+    }
+    auto point = [](const QRectF &area, const std::vector<double> &samples, int i) {
+        const double u = samples.size() == 1 ? .5 : double(i) / (samples.size() - 1);
+        return QPointF(area.left() + area.width() * u, area.bottom() - area.height() * samples[i]);
+    };
+    // Playback only moves the markers. Rasterize the three full traces once per layout/data change.
+    if (curves.isNull() || cachedPlot != left || curves.devicePixelRatio() != devicePixelRatioF()) {
+        cachedPlot = left;
+        curves = QImage(size() * devicePixelRatioF(), QImage::Format_ARGB32_Premultiplied);
+        curves.setDevicePixelRatio(devicePixelRatioF());
+        curves.fill(Qt::transparent);
+        QPainter traces(&curves);
+        traces.setRenderHint(QPainter::Antialiasing);
+        auto curve = [&](const QRectF &area, const std::vector<double> &samples, const QColor &color) {
+            if (samples.empty())
+                return;
+            traces.setPen(QPen(color, 1.4));
+            QPainterPath path(point(area, samples, 0));
+            for (int i = 1; i < int(samples.size()); ++i)
+                path.lineTo(point(area, samples, i));
+            traces.drawPath(path);
+        };
+        curve(left, sorted, gold);
+        curve(right, light, blue);
+        curve(right, quality, gold);
+    }
+    p.drawImage(QPointF(), curves);
+    auto mark = [&](const QRectF &area, QPointF pos) {
+        p.setPen(QPen(QColor(240, 247, 255, 180), 1));
+        p.drawLine(QPointF(pos.x(), area.top()), QPointF(pos.x(), area.bottom()));
+        p.setPen(QPen(QColor("#12151B"), 1.4));
+        p.setBrush(Qt::white);
+        p.drawEllipse(pos, 4, 4);
+    };
+    if (r >= 0)
+        mark(left, point(left, sorted, r));
+    if (current >= 0) {
+        mark(right, point(right, quality, current));
+        p.setBrush(blue);
+        p.drawEllipse(point(right, light, current), 3, 3);
+    }
 }
