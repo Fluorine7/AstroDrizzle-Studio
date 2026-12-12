@@ -1139,7 +1139,9 @@ void AstroWindow::rebuildPlaylist() {
     }
     QSignalBlocker block(scrub);
     scrub->setRange(0, std::max(0, int(playlist.size()) - 1));
-    playLabel->setFixedWidth(frameCounterWidth(*playLabel, data ? data->frames.size() : 0));
+    // Reserve the recording's full digit count at import. Changing the width
+    // as extraction finishes can wrap the toolbar during the first play tick.
+    playLabel->setFixedWidth(frameCounterWidth(*playLabel, loaded ? loaded->frames.size() : 0));
     if (playlist.empty())
         stopPlayback();
     else {

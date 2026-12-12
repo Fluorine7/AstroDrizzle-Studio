@@ -430,6 +430,8 @@ int main(int argc, char **argv) {
         }
         labeled<QCheckBox>(window, "配准后自动推荐保留比例")->setChecked(false);
         labeled<QCheckBox>(window, "配准/调参后自动推荐核参数")->setChecked(false);
+        auto *counter = labeled<QLabel>(window, "未提取帧");
+        const int reservedWidth = counter->minimumWidth();
         extract->click();
         require(cancel->isEnabled() && !align->isEnabled(), "Busy-state and cancellation unavailable");
         cancel->click();
@@ -439,6 +441,9 @@ int main(int argc, char **argv) {
         until([&] { return align->isEnabled(); });
         auto *table = window.findChild<QTableWidget *>();
         require(table && table->rowCount() > 4, "Missing frame rows");
+        require(counter->minimumWidth() == reservedWidth && counter->maximumWidth() == reservedWidth &&
+                    QFontMetricsF(counter->font(), counter).horizontalAdvance(counter->text()) <= reservedWidth,
+                "Playback counter width was not reserved before extraction");
         checkPlayback(window);
         labeled<QPushButton>(window, "剔除当前帧")->click();
         align->click();
