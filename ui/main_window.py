@@ -8,7 +8,7 @@ import warnings
 from typing import Optional, Tuple
 
 import numpy as np
-from PyQt6.QtCore import QStandardPaths, Qt, QTimer
+from PyQt6.QtCore import QEvent, QStandardPaths, Qt, QTimer
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
@@ -81,6 +81,7 @@ from .worker import PipelineWorker
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 LunarKernelCache = dict[tuple[str, tuple[int, int]], KernelRecommendation]
+_VALUE_CONTROLS = (QAbstractSpinBox, QComboBox, QSlider)
 
 
 class MainWindow(QMainWindow):
@@ -121,6 +122,8 @@ class MainWindow(QMainWindow):
         self._lunar_kernel_timer.timeout.connect(self._refresh_lunar_kernel)
 
         self._build_ui()
+        for control in self.findChildren(_VALUE_CONTROLS):
+            control.installEventFilter(self)
         for signal in (
             self.cb_cam_mode.currentIndexChanged, self.cb_bayer.currentIndexChanged,
             self.cb_derot_mode.currentIndexChanged, self.sp_derot_rate.valueChanged,
@@ -691,6 +694,13 @@ class MainWindow(QMainWindow):
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         form.setHorizontalSpacing(8)
         form.setVerticalSpacing(5)
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Type.Wheel and isinstance(obj, _VALUE_CONTROLS):
+            # Let Qt propagate scrolling to the enclosing viewport even with keyboard focus.
+            event.ignore()
+            return True
+        return super().eventFilter(obj, event)
 
     def keyPressEvent(self, event) -> None:
         fw = QApplication.focusWidget()

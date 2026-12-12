@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 from PIL import Image
 from PyQt6.QtCore import QEventLoop, QPoint, QPointF, Qt, QThread, QTimer
+from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QAbstractItemView, QApplication, QFileDialog, QMessageBox
 
@@ -1156,6 +1157,48 @@ class TestReconstructionWindow(unittest.TestCase):
                 self.assertEqual(int(np.count_nonzero(result[:, size // 2])), int(10 * scale))
         np.testing.assert_array_equal(self.window._scale_comparison_frame(frame, 2.0, (64, 64)),
                                       frame.repeat(2, axis=0).repeat(2, axis=1))
+
+    def test_focused_controls_ignore_wheel_but_canvas_still_zooms(self):
+        window = self.window
+        window.cb_crop_size.setCurrentIndex(window.cb_crop_size.findData(-1))
+        window.sl_play.setEnabled(True)
+        window.sl_play.setRange(0, 9)
+        window.show()
+        self.app.processEvents()
+
+        def wheel(widget, delta):
+            center = widget.rect().center()
+            event = QWheelEvent(
+                QPointF(center), QPointF(widget.mapToGlobal(center)),
+                QPoint(), QPoint(0, delta), Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase, False,
+            )
+            self.app.sendEvent(widget, event)
+            return event.isAccepted()
+
+        for widget, read in (
+            (window.cb_target_mode, window.cb_target_mode.currentIndex),
+            (window.sp_crop_custom, window.sp_crop_custom.value),
+            (window.sp_param, window.sp_param.value),
+            (window.sl_keep, window.sl_keep.value),
+            (window.sl_play, window.sl_play.value),
+        ):
+            with self.subTest(control=widget):
+                widget.setFocus()
+                self.assertTrue(widget.hasFocus())
+                before = read()
+                for delta in (-120, 120):
+                    self.assertFalse(wheel(widget, delta))
+                    self.assertEqual(read(), before)
+
+        before = window.sl_keep.value()
+        QTest.keyClick(window.sl_keep, Qt.Key.Key_Right)
+        self.assertEqual(window.sl_keep.value(), before + 1)
+        canvas = window.viewer.canvas
+        canvas.set_image(np.full((20, 20), 64, dtype=np.uint8), np.zeros((20, 20), dtype=np.float32))
+        canvas.set_zoom(1.0)
+        wheel(canvas, 120)
+        self.assertGreater(canvas._zoom, 1.0)
 
     def test_horizontal_scrolling_and_outside_pixel_readout(self):
         canvas = self.window.viewer.canvas
