@@ -109,6 +109,35 @@ cv::Mat statistic(const std::vector<cv::Mat> &sample, bool lower, const Progress
     return out;
 }
 
+cv::Mat hotPixels(const cv::Mat &bg, double rawMax, bool bayer, const Progress &progress) {
+    // A different black level at one CFA site is not a field of hot pixels.
+    // Keep the two green sites independent as well, in sensor coordinates.
+    cv::Mat hot(bg.size(), CV_8U);
+    const int stride = bayer ? 2 : 1;
+    for (int row = 0; row < stride; ++row)
+        for (int col = 0; col < stride; ++col) {
+            report(progress, 8, QStringLiteral("检测固定亮点"));
+            std::vector<double> samples;
+            samples.reserve(size_t(bg.rows / stride + 1) * (bg.cols / stride + 1));
+            for (int y = row; y < bg.rows; y += stride) {
+                const auto *src = bg.ptr<double>(y);
+                for (int x = col; x < bg.cols; x += stride)
+                    samples.push_back(src[x]);
+            }
+            const double sky = percentile(samples, .5);
+            for (double &value : samples)
+                value = std::abs(value - sky);
+            const double cutoff = sky + std::max(10 * percentile(std::move(samples), .5), .004 * rawMax);
+            for (int y = row; y < bg.rows; y += stride) {
+                const auto *src = bg.ptr<double>(y);
+                auto *dst = hot.ptr<uchar>(y);
+                for (int x = col; x < bg.cols; x += stride)
+                    dst[x] = src[x] > cutoff ? 255 : 0;
+            }
+        }
+    return hot;
+}
+
 cv::Mat binned(const cv::Mat &image, cv::Rect r, int size, const Rects &excluded, bool planet) {
     r.width = r.width / size * size;
     r.height = r.height / size * size;
@@ -315,8 +344,7 @@ void extractCompact(Sequence &data, const Settings &s, const Progress &progress)
         bg = statistic(sample, false, progress);
         sample.clear();
         overlay = timestamps(bg, data.rawMax);
-        double sky = median(bg), mad = median(cv::abs(bg - sky));
-        cv::Mat hot = bg > sky + std::max(10 * mad, .004 * data.rawMax);
+        cv::Mat hot = hotPixels(bg, data.rawMax, !pattern.empty(), progress);
         for (auto &r : overlay)
             hot(r).setTo(0);
         cv::Mat count, extended;
@@ -332,6 +360,11 @@ void extractCompact(Sequence &data, const Settings &s, const Progress &progress)
         blocked = cv::Mat::zeros(sensor.size(), CV_8U);
     for (auto &r : overlay)
         blocked(r).setTo(255);
+    // All frames share the sensor mask. A frame-specific planet mask must
+    // detach before writing so that overlapping crops remain independent.
+    cv::Mat valid = std::move(blocked);
+    if (!valid.empty())
+        cv::bitwise_not(valid, valid);
     for (size_t k = 0; k < data.frames.size(); k++) {
         auto &f = data.frames[k];
         auto plane = doubles(trackingPlane(f.raw));
@@ -353,8 +386,8 @@ void extractCompact(Sequence &data, const Settings &s, const Progress &progress)
         f.origin = origin;
         if (shape != f.raw.size())
             f.raw = f.raw(r).clone();
-        if (!blocked.empty())
-            cv::bitwise_not(blocked(r), f.mask);
+        if (!valid.empty())
+            f.mask = valid(r);
         if (guide) {
             double peakAdu = cv::mean(detection(cv::Rect(peak, cv::Size(2, 2))))[0];
             if (peakAdu > 0) {
@@ -366,8 +399,10 @@ void extractCompact(Sequence &data, const Settings &s, const Progress &progress)
                     cv::resize(bright, bright, shape, 0, 0, cv::INTER_NEAREST);
                     if (f.mask.empty())
                         cv::bitwise_not(bright, f.mask);
-                    else
+                    else {
+                        f.mask = f.mask.clone();
                         f.mask.setTo(0, bright);
+                    }
                 }
             }
         }

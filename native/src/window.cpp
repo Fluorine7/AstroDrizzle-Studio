@@ -150,15 +150,13 @@ AstroWindow::AstroWindow() {
     lastFits = QDir::homePath();
     timer = new QTimer(this);
     adviceTimer = new QTimer(this);
+    adviceTimer->setObjectName("kernelAdviceTimer");
     adviceTimer->setSingleShot(true);
     connect(timer, &QTimer::timeout, this, [this] {
         if (!scrub->isSliderDown())
             step(1);
     });
-    connect(adviceTimer, &QTimer::timeout, this, [this] {
-        if (alignment && !worker && autoKernel->isChecked())
-            requestAdvice(false);
-    });
+    connect(adviceTimer, &QTimer::timeout, this, [this] { requestAdvice(Advice::Pending); });
     auto *center = new QWidget;
     setCentralWidget(center);
     auto *root = new QVBoxLayout(center);
@@ -286,7 +284,8 @@ void AstroWindow::buildControls(QWidget *pane) {
     angleLayout->setContentsMargins(0, 0, 0, 0);
     auto *angles = row(angleLayout);
     angles->addWidget(new QLabel("速率 / 偏移"));
-    rate = number(-15, 15, 0, 3, " °/min");
+    rate = number(-30, 30, 0, 3, " °/min");
+    rate->setObjectName("rotationRate");
     epoch = number(-180, 180, 0, 2, " °");
     angles->addWidget(rate);
     angles->addWidget(epoch);
@@ -328,6 +327,7 @@ void AstroWindow::buildControls(QWidget *pane) {
     projection->addRow("水滴核类型", kernel);
     auto *parameters = new QHBoxLayout;
     param = number(.15, 1.5, .35);
+    param->setObjectName("kernelWidth");
     param->setSingleStep(.05);
     parameters->addWidget(param, 1);
     kernelButton = button("自动推荐", parameters);
@@ -366,7 +366,9 @@ void AstroWindow::buildControls(QWidget *pane) {
         refreshFrame(true);
     });
     connect(ap, &QComboBox::currentIndexChanged, this, [this] {
-        alignment.reset();
+        if (alignment)
+            status->setText("AP 区块已更改，请重新配准");
+        clearAlignment();
         clearResult();
         refreshSelection();
         refreshFrame();
@@ -392,11 +394,11 @@ void AstroWindow::buildControls(QWidget *pane) {
     });
     connect(extractButton, &QPushButton::clicked, this, [this] { runExtract(); });
     connect(alignButton, &QPushButton::clicked, this, [this] { runAlign(); });
-    connect(drizzleButton, &QPushButton::clicked, this, [this] { runDrizzle(); });
+    connect(drizzleButton, &QPushButton::clicked, this, [this] { requestAdvice(Advice::Rebuild); });
     connect(exportButton, &QPushButton::clicked, this, [this] { exportImage(); });
-    connect(rotationButton, &QPushButton::clicked, this, [this] { requestAdvice(false, true, false); });
-    connect(keepButton, &QPushButton::clicked, this, [this] { requestAdvice(true); });
-    connect(kernelButton, &QPushButton::clicked, this, [this] { requestAdvice(false); });
+    connect(rotationButton, &QPushButton::clicked, this, [this] { requestAdvice(Advice::Rotation); });
+    connect(keepButton, &QPushButton::clicked, this, [this] { requestAdvice(Advice::Keep); });
+    connect(kernelButton, &QPushButton::clicked, this, [this] { requestAdvice(Advice::Kernel); });
     auto change = [this] {
         if (!applying) {
             clearResult();
@@ -405,10 +407,22 @@ void AstroWindow::buildControls(QWidget *pane) {
             scheduleKernel();
         }
     };
-    for (auto *box : {output, scale, derot})
+    for (auto *box : {output, scale})
         connect(box, &QComboBox::currentIndexChanged, this, change);
-    for (auto *v : {rate, epoch})
-        connect(v, &QDoubleSpinBox::valueChanged, this, change);
+    connect(derot, &QComboBox::currentIndexChanged, this, [this, change](int index) {
+        QSignalBlocker block(rate);
+        rate->setValue(index == 1 ? automaticRate.value_or(0.) : index == 2 ? manualRate
+                                                               : index == 3 ? formulaRate : 0.);
+        change();
+    });
+    connect(rate, &QDoubleSpinBox::valueChanged, this, [this, change](double value) {
+        if (derot->currentIndex() == 2)
+            manualRate = value;
+        else if (derot->currentIndex() == 3)
+            formulaRate = value;
+        change();
+    });
+    connect(epoch, &QDoubleSpinBox::valueChanged, this, change);
     connect(outCustom, &QSpinBox::valueChanged, this, change);
     connect(kernel, &QComboBox::currentIndexChanged, this, [this, change] {
         {
@@ -499,7 +513,8 @@ void AstroWindow::buildViewer(QWidget *parent) {
     fps = combo({"5 fps", "10 fps", "15 fps", "25 fps"});
     fps->setCurrentIndex(1);
     bar->addWidget(fps);
-    filter = combo({"仅有效帧 (跳过剔除)", "仅叠加保留帧 (Top N%)", "全部帧 (含已剔除)"});
+    filter = combo({"仅有效帧 (跳过剔除)", "全局质量 Top N%", "全部帧 (含已剔除)"});
+    filter->setToolTip("全局质量按整帧排序。月面各 AP 按局部质量和采样位置独立选帧。");
     bar->addWidget(filter);
     auto *timeline = new QHBoxLayout;
     scrub = new QSlider(Qt::Horizontal);
@@ -611,8 +626,7 @@ astro::Settings AstroWindow::settings() const {
         o.outputSize = {side / 2 * 2, side / 2 * 2};
     else if (data && !data->frames.empty()) {
         const auto size = data->frames.front().raw.size();
-        auto scaled = [&](int n) { return std::max(64, int(std::nearbyint(n * o.scale)) / 2 * 2); };
-        o.outputSize = {scaled(size.width), scaled(size.height)};
+        o.outputSize = astro::automaticOutputSize(size, o.scale);
     }
     o.kernel = kernel->currentIndex() ? "square" : "gaussian";
     o.kernelWidth = param->value();
@@ -622,7 +636,7 @@ astro::Settings AstroWindow::settings() const {
     o.preserveDetail = o.mode == astro::Mode::Transit && detail->isChecked();
     o.smoothChroma = o.mode == astro::Mode::Transit && o.correctColor && chroma->isChecked();
     if (derot->currentIndex() != 0) {
-        o.rotationRate = rate->value();
+        o.rotationRate = derot->currentIndex() == 1 ? automaticRate.value_or(0.) : rate->value();
         o.epochOffset = epoch->value();
     }
     return o;
@@ -647,22 +661,33 @@ void AstroWindow::clearResult() {
     balance = {1, 1, 1};
     psf->setText("BXT PSF 推荐 –");
     psf->setToolTip({});
-    if (view->currentIndex() == 0 || view->currentIndex() >= 3) {
+    if (!alignment || view->currentIndex() == 0 || view->currentIndex() >= 3) {
         QSignalBlocker block(view);
         view->setCurrentIndex(alignment ? 1 : 2);
     }
 }
-void AstroWindow::clearExtraction() {
-    stopPlayback();
+void AstroWindow::resetRotation() {
+    automaticRate.reset();
+    if (derot->currentIndex() == 1) {
+        QSignalBlocker block(rate);
+        rate->setValue(0);
+    }
+}
+void AstroWindow::clearAlignment() {
+    adviceTimer->stop();
+    kernelPending = false;
+    resetRotation();
     alignment.reset();
-    data.reset();
     kernelHint->setText("完成配准后根据亚像素覆盖密度推荐核参数。");
     keepHint->setText("完成配准后将综合质量曲线与核大小推荐保留比例。");
     alignedFrames.clear();
+}
+void AstroWindow::clearExtraction() {
+    stopPlayback();
+    clearAlignment();
+    data.reset();
     frameIndex = 0;
     clearResult();
-    QSignalBlocker block(view);
-    view->setCurrentIndex(2);
 }
 void AstroWindow::updateState() {
     const bool idle = !worker;
@@ -683,7 +708,7 @@ void AstroWindow::updateState() {
     formulaBox->setVisible(derot->currentIndex() == 3);
     rate->setReadOnly(derot->currentIndex() == 1);
     rotationButton->setVisible(derot->currentIndex() == 1);
-    rotationButton->setEnabled(bool(alignment));
+    rotationButton->setEnabled(any && alignment);
     chroma->setVisible(transit && bayer);
     chroma->setEnabled(rgb->isChecked());
     detail->setVisible(transit);
@@ -893,9 +918,9 @@ void AstroWindow::runAlign() {
     startJob("正在进行亚像素配准与质量分析…", [this, d, cfg](const astro::Progress &report) {
         auto a = std::make_shared<astro::Alignment>(astro::align(*d, cfg, report));
         return [this, a, d] {
+            clearAlignment();
             alignment = a;
             clearResult();
-            alignedFrames.clear();
             for (const auto &f : d->frames)
                 alignedFrames.push_back(f.included);
             {
@@ -920,55 +945,62 @@ void AstroWindow::runAlign() {
             }
             refreshSelection();
             refreshFrame(true);
-            int count = 0;
-            double first = INFINITY, last = -INFINITY;
-            for (const auto &frame : d->frames)
-                if (frame.included) {
-                    count++;
-                    first = std::min(first, frame.seconds);
-                    last = std::max(last, frame.seconds);
-                }
-            bool rotation = derot->currentIndex() == 1 && count >= 16 && last - first >= 2.;
-            if (rotation || autoKeep->isChecked() || autoKernel->isChecked())
-                requestAdvice(autoKeep->isChecked(), rotation,
-                              autoKeep->isChecked() || autoKernel->isChecked());
+            kernelPending = autoKernel->isChecked();
+            requestAdvice(autoKeep->isChecked() ? Advice::Keep : Advice::Pending);
         };
     });
 }
 void AstroWindow::scheduleKernel() {
-    if (!applying && alignment && autoKernel->isChecked() && !worker)
+    adviceTimer->stop();
+    if (applying || !alignment || worker)
+        return;
+    if (!graph->includedCount()) {
+        kernelPending = false;
+        kernelHint->clear();
+        keepHint->setText("没有有效帧，请先恢复帧。");
+        return;
+    }
+    kernelPending = autoKernel->isChecked();
+    if (kernelPending || (derot->currentIndex() == 1 && !automaticRate))
         adviceTimer->start(250);
 }
-void AstroWindow::requestAdvice(bool adjustKeep, bool autoRotation, bool applyAdvice) {
-    if (!data || !alignment || worker)
+void AstroWindow::requestAdvice(Advice action) {
+    if (!data || !alignment || worker || !graph->includedCount())
         return;
+    const bool autoRotation = derot->currentIndex() == 1 && (!automaticRate || action == Advice::Rotation);
+    const bool adjustKeep = action == Advice::Keep;
+    const bool recommendWidth = action == Advice::Kernel ||
+                                (autoKernel->isChecked() && (kernelPending || adjustKeep || autoRotation));
+    const bool rebuild = action == Advice::Rebuild;
+    if (!autoRotation && !adjustKeep && !recommendWidth) {
+        if (rebuild)
+            runDrizzle();
+        return;
+    }
     const auto d = data;
     const auto a = alignment;
     auto cfg = settings();
-    const bool recommendWidth = autoKernel->isChecked() || !adjustKeep;
-    startJob("正在计算配准参数…", [this, d, a, cfg, adjustKeep, autoRotation, applyAdvice,
+    startJob("正在计算配准参数…", [this, d, a, cfg, adjustKeep, autoRotation, rebuild,
                                    recommendWidth](const astro::Progress &report) mutable {
+        cfg.cancelled = [this] { return stop.load(); };
         std::optional<astro::RotationEstimate> r;
         std::optional<astro::KeepAdvice> k;
         std::optional<astro::KernelAdvice> width;
         if (autoRotation) {
             r = astro::estimateRotation(*d, *a, cfg, report);
-            if (r->usable)
-                cfg.rotationRate = r->rate;
+            cfg.rotationRate = r->usable ? r->rate : 0.;
         }
-        if (applyAdvice) {
-            if (adjustKeep) {
-                k = astro::recommendKeep(*d, *a, cfg, report);
-                cfg.keep = k->percent * .01;
-            }
-            if (recommendWidth)
-                width = astro::recommendKernel(*d, *a, cfg, report);
+        if (adjustKeep) {
+            k = astro::recommendKeep(*d, *a, cfg, report);
+            cfg.keep = k->percent * .01;
         }
-        return [this, k, r, width] {
+        if (recommendWidth)
+            width = astro::recommendKernel(*d, *a, cfg, report);
+        return [this, k, r, width, rebuild] {
             applying = true;
             if (r) {
-                if (r->usable)
-                    rate->setValue(r->rate);
+                automaticRate = r->usable ? r->rate : 0.;
+                rate->setValue(*automaticRate);
                 log->appendPlainText(r->reason);
             }
             if (k) {
@@ -976,6 +1008,7 @@ void AstroWindow::requestAdvice(bool adjustKeep, bool autoRotation, bool applyAd
                 keepHint->setText(k->reason);
             }
             if (width) {
+                kernelPending = false;
                 param->setValue(width->width);
                 kernelHint->setText(width->reason);
             }
@@ -983,6 +1016,9 @@ void AstroWindow::requestAdvice(bool adjustKeep, bool autoRotation, bool applyAd
             clearResult();
             refreshSelection(false);
             refreshFrame();
+            // Only a successful recommendation can continue an immediate rebuild.
+            if (rebuild)
+                runDrizzle();
         };
     });
 }
@@ -1086,7 +1122,7 @@ void AstroWindow::refreshSelection(bool tableChanged) {
 }
 void AstroWindow::previewKeep(int percent) {
     const int count = graph->includedCount();
-    const int selected = count ? std::max(1, int(std::nearbyint(double(count) * percent * .01))) : 0;
+    const int selected = astro::retainedFrameCount(count, percent / 100.);
     keepLabel->setText(keepFormat.arg(percent).arg(selected));
     graph->setKeep(percent);
 }
@@ -1097,12 +1133,7 @@ void AstroWindow::rebuildPlaylist() {
             if (filter->currentIndex() == 2 || data->frames[i].included)
                 playlist.push_back(i);
         if (filter->currentIndex() == 1 && !playlist.empty()) {
-            const auto score = [this](int k) {
-                return alignment ? alignment->scores.at(k) : data->frames[k].lap;
-            };
-            std::stable_sort(playlist.begin(), playlist.end(),
-                             [&](int a, int b) { return score(a) > score(b); });
-            playlist.resize(std::max(1, int(std::nearbyint(playlist.size() * keep->value() * .01))));
+            astro::retainTopFrames(playlist, *data, alignment.get(), keep->value() / 100.);
             std::sort(playlist.begin(), playlist.end());
         }
     }
@@ -1177,10 +1208,12 @@ void AstroWindow::toggleFrame(int i) {
     auto &f = data->frames[i];
     f.included = !f.included;
     if (f.included && alignment && !alignedFrames.at(i)) {
-        alignment.reset();
+        clearAlignment();
         status->setText("已恢复尚未配准的帧，请重新配准");
-        QSignalBlocker block(view);
-        view->setCurrentIndex(2);
+    } else if (alignment) {
+        resetRotation();
+        keepHint->clear();
+        kernelHint->clear();
     }
     clearResult();
     refreshSelection();
@@ -1190,15 +1223,21 @@ void AstroWindow::toggleFrame(int i) {
 void AstroWindow::restoreAll() {
     if (!data || worker)
         return;
-    bool invalidate = false;
+    bool invalidate = false, changed = false;
     for (size_t i = 0; i < data->frames.size(); i++) {
+        changed |= !data->frames[i].included;
         invalidate |= alignment && !alignedFrames.at(i);
         data->frames[i].included = true;
     }
+    if (!changed)
+        return;
     if (invalidate) {
-        alignment.reset();
-        QSignalBlocker block(view);
-        view->setCurrentIndex(2);
+        clearAlignment();
+        status->setText("已恢复尚未配准的帧，请重新配准");
+    } else if (alignment) {
+        resetRotation();
+        keepHint->clear();
+        kernelHint->clear();
     }
     clearResult();
     refreshSelection();
@@ -1281,24 +1320,11 @@ void AstroWindow::refreshFrame(bool reset) {
                     }
             }
             if (index == 3 && image) {
-                const auto resultPreview = stretchPreview(image->planes, stretch->currentIndex(), wb);
-                const auto single = stretchPreview(linear, stretch->currentIndex(), wb);
-                display =
-                    QImage(resultPreview.width() * 2 + 4, resultPreview.height(), QImage::Format_RGB888);
-                if (display.isNull())
-                    throw std::bad_alloc();
-                display.fill(Qt::black);
-                QPainter p(&display);
-                p.setClipRect(0, 0, resultPreview.width(), resultPreview.height());
-                const QSizeF dimensions = QSizeF(single.size()) * resultSettings.scale;
-                const QRectF dest((resultPreview.width() - dimensions.width()) * .5,
-                                  (resultPreview.height() - dimensions.height()) * .5, dimensions.width(),
-                                  dimensions.height());
-                p.drawImage(dest, single);
-                p.setClipping(false);
-                p.fillRect(QRect(resultPreview.width(), 0, 4, display.height()), QColor(70, 70, 70));
-                p.drawImage(resultPreview.width() + 4, 0, resultPreview);
+                auto single = stretchPreview(linear, stretch->currentIndex(), wb);
                 linear.clear();
+                canvas->showComparison(std::move(single), image, resultSettings.scale,
+                                       stretch->currentIndex(), wb, reset);
+                return;
             }
         }
         if (display.isNull())

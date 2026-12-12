@@ -152,7 +152,9 @@ AstroCanvas::AstroCanvas(QWidget *parent) : QWidget(parent) {
 }
 void AstroCanvas::showImage(QImage next, std::vector<cv::Mat> data, bool reset, bool showCross,
                             std::vector<std::pair<QRectF, bool>> grid) {
-    const bool resize = image.size() != next.size();
+    const bool resize = !singleFrame.isNull() || image.size() != next.size();
+    singleFrame = {};
+    comparedResult.reset();
     image = std::move(next);
     linear = std::move(data);
     boxes = std::move(grid);
@@ -164,12 +166,46 @@ void AstroCanvas::showImage(QImage next, std::vector<cv::Mat> data, bool reset, 
         updateInfo();
     }
 }
+namespace {
+constexpr int divider = 4;
+}
+QSizeF AstroCanvas::contentSize() const {
+    return {singleFrame.isNull() ? double(image.width()) : 2. * image.width() + divider,
+            double(image.height())};
+}
+void AstroCanvas::showComparison(QImage single, const std::shared_ptr<astro::Image> &result, double scale,
+                                 int stretch, std::array<double, 3> balance, bool reset) {
+    const auto previous = contentSize();
+    const bool reuse = comparedResult.lock() == result && comparedBalance == balance &&
+                       comparedStretch == stretch;
+    if (!reuse) {
+        image = stretchPreview(result->planes, stretch, balance);
+        comparedResult = result;
+        comparedBalance = balance;
+        comparedStretch = stretch;
+    }
+    singleFrame = std::move(single);
+    singleScale = scale;
+    boxes.clear();
+    linear.clear();
+    cross = false;
+    if (reset || previous != contentSize())
+        return fit();
+    if (reuse) {
+        const QRectF left(offset, QSizeF(image.size()) * zoom);
+        update(left.toAlignedRect().adjusted(-1, -1, 1, 1));
+    } else {
+        update();
+    }
+    updateInfo();
+}
 void AstroCanvas::fit() {
     fitted = true;
     if (!image.isNull()) {
-        zoom = std::min(double(std::max(1, width() - 16)) / image.width(),
-                        double(std::max(1, height() - 16)) / image.height());
-        offset = QPointF((width() - zoom * image.width()) / 2, (height() - zoom * image.height()) / 2);
+        const auto size = contentSize();
+        zoom = std::min(std::max(1, width() - 16) / size.width(),
+                        std::max(1, height() - 16) / size.height());
+        offset = QPointF((width() - zoom * size.width()) / 2, (height() - zoom * size.height()) / 2);
     }
     update();
     updateInfo();
@@ -179,7 +215,8 @@ void AstroCanvas::magnify(double scale) {
         return;
     fitted = false;
     zoom = scale;
-    offset = QPointF((width() - zoom * image.width()) / 2, (height() - zoom * image.height()) / 2);
+    const auto size = contentSize();
+    offset = QPointF((width() - zoom * size.width()) / 2, (height() - zoom * size.height()) / 2);
     update();
     updateInfo();
 }
@@ -190,11 +227,25 @@ void AstroCanvas::paintEvent(QPaintEvent *) {
         return;
     p.translate(offset);
     p.scale(zoom, zoom);
-    p.drawImage(QPointF(0, 0), image);
+    if (singleFrame.isNull()) {
+        p.drawImage(QPointF(0, 0), image);
+    } else {
+        const QRectF left(QPointF(), QSizeF(image.size()));
+        const QSizeF scaled = QSizeF(singleFrame.size()) * singleScale;
+        QRectF dest(QPointF(), scaled);
+        dest.moveCenter(left.center());
+        p.save();
+        p.setClipRect(left);
+        p.fillRect(left, Qt::black);
+        p.drawImage(dest, singleFrame);
+        p.restore();
+        p.fillRect(QRect(image.width(), 0, divider, image.height()), QColor(70, 70, 70));
+        p.drawImage(QPointF(image.width() + divider, 0), image);
+    }
     QPen pen(QColor("#343B4B"));
     pen.setCosmetic(true);
     p.setPen(pen);
-    p.drawRect(QRectF(0, 0, image.width(), image.height()));
+    p.drawRect(QRectF(QPointF(), contentSize()));
     p.setClipRect(QRectF(0, 0, image.width(), image.height()));
     for (const auto &[area, tex] : boxes) {
         pen.setColor(tex ? QColor(55, 224, 118, 150) : QColor(255, 190, 77, 130));

@@ -26,6 +26,8 @@ struct Settings {
     bool preserveDetail = false, smoothChroma = false;
     double rotationRate = 0, epochOffset = 0;
     cv::Size outputSize;
+    // Workers can poll this thread-safe flag without invoking the UI progress callback.
+    std::function<bool()> cancelled;
 };
 struct Frame {
     cv::Mat raw; // Sensor ADUs, top down; RGB channel order if decoded.
@@ -95,6 +97,9 @@ inline void report(const Progress &observer, int percent, const QString &message
         observer(percent, message);
 }
 Sequence load(const QString &source, const Progress &progress = {});
+cv::Size automaticOutputSize(cv::Size crop, double scale);
+int retainedFrameCount(int available, double fraction);
+void retainTopFrames(std::vector<int> &indices, const Sequence &, const Alignment *, double fraction);
 void extract(Sequence &data, const Settings &, const Progress & = {});
 Alignment align(const Sequence &, const Settings &, const Progress & = {});
 Sampling select(const Sequence &, const Alignment &, const Settings &, const Progress & = {});

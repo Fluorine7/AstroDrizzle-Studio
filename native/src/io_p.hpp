@@ -29,10 +29,12 @@ class FrameSink {
     void finish();
 
   private:
+    void checkSpace(qint64 frameBytes);
     void spill(Frame &frame);
     Sequence &sequence;
     qint64 estimatedFrames, memoryLimit;
     qint64 stored = 0;
+    qint64 expectedBytes = 0, bytesUntilCheck = 0;
     std::shared_ptr<QTemporaryFile> file;
     std::vector<std::pair<qint64, int>> layout;
 };

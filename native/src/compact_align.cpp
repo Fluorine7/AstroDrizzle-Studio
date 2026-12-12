@@ -161,20 +161,21 @@ Alignment alignCompact(const Sequence &full, const Settings &s, const Progress &
     Alignment result;
     std::string pattern = data.frames[0].raw.channels() == 3 ? "" : s.pattern;
     auto ids = siteIds(pattern);
-    std::vector<Sensor> observations;
+    std::vector<Sensor> observations(data.frames.size());
     for (int k = 0; k < int(data.frames.size()); k++) {
         auto &f = data.frames[k];
-        if (f.included) {
-            included.push_back(k);
-            flux.push_back(f.flux);
-        }
         result.shifts.push_back(f.centroid);
         lap.push_back(f.lap);
-        cv::Mat source = doubles(trackingPlane(f.raw)).clone();
+        if (!f.included)
+            continue;
+        included.push_back(k);
+        flux.push_back(f.flux);
+        cv::Mat source;
+        trackingPlane(f.raw).convertTo(source, CV_64F);
         for (int y = 0; y < source.rows; y++)
             for (int x = 0; x < source.cols; x++)
                 source.at<double>(y, x) -= f.background[ids[(y % 2) * 2 + x % 2]];
-        observations.push_back({source, f.mask, f.origin});
+        observations[k] = {source, f.mask, f.origin};
     }
     if (included.empty())
         throw std::invalid_argument("没有有效帧可供配准");
@@ -259,8 +260,8 @@ Alignment alignCompact(const Sequence &full, const Settings &s, const Progress &
         cv::GaussianBlur(plane, blur, {15, 15}, 2.2, 2.2, cv::BORDER_REPLICATE);
         hp.push_back(plane - blur);
     }
-    std::vector<double> sharp, errors;
-    for (size_t k = 0; k < observations.size(); k++) {
+    std::vector<double> sharp(observations.size()), errors(observations.size());
+    for (int k : included) {
         auto &f = observations[k];
         Point center = result.shifts[k] - f.origin;
         double alpha = std::max(.001, result.alphas[k]), sum = 0, hpPower = 1.e-12, se = 0, power = 1.e-12;
@@ -279,14 +280,15 @@ Alignment alignCompact(const Sequence &full, const Settings &s, const Progress &
                     power += pred * pred;
                 }
             }
-        sharp.push_back(sum / hpPower);
-        errors.push_back(std::sqrt(se / power));
+        sharp[k] = sum / hpPower;
+        errors[k] = std::sqrt(se / power);
     }
     sharp = robustZ(sharp, included);
     errors = robustZ(errors, included);
     lap = robustZ(lap, included);
-    for (size_t i = 0; i < lap.size(); i++)
-        result.scores.push_back(.6 * sharp[i] + .4 * lap[i] - .35 * errors[i]);
+    result.scores.resize(data.frames.size());
+    for (int i : included)
+        result.scores[i] = .6 * sharp[i] + .4 * lap[i] - .35 * errors[i];
     if (!planet && included.size() >= 3) {
         auto detail = transitScores(data, pattern, result, model[nCh == 3 ? 1 : 0], observer);
         int nz = 0;
@@ -294,7 +296,7 @@ Alignment alignCompact(const Sequence &full, const Settings &s, const Progress &
             nz += detail[i] != 0;
         if (nz >= 3) {
             auto score = robustZ(detail, included);
-            for (size_t i = 0; i < score.size(); i++)
+            for (int i : included)
                 result.scores[i] = .80 * score[i] - .20 * errors[i];
         }
     }

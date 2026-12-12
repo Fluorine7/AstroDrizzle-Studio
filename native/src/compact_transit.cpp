@@ -200,13 +200,17 @@ std::vector<double> transitScores(const Sequence &ds, std::string pattern, const
     sky.colRange(std::max(0, sky.cols - 8), sky.cols).setTo(0);
     std::vector<double> out(ds.frames.size());
     for (size_t k = 0; k < out.size(); k++) {
+        if (!ds.frames[k].included)
+            continue;
         report(obs, 86, QStringLiteral("测量空间站边缘细节"));
         auto &f = ds.frames[k];
         Point center = a.shifts[k] - f.origin;
         cv::Mat obj, dark;
         if (!f.mask.empty()) {
             cv::Mat valid;
-            cv::erode(f.mask, valid, cv::getStructuringElement(cv::MORPH_RECT, {7, 7}));
+            // The shared mask's other sensor pixels lie outside this crop.
+            cv::erode(f.mask, valid, cv::getStructuringElement(cv::MORPH_RECT, {7, 7}),
+                      {-1, -1}, 1, cv::BORDER_CONSTANT | cv::BORDER_ISOLATED);
             auto usable = centered(valid, center) > 252.45;
             obj = subject & usable;
             dark = sky & usable;

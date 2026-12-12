@@ -66,7 +66,7 @@ std::vector<int> choose(const std::vector<Candidate> &candidates, bool bayer,
     int n = int(candidates.size());
     if (n == 0)
         return {};
-    int keep = std::clamp(int(std::nearbyint(n * fraction)), 1, n);
+    const int keep = retainedFrameCount(n, fraction);
     std::vector<int> order(n);
     std::iota(order.begin(), order.end(), 0);
     std::vector<int> chosen;

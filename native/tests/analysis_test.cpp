@@ -1,7 +1,10 @@
 #include "analysis.hpp"
+#include "splat.hpp"
+#include <atomic>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 
 using namespace astro;
 static void require(bool ok, const char *description) {
@@ -192,6 +195,127 @@ static void checkTransformedAP() {
                 "Incorrect transformed CFA lattice coverage");
     }
 }
+static void checkSquareCoverage() {
+    Settings s;
+    s.kernel = "square";
+    s.scale = 3;
+    s.keep = 1;
+    s.epochOffset = 90;
+    Sequence seq;
+    seq.sensor = {128, 128};
+    Frame f;
+    f.raw = cv::Mat1f(128, 128, .4f);
+    seq.frames.push_back(f);
+    Alignment a;
+    a.apSize = 64;
+    a.shifts.emplace_back(64, 64);
+    a.alphas.push_back(1.);
+    a.colorOffset = {Point(.5, .5), Point{}, Point(-.5, -.5)};
+    AP ap;
+    ap.center = {64, 64};
+    ap.textured = true;
+    ap.valid.push_back(1);
+    ap.scores.push_back(1.);
+    ap.shifts.emplace_back();
+    a.aps.push_back(ap);
+    auto advice = recommendKernel(seq, a, s);
+    require(advice.width == 1.50 && advice.minRelative == 0 && advice.reason.contains("检出空洞") &&
+                !advice.reason.contains("覆盖通过"),
+            "Green-only holes at maximum square width must be reported");
+    s.kernelWidth = advice.width;
+    auto image = projectLunar(seq, a, selectLunar(seq, a, s), s, {});
+    const cv::Rect center(128, 128, 128, 128);
+    require(cv::countNonZero(image.weights[0](center)) == center.area() &&
+                cv::countNonZero(image.weights[1](center)) < center.area() &&
+                cv::countNonZero(image.weights[2](center)) == center.area(),
+            "Expected actual holes in green only");
+    s.epochOffset = 0;
+    s.correctColor = false;
+    advice = recommendKernel(seq, a, s);
+    require(advice.minRelative == 0 && advice.reason.contains("检出空洞") &&
+                advice.reason.contains("降低倍率"),
+            "Unrotated undersampled Bayer data must produce an actionable warning");
+
+    // A subpixel grid covers the whole interior. A tiny non-periodic scale
+    // perturbation forces a full scan for comparison with the repeating lattice.
+    {
+        auto shifted = seq;
+        auto registration = a;
+        auto &p = registration.aps.front();
+        for (int i = 1; i < 16; ++i) {
+            shifted.frames.push_back(f);
+            registration.shifts.emplace_back(64 + .5 * (i % 4), 64 + .5 * (i / 4));
+            registration.alphas.push_back(1.);
+            p.valid.push_back(1);
+            p.scores.push_back(1.);
+            p.shifts.emplace_back();
+        }
+        auto opt = s;
+        for (double scale : {2., 2.5, 3.}) {
+            opt.scale = scale;
+            const auto fast = recommendKernel(shifted, registration, opt);
+            opt.scale = scale + 1e-9;
+            const auto full = recommendKernel(shifted, registration, opt);
+            require(fast.width == full.width && fast.reason.contains("覆盖通过") &&
+                        full.reason.contains("覆盖通过"),
+                    "Skipping repeated CFA columns changed the coverage decision");
+        }
+    }
+
+    // Each green site alone misses alternate columns. Their union covers every pixel.
+    s.epochOffset = 90;
+    s.correctColor = true;
+    s.outputSize = {64, 64};
+    a.shifts[0] = {64, 64.5};
+    a.colorOffset = {Point(.5, 0), Point{}, Point(-.5, 0)};
+    advice = recommendKernel(seq, a, s);
+    require(advice.reason.contains("覆盖通过"), "The two green CFA sites must count jointly");
+
+    // The second frame fills the green gaps. Give the first eight APs distinct
+    // phases and let only the AP in the next parallel batch lose this frame.
+    seq.frames.push_back(f);
+    a.shifts = {Point(64, 64), Point(65, 64)};
+    a.alphas.push_back(1.);
+    a.colorOffset = {Point(.5, .5), Point{}, Point(-.5, -.5)};
+    a.aps.clear();
+    ap.valid.push_back(1);
+    ap.shifts.emplace_back();
+    ap.scores.push_back(1.);
+    for (int i = 0; i < 9; ++i) {
+        ap.center = Point(48 + 16 * (i % 3), 48 + 16 * (i / 3));
+        ap.shifts[1] = Point(.01 * i, 0);
+        a.aps.push_back(ap);
+    }
+    const int initial = cv::getNumThreads();
+    cv::setNumThreads(4);
+    require(recommendKernel(seq, a, s).reason.contains("覆盖通过"), "Control APs must have full coverage");
+    a.aps.back().valid[1] = 0;
+    const auto parallel = recommendKernel(seq, a, s);
+    cv::setNumThreads(1);
+    const auto serial = recommendKernel(seq, a, s);
+    require(parallel.reason.contains("检出空洞") && parallel.reason == serial.reason &&
+                parallel.cv == serial.cv && parallel.minRelative == serial.minRelative,
+            "The last AP alone must be able to fail parallel and serial coverage");
+
+    cv::setNumThreads(4);
+    const auto caller = std::this_thread::get_id();
+    std::atomic<bool> verifying{false}, wrongThread{false};
+    std::atomic<int> polls{0};
+    s.cancelled = [&] { return verifying.load() && ++polls >= 12; };
+    bool cancelled = false;
+    try {
+        recommendKernel(seq, a, s, [&](int percent, const QString &) {
+            if (std::this_thread::get_id() != caller)
+                wrongThread = true;
+            if (percent == 85)
+                verifying = true;
+        });
+    } catch (const std::runtime_error &error) {
+        cancelled = QString::fromUtf8(error.what()).contains("取消");
+    }
+    cv::setNumThreads(initial);
+    require(cancelled && !wrongThread.load(), "Coverage workers must poll cancellation without UI callbacks");
+}
 int main() {
     try {
         checkEdges();
@@ -200,6 +324,7 @@ int main() {
         checkRecommendations();
         checkLocalPhaseCoverage();
         checkTransformedAP();
+        checkSquareCoverage();
         return 0;
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';

@@ -5,6 +5,7 @@
 #include <QMainWindow>
 #include <atomic>
 #include <memory>
+#include <optional>
 class QCheckBox;
 class QCloseEvent;
 class QComboBox;
@@ -42,11 +43,14 @@ class AstroWindow final : public QMainWindow {
     void updateState();
     void modeChanged();
     void clearExtraction();
+    void clearAlignment();
+    void resetRotation();
     void clearResult();
     void runExtract();
     void runAlign();
+    enum class Advice { Pending, Keep, Kernel, Rotation, Rebuild };
+    void requestAdvice(Advice action);
     void runDrizzle();
-    void requestAdvice(bool adjustKeep, bool autoRotation = false, bool applyAdvice = true);
     void scheduleKernel();
     void exportImage();
     astro::Settings settings() const;
@@ -89,6 +93,9 @@ class AstroWindow final : public QMainWindow {
     std::vector<int> playlist;
     std::vector<bool> alignedFrames;
     std::array<double, 3> balance{1, 1, 1};
+    std::optional<double> automaticRate;
+    double manualRate = 0, formulaRate = 0;
+    bool kernelPending = false;
     int frameIndex = 0;
     std::atomic_bool stop{false};
     QThread *worker{};

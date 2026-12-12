@@ -75,6 +75,9 @@ struct Observation {
 
 void warp(const cv::Mat &patch, cv::Mat &destination, int pad, cv::Point2f position,
           const cv::Mat &signal = {}, float bias = 0) {
+    // Clamping alone propagates NaN into the integer address calculation.
+    if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(bias))
+        throw std::runtime_error("月面局部配准遇到无效的位移或亮度");
     const double x = std::clamp(double(position.x), -pad + .001, pad - 1.001);
     const double y = std::clamp(double(position.y), -pad + .001, pad - 1.001);
     const int ix = int(std::floor(x)), iy = int(std::floor(y));

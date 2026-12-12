@@ -43,6 +43,7 @@ void testCrossingStation() {
         auto &f = data.frames[k];
         check(f.included && f.background[0] == 71., "sensor photometry");
         check(cv::countNonZero(f.mask == 0) == masked[k], "stationary object mask");
+        check(f.mask.datastart == data.frames.front().mask.datastart, "shared sensor mask for crops");
     }
     auto alignment = astro::alignCompact(data, settings, {});
     check(std::abs(alignment.shifts[4].x - 106.56527358) < 2.e-4, "masked crossing alignment");
@@ -51,6 +52,104 @@ void testCrossingStation() {
     check(image.used == 5 && std::abs(image.planes[0].at<float>(48, 48) - .42130086) < 2.e-5,
           "selected image");
     check(std::abs(cv::sum(image.weights[0])[0] - 66766.55931) < .2, "coverage weights");
+
+    // A rejected first or middle frame must not change the remaining frames'
+    // model or cause the result vectors to lose their original frame indices.
+    data.frames[0].included = data.frames[4].included = false;
+    auto filtered = data;
+    filtered.frames.erase(filtered.frames.begin() + 4);
+    filtered.frames.erase(filtered.frames.begin());
+    auto expected = astro::alignCompact(filtered, settings, {});
+    int detailCount = 0;
+    auto actual = astro::alignCompact(data, settings, [&](int pct, const QString &) {
+        if (pct == 86)
+            ++detailCount;
+    });
+    check(detailCount == int(filtered.frames.size()), "excluded frames skipped in transit scoring");
+    check(actual.shifts.size() == data.frames.size() && actual.alphas.size() == data.frames.size() &&
+              actual.scores.size() == data.frames.size(),
+          "alignment frame indices");
+    size_t j = 0;
+    for (size_t i = 0; i < data.frames.size(); ++i) {
+        if (!data.frames[i].included) {
+            check(actual.shifts[i] == data.frames[i].centroid && actual.scores[i] == 0, "skipped frame");
+            continue;
+        }
+        check(cv::norm(expected.shifts[j] - actual.shifts[i]) < 1.e-8 &&
+                  std::abs(expected.alphas[j] - actual.alphas[i]) < 1.e-8 &&
+                  std::abs(expected.scores[j] - actual.scores[i]) < 1.e-8,
+              "included frame alignment");
+        ++j;
+    }
+}
+void testTransitBayerBackground() {
+    astro::Settings settings;
+    settings.mode = astro::Mode::Transit;
+    settings.keep = 1;
+    for (const std::string pattern : {"RGGB", "GRBG", "GBRG", "BGGR"}) {
+        settings.pattern = pattern;
+        astro::Sequence data;
+        data.sensor = {128, 64};
+        data.rawMax = 255;
+        astro::Alignment alignment;
+        const int red = int(pattern.find('R'));
+        const cv::Point hot(4 + red % 2, 4 + red / 2);
+        for (int k = 0; k < 5; ++k) {
+            astro::Frame frame;
+            frame.raw = cv::Mat::zeros(data.sensor, CV_8U);
+            for (int y = red / 2; y < data.sensor.height; y += 2)
+                for (int x = red % 2; x < data.sensor.width; x += 2)
+                    frame.raw.at<uchar>(y, x) = 2;
+            frame.raw.at<uchar>(hot) = 255;
+            const int x = 20 + 20 * k;
+            frame.raw(cv::Rect(x - 4, 28, 9, 9)) += 100;
+            data.frames.push_back(std::move(frame));
+            alignment.shifts.emplace_back(x, 32);
+            alignment.alphas.push_back(1);
+            alignment.scores.push_back(1);
+        }
+        astro::extractCompact(data, settings, {});
+        for (const auto &frame : data.frames) {
+            check(frame.included && frame.background[0] == 2, "red site black level");
+            check(frame.mask.data == data.frames.front().mask.data, "shared full-frame mask");
+            check(frame.mask.at<uchar>(hot) == 0 && cv::countNonZero(frame.mask == 0) == 1,
+                  "only isolated hot pixel rejected");
+        }
+        auto image = astro::projectCompact(data, alignment, settings, {});
+        check(image.used == 5 && image.planes.size() == 3, "Bayer transit projection");
+        for (int c = 0; c < 3; ++c) {
+            double peak;
+            cv::minMaxLoc(image.planes[c], nullptr, &peak);
+            check(std::abs(peak - 100. / 255.) < 1.e-5, "all channels retain the moving target");
+        }
+    }
+}
+void testMissingChannel() {
+    astro::Settings settings;
+    settings.mode = astro::Mode::Transit;
+    settings.pattern = "RGGB";
+    astro::Sequence data;
+    data.sensor = {16, 16};
+    data.frames.resize(1);
+    auto &frame = data.frames.front();
+    frame.raw = cv::Mat(data.sensor, CV_8U, cv::Scalar(50));
+    frame.mask.create(data.sensor, CV_8U);
+    astro::Alignment alignment;
+    alignment.shifts.emplace_back(8, 8);
+    alignment.alphas.push_back(1);
+    alignment.scores.push_back(1);
+    for (char missing : std::string("RGB")) {
+        for (int y = 0; y < data.sensor.height; ++y)
+            for (int x = 0; x < data.sensor.width; ++x)
+                frame.mask.at<uchar>(y, x) = settings.pattern[2 * (y % 2) + x % 2] == missing ? 0 : 255;
+        bool rejected = false;
+        try {
+            astro::projectCompact(data, alignment, settings, {});
+        } catch (const std::runtime_error &error) {
+            rejected = error.what()[0] == missing;
+        }
+        check(rejected, "missing color coverage must report the channel");
+    }
 }
 void testTimestampPreview() {
     astro::Frame frame;
@@ -68,6 +167,8 @@ void testTimestampPreview() {
 int main() {
     try {
         testCrossingStation();
+        testTransitBayerBackground();
+        testMissingChannel();
         testTimestampPreview();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

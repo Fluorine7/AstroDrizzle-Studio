@@ -37,8 +37,8 @@ void until(const std::function<bool()> &ready) {
         QThread::msleep(2);
     }
 }
-void makeLunarSer(const QString &path) {
-    constexpr int w = 128, h = 96, n = 12;
+void makeLunarSer(const QString &path, int n = 12, bool stationary = false) {
+    constexpr int w = 128, h = 96;
     QFile file(path);
     require(file.open(QIODevice::WriteOnly), "Could not create fixture");
     QByteArray header(178, 0);
@@ -50,7 +50,7 @@ void makeLunarSer(const QString &path) {
     for (int k = 0; k < n; k++)
         for (int y = 0; y < h; y++) {
             for (int x = 0; x < w; x++) {
-                double a = x - .2 * k, b = y - .15 * k;
+                double a = x - .2 * (stationary ? 0 : k), b = y - .15 * (stationary ? 0 : k);
                 double s = 12000 + 4700 * std::sin(.14 * a + .07 * b) + 1800 * std::cos(.033 * a - .19 * b);
                 if ((x % 2) == (y % 2))
                     s *= x % 2 ? .83 : 1.06;
@@ -218,6 +218,138 @@ void exportThroughDialog(AstroWindow &window, const QString &path) {
     });
     require(QFileInfo(path).size() > 0, "Export file is empty");
 }
+
+void checkComparisonCanvas() {
+    AstroCanvas canvas(nullptr);
+    canvas.resize(260, 128);
+    auto result = std::make_shared<astro::Image>();
+    result->planes.emplace_back(128, 128, CV_32F, cv::Scalar(.25));
+    QImage frame(64, 64, QImage::Format_RGB888);
+    frame.fill(Qt::red);
+    canvas.showComparison(frame, result, 2, 3, {1, 1, 1}, true);
+    canvas.magnify(1);
+    auto snapshot = [&] {
+        QImage rendered(canvas.size(), QImage::Format_RGB32);
+        canvas.render(&rendered);
+        return rendered;
+    };
+    const auto first = snapshot();
+    require(first.pixelColor(64, 64) == QColor(Qt::red) && first.pixelColor(129, 64).red() == 70 &&
+                first.pixelColor(196, 64).red() == 64,
+            "Comparison halves or separator not centered");
+    frame.fill(Qt::green);
+    canvas.showComparison(frame, result, 2, 3, {1, 1, 1}, false);
+    const auto second = snapshot();
+    require(second.pixelColor(64, 64) == QColor(Qt::green) &&
+                second.pixelColor(196, 64) == first.pixelColor(196, 64),
+            "Playing a frame changed the comparison result");
+    canvas.showComparison(frame, result, 2, 3, {2, 1, 1}, false);
+    require(snapshot().pixelColor(196, 64).red() == 128, "Stale comparison white balance");
+    canvas.showComparison(frame, result, 2, 2, {2, 1, 1}, false);
+    require(snapshot().pixelColor(196, 64).red() == 255, "Stale comparison stretch");
+    canvas.showImage(frame, {}, true, false);
+    require(snapshot().pixelColor(130, 64) == QColor(Qt::green), "Comparison persisted in single view");
+}
+
+void checkLunarSettings(AstroWindow &window, const QTemporaryDir &dir) {
+    // Identical frames make the selected set the same for every AP. The union in
+    // NFRAMES can then be compared with the global playback count.
+    const auto path = dir.filePath("moon-static.ser");
+    makeLunarSer(path, 15, true);
+    auto *scan = labeled<QPushButton>(window, "1. 扫描并提取帧");
+    auto *align = labeled<QPushButton>(window, "2. 亚像素配准与质量评分");
+    auto *stack = labeled<QPushButton>(window, "3. 执行 Drizzle 重建");
+    auto *save = labeled<QPushButton>(window, "导出结果文件…");
+    window.openSource(path);
+    until([&] { return scan->isEnabled(); });
+    choice(window, "月面 / 太阳表面 (多点地貌对齐 AP)")->setCurrentIndex(1);
+    scan->click();
+    until([&] { return align->isEnabled(); });
+
+    auto *rotation = choice(window, "手动输入速率");
+    auto *rate = window.findChild<QDoubleSpinBox *>("rotationRate");
+    require(rate, "Missing field rotation rate");
+    rotation->setCurrentText("手动输入速率");
+    rate->setValue(5);
+    rotation->setCurrentText("自动图像测算 (推荐)");
+    require(rate->isReadOnly() && rate->value() == 0, "Automatic rotation inherited a manual rate");
+    align->click();
+    until([&] { return stack->isEnabled(); });
+    require(rate->value() == 0, "An undersized sequence reused a stale rotation estimate");
+    rotation->setCurrentText("经纬仪公式计算 (纬度/高度/方位)");
+    auto setAngle = [&](const QString &caption, double value) {
+        auto *spin = qobject_cast<QDoubleSpinBox *>(labeled<QLabel>(window, caption)->buddy());
+        require(spin, "Missing observing angle input");
+        spin->setValue(value);
+    };
+    setAngle("观测纬度", 0);
+    setAngle("目标高度角", 89.5);
+    setAngle("目标方位角", 0);
+    labeled<QPushButton>(window, "按天体位置计算速率")->click();
+    require(std::abs(rate->value() - 28.726) < .0005, "Near-zenith rate was clipped");
+    rotation->setCurrentText("手动输入速率");
+    require(rate->value() == 5, "Formula overwrote the saved manual rotation rate");
+    rotation->setCurrentText("关闭 (赤道仪 / 短时凌过)");
+
+    auto *keep = labeled<QLabel>(window, "保留比例")->parentWidget()->findChild<QSlider *>();
+    auto *filter = choice(window, "仅有效帧 (跳过剔除)");
+    auto *scrub = window.findChild<QSlider *>("playbackSlider");
+    require(keep && scrub && filter->itemText(1).contains("全局质量") && filter->itemText(1).contains("Top N%"),
+            "Playback filter must describe a global ranking");
+    filter->setCurrentIndex(1);
+    keep->setValue(70);
+    labeled<QLabel>(window, "70% (10 帧)");
+    require(scrub->maximum() == 9, "15 frames at 70% should retain 10, rounding ties to even");
+    filter->setCurrentIndex(0);
+
+    auto *width = window.findChild<QDoubleSpinBox *>("kernelWidth");
+    auto *timer = window.findChild<QTimer *>("kernelAdviceTimer");
+    auto *automatic = labeled<QCheckBox>(window, "配准/调参后自动推荐核参数");
+    require(width && timer, "Missing kernel controls");
+    width->setValue(.15);
+    automatic->setChecked(true);
+    choice(window, "3.0 ×")->setCurrentText("3.0 ×");
+    // Deliberately do not process events between changing scale and rebuilding.
+    require(timer->isActive() && stack->isEnabled(), "Expected a pending kernel recommendation");
+    stack->click();
+    until([&] { return save->isEnabled(); });
+    const auto applied = width->value();
+    require(applied > .15 && !timer->isActive(), "Immediate reconstruction skipped pending kernel advice");
+    const auto exported = dir.filePath("moon-immediate.fit");
+    exportThroughDialog(window, exported);
+    QFile file(exported);
+    require(file.open(QIODevice::ReadOnly), "Missing immediate reconstruction FITS");
+    const auto header = file.read(2880);
+    auto value = [&](const QByteArray &key) {
+        const auto offset = header.indexOf(key.leftJustified(8) + "= ");
+        require(offset >= 0, "Missing FITS keyword");
+        return header.mid(offset + 10, 20).trimmed().toDouble();
+    };
+    require(value("DRZSCALE") == 3 && value("DRZPARAM") == applied && value("NFRAMES") == 10,
+            "FITS parameters or selected count differ from the displayed settings");
+    auto *recommend = labeled<QPushButton>(window, "自动推荐");
+    recommend->click();
+    until([&] { return recommend->isEnabled(); });
+    require(width->value() == applied, "Immediate reconstruction and explicit recommendation disagree");
+
+    auto *exclude = labeled<QPushButton>(window, "剔除当前帧");
+    for (int i = 0; i < 15; ++i)
+        exclude->click();
+    require(!timer->isActive() && !scrub->isEnabled() && !stack->isEnabled() && !recommend->isEnabled() &&
+                !labeled<QPushButton>(window, "自动测算场旋")->isEnabled(),
+            "Excluding all frames left a pending recommendation or an actionable stage");
+    automatic->setChecked(false);
+    labeled<QPushButton>(window, "恢复全部")->click();
+    auto *view = choice(window, "单帧原始 / 验色");
+    if (!stack->isEnabled()) {
+        align->click();
+        until([&] { return stack->isEnabled(); });
+    }
+    view->setCurrentIndex(1);
+    choice(window, "自动 (推荐)")->setCurrentText("64 × 64 px");
+    require(view->currentText() == "单帧原始 / 验色" && !stack->isEnabled() && align->isEnabled(),
+            "Changing AP size left a stale aligned preview or reconstruction enabled");
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -227,6 +359,7 @@ int main(int argc, char **argv) {
     app.setStyle("Fusion");
 #endif
     try {
+        checkComparisonCanvas();
         QFile sheet(":/ui/theme.qss");
         require(sheet.open(QIODevice::ReadOnly), "Could not load the application theme");
         app.setStyleSheet(QString::fromUtf8(sheet.readAll()));
@@ -365,6 +498,8 @@ int main(int argc, char **argv) {
         require(tiff.open(QIODevice::ReadOnly) && tiff.read(4) == QByteArray("II*\0", 4), "Bad TIFF");
         checkComboLabels(window);
         checkPreviewToolbar(window, psf);
+        if (argc != 2)
+            checkLunarSettings(window, dir);
         std::puts("Qt workflow passed: source, cancel/retry, frame exclusion/restore, alignment, "
                   "reconstruction, playback, 5 previews and FITS/TIFF/PNG export.");
         return 0;

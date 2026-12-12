@@ -4,6 +4,7 @@
 #include <climits>
 #include <limits>
 #include <set>
+#include <stdexcept>
 #include <tuple>
 
 namespace astro {
@@ -111,11 +112,13 @@ KernelAdvice compactAdvice(const Sequence &seq, const Alignment &al, const Setti
     return out;
 }
 
+// sites() returns R, G1, G2, B. Either green lattice can cover a green pixel.
+constexpr std::array<int, 4> channelForSite{0, 1, 1, 2};
 struct Geometry {
     Point origin, interiorFirst, interiorLast;
     double co, si;
     int frame;
-    std::array<Point, 2> first, last;
+    std::array<Point, 4> first, last;
 };
 struct PatchInfo {
     std::vector<cv::Mat> spectra;
@@ -124,8 +127,27 @@ struct PatchInfo {
     Point lower{INFINITY, INFINITY}, upper{-INFINITY, -INFINITY};
     bool sky;
 };
+// Worker stripes only poll the thread-safe flag. Report cancellation on the
+// calling thread once all stripes have stopped, before consuming partial results.
+struct AdviceCancellation {
+    const Settings &settings;
+    std::atomic<bool> stopped{false};
+    bool poll() {
+        if (stopped.load(std::memory_order_relaxed))
+            return true;
+        if (!settings.cancelled || !settings.cancelled())
+            return false;
+        stopped.store(true, std::memory_order_relaxed);
+        return true;
+    }
+    void check() {
+        if (poll())
+            throw std::runtime_error("操作已取消");
+    }
+};
 bool hasHoles(const PatchInfo &patch, const Sampling &plan, cv::Size crop, cv::Size out, const Settings &s,
-              bool bayer, double param, const std::vector<Point> &angles, const Progress &progress) {
+              bool bayer, double param, const std::vector<Point> &angles, const Progress &progress,
+              AdviceCancellation &cancel) {
     const int pitch = bayer ? 2 : 1;
     const bool square = s.kernel == "square";
     if (!square && 2.5 * param - 1.e-10 >= pitch * .5 * patch.axisReach)
@@ -137,6 +159,8 @@ bool hasHoles(const PatchInfo &patch, const Sampling &plan, cv::Size crop, cv::S
     std::vector<Geometry> frames;
     frames.reserve(selected.windows.size());
     for (const Window &window : selected.windows) {
+        if (frames.size() % 256 == 0 && cancel.poll())
+            return false;
         Point first = high(Point(window.origin), {}),
               last =
                   low(Point(window.origin) + Point(plan.side, plan.side), Point(crop.width, crop.height)) -
@@ -150,11 +174,13 @@ bool hasHoles(const PatchInfo &patch, const Sampling &plan, cv::Size crop, cv::S
                    window.frame,
                    {},
                    {}};
-        for (int a = 0; a < (bayer ? 2 : 1); a++) {
-            Point site = pattern[a * 3];
+        for (int a = 0; a < (bayer ? 4 : 1); a++) {
+            Point site = pattern[a];
             g.first[a] = first + Point(mod(site.x - first.x, pitch), mod(site.y - first.y, pitch));
             g.last[a] = last - Point(mod(last.x - site.x, pitch), mod(last.y - site.y, pitch));
-            int c = 2 * a;
+            int c = channelForSite[a];
+            if (a == 2)
+                continue; // Both green sites share the same transform.
             Point shift = plan.colorOffset[c][window.frame];
             double factor = plan.colorScale[c];
             g.interiorFirst =
@@ -168,12 +194,40 @@ bool hasHoles(const PatchInfo &patch, const Sampling &plan, cv::Size crop, cv::S
     const int x0 = std::max(0, int(std::floor(lo.x))), y0 = std::max(0, int(std::floor(lo.y)));
     const int x1 = std::min(out.width, int(std::ceil(hi.x)) + 1),
               y1 = std::min(out.height, int(std::ceil(hi.y)) + 1);
+    // With translation alone, the CFA footprint repeats every pitch * scale
+    // output columns. Only skip repeats inside the intersection of *all*
+    // frames' valid interiors. At a cropped edge the available sites can change.
+    int skipBegin = x1, skipEnd = x1;
+    const double period = pitch * s.scale;
+    if (square && period == std::floor(period) && plan.colorScale[0] == 1 &&
+        plan.colorScale[2] == 1 && !frames.empty()) {
+        double first = x0, last = x1 - 1.;
+        for (const auto &g : frames) {
+            if (g.co != 1. || g.si != 0.) {
+                first = last;
+                break;
+            }
+            first = std::max(first, center.x + s.scale * (g.interiorFirst.x - g.origin.x));
+            last = std::min(last, center.x + s.scale * (g.interiorLast.x - g.origin.x));
+        }
+        if (last - first > period) {
+            skipBegin = int(std::ceil(first) + period);
+            skipEnd = int(std::floor(last)) + 1;
+        }
+    }
     for (int y = y0; y < y1; y++) {
+        if (cancel.poll())
+            return false;
         if ((y - y0) % 64 == 0)
             report(progress, 85, QStringLiteral("核验实际投影覆盖"));
         for (int x = x0; x < x1; x++) {
+            if (x == skipBegin) {
+                x = skipEnd;
+                if (x >= x1)
+                    break;
+            }
             Point p = (Point(x, y) - center) / s.scale;
-            bool seen = false, found[2]{false, !bayer};
+            bool seen = false, found[3]{false, !bayer, !bayer};
             for (const auto &g : frames) {
                 Point q = rotate(p, g.co, -g.si) + g.origin;
                 bool inside = q.x >= g.interiorFirst.x && q.x <= g.interiorLast.x &&
@@ -181,13 +235,13 @@ bool hasHoles(const PatchInfo &patch, const Sampling &plan, cv::Size crop, cv::S
                 seen |= inside;
                 double extent = std::abs(g.co) + std::abs(g.si);
                 if (!square && inside && 2.5 * param - 1e-10 >= pitch * .5 * extent) {
-                    found[0] = found[1] = true;
+                    found[0] = found[1] = found[2] = true;
                     break;
                 }
-                for (int a = 0; a < (bayer ? 2 : 1); a++)
-                    if (!found[a]) {
-                        int c = 2 * a;
-                        Point site = pattern[a * 3];
+                for (int a = 0; a < (bayer ? 4 : 1); a++)
+                    if (!found[channelForSite[a]]) {
+                        int c = channelForSite[a];
+                        Point site = pattern[a];
                         Point first = g.first[a], last = g.last[a];
                         if (first.x > last.x || first.y > last.y)
                             continue;
@@ -202,16 +256,16 @@ bool hasHoles(const PatchInfo &patch, const Sampling &plan, cv::Size crop, cv::S
                             for (int sx : {0, pitch}) {
                                 Point delta = low(last, high(first, left + Point(sx, sy))) - raw;
                                 Point rotated = rotate(delta, g.co, g.si);
-                                found[a] |=
+                                found[c] |=
                                     std::abs(rotated.x) <= projLimit && std::abs(rotated.y) <= projLimit &&
                                     (!square ||
                                      (std::abs(delta.x) <= rawLimit && std::abs(delta.y) <= rawLimit));
                             }
                     }
-                if (found[0] && found[1])
+                if (found[0] && found[1] && found[2])
                     break;
             }
-            if (seen && !(found[0] && found[1]))
+            if (seen && !(found[0] && found[1] && found[2]))
                 return true;
         }
     }
@@ -219,21 +273,22 @@ bool hasHoles(const PatchInfo &patch, const Sampling &plan, cv::Size crop, cv::S
 }
 KernelAdvice lunarAdvice(const Sequence &seq, const Alignment &al, const Settings &s, const Sampling &plan,
                          bool verify, const Progress &progress) {
+    AdviceCancellation cancel{s};
     const int grid = 32;
     bool bayer = isBayer(seq, s), gaussian = s.kernel == "gaussian";
     const int pitch = bayer ? 2 : 1, colors = bayer ? 2 : 1;
     bool rotated = std::any_of(plan.angles.begin(), plan.angles.end(),
                                [](double angle) { return std::abs(angle) > 1e-4; });
     bool transformed = rotated || plan.colorScale[0] != 1 || plan.colorScale[2] != 1;
+    const bool verifyCoverage = verify && (transformed || (bayer && !gaussian));
     auto widths = candidates(s, bayer);
-    if (!gaussian && transformed) {
+    if (!gaussian && (transformed || bayer)) {
         widths.push_back(1.3);
         widths.push_back(1.5);
     }
     cv::Size crop = seq.frames.front().raw.size(), out = s.outputSize;
     if (out.empty())
-        out = {std::max(64, iround(crop.width * s.scale) / 2 * 2),
-               std::max(64, iround(crop.height * s.scale) / 2 * 2)};
+        out = automaticOutputSize(crop, s.scale);
     const Point half(out.width / (2 * s.scale), out.height / (2 * s.scale));
     auto bsites = bayer ? sites(s.pattern) : std::array<cv::Point, 4>{};
     std::vector<Point> angles;
@@ -244,6 +299,7 @@ KernelAdvice lunarAdvice(const Sequence &seq, const Alignment &al, const Setting
     double drop = widths.back() / (*std::min_element(plan.colorScale.begin(), plan.colorScale.end()));
     double pad = gaussian ? 2.5 * drop : std::sqrt(2.) * drop * .5 + .5 / s.scale;
     for (size_t i = 0; i < plan.patches.size(); i++) {
+        cancel.check();
         if (i % 16 == 0)
             report(progress, int(20 * i / plan.patches.size()), QStringLiteral("统计 AP 投影相位"));
         const auto &ap = plan.patches[i];
@@ -317,6 +373,8 @@ KernelAdvice lunarAdvice(const Sequence &seq, const Alignment &al, const Setting
             [&](const cv::Range &range) {
                 cv::Mat convolution, response;
                 for (int i = range.start; i < range.end; ++i) {
+                    if (cancel.poll())
+                        return;
                     const auto &ap = patches[i];
                     double minWeight = INFINITY, var = 0;
                     for (int a = 0; a < colors; a++) {
@@ -335,6 +393,7 @@ KernelAdvice lunarAdvice(const Sequence &seq, const Alignment &al, const Setting
                 }
             },
             workers);
+        cancel.check();
         const int holes = int(std::count_if(minima.begin(), minima.end(), [](double v) { return v < 1e-6; }));
         return std::make_tuple(holes, percentile(variations, .90), percentile(minima, .1),
                                *std::min_element(minima.begin(), minima.end()));
@@ -357,14 +416,19 @@ KernelAdvice lunarAdvice(const Sequence &seq, const Alignment &al, const Setting
             break;
     }
     bool holes = false;
-    if (verify && transformed) {
+    if (verifyCoverage) {
         auto anyHoles = [&](double width) {
-            if (workers == 1)
-                return std::any_of(patches.begin(), patches.end(), [&](auto &ap) {
-                    return hasHoles(ap, plan, crop, out, s, bayer, width, angles, progress);
-                });
-            // Only the caller invokes the progress/cancellation callback. Limit speculative
-            // work on narrow kernels where the first failing patch ends the search.
+            if (workers == 1) {
+                for (const auto &ap : patches) {
+                    bool found = hasHoles(ap, plan, crop, out, s, bayer, width, angles, progress, cancel);
+                    cancel.check();
+                    if (found)
+                        return true;
+                }
+                return false;
+            }
+            // Only the caller invokes the progress callback. Limit speculative work
+            // on narrow kernels where the first failing patch ends the search.
             std::atomic<bool> found{false};
             for (int start = 0; start < count; start += workers * 2) {
                 report(progress, 85, QStringLiteral("核验实际投影覆盖"));
@@ -373,10 +437,11 @@ KernelAdvice lunarAdvice(const Sequence &seq, const Alignment &al, const Setting
                     [&](const cv::Range &range) {
                         for (int i = range.start; i < range.end && !found.load(std::memory_order_relaxed);
                              ++i)
-                            if (hasHoles(patches[i], plan, crop, out, s, bayer, width, angles, {}))
+                            if (hasHoles(patches[i], plan, crop, out, s, bayer, width, angles, {}, cancel))
                                 found.store(true, std::memory_order_relaxed);
                     },
                     workers);
+                cancel.check();
                 if (found.load(std::memory_order_relaxed))
                     return true;
             }
@@ -400,19 +465,24 @@ KernelAdvice lunarAdvice(const Sequence &seq, const Alignment &al, const Setting
             advice.cv = cv;
             advice.minRelative = worst;
         }
-        if (holes)
+        if (holes) {
             advice.minRelative = 0;
+            advice.reason = QStringLiteral("核 %1 仍在 AP 内区检出空洞，建议降低倍率或增加不同亚像素位置的帧")
+                                .arg(advice.width, 0, 'f', 2);
+            return advice;
+        }
+    }
+    QString coverage;
+    if (verifyCoverage) {
+        QString prefix = rotated ? QStringLiteral("消旋后") : transformed ? QStringLiteral("色差校正后") : QString();
+        coverage = QStringLiteral("，%1AP 内区覆盖通过").arg(prefix);
     }
     advice.reason =
         QStringLiteral("推荐核 %1，%2 个 AP，权重 CV P90 %3%4")
             .arg(advice.width, 0, 'f', 2)
             .arg(patches.size())
             .arg(advice.cv, 0, 'f', 2)
-            .arg(!verify || !transformed
-                     ? QString()
-                     : QStringLiteral("，%1 AP 内区%2")
-                           .arg(rotated ? QStringLiteral("消旋后") : QStringLiteral("色差校正后"),
-                                holes ? QStringLiteral("检出空洞") : QStringLiteral("覆盖通过")));
+            .arg(coverage);
     return advice;
 }
 
@@ -429,12 +499,7 @@ KernelAdvice recommendKernel(const Sequence &seq, const Alignment &al, const Set
     if (!al.aps.empty())
         return lunarAdvice(seq, al, s, select(seq, al, s, observer), true, observer);
     auto idx = included(seq);
-    if (idx.size() > 1 && s.keep < 1) {
-        std::stable_sort(idx.begin(), idx.end(),
-                         [&](int a, int b) { return al.scores.at(a) < al.scores.at(b); });
-        int n = std::clamp(iround(idx.size() * s.keep), 1, int(idx.size()));
-        idx.erase(idx.begin(), idx.end() - n);
-    }
+    retainTopFrames(idx, seq, &al, s.keep);
     return compactAdvice(seq, al, s, idx);
 }
 KeepAdvice recommendKeep(const Sequence &data, const Alignment &al, const Settings &s,
@@ -508,8 +573,10 @@ KeepAdvice recommendKeep(const Sequence &data, const Alignment &al, const Settin
             curve.push_back(column.empty() ? 0. : percentile(std::move(column), .5));
         }
     } else {
+        // Ties at the cutoff use the same later frames as retainTopFrames.
         std::stable_sort(valid.begin(), valid.end(),
-                         [&](int a, int b) { return al.scores.at(a) > al.scores.at(b); });
+                         [&](int a, int b) { return al.scores.at(a) < al.scores.at(b); });
+        std::reverse(valid.begin(), valid.end());
         for (int k : valid)
             curve.push_back(al.scores.at(k));
     }
@@ -525,7 +592,7 @@ KeepAdvice recommendKeep(const Sequence &data, const Alignment &al, const Settin
     } else {
         int minKeep = std::min(clean, lunar ? (bayer ? 20 : 10) : (bayer ? 24 : 12));
         for (int p : {10, 15, 20, 25, 30, 35, 40, 50, 60, 70, 80, 90})
-            if ((!lunar || p >= 15) && p <= maxPct && std::max(1, iround(local * p / 100.)) >= minKeep)
+            if ((!lunar || p >= 15) && p <= maxPct && retainedFrameCount(local, p / 100.) >= minKeep)
                 percents.insert(p);
         percents.insert(maxPct);
     }
@@ -536,7 +603,7 @@ KeepAdvice recommendKeep(const Sequence &data, const Alignment &al, const Settin
     std::vector<Candidate> cs;
     for (int p : percents) {
         report(progress, int(100 * cs.size() / percents.size()), QStringLiteral("评估保留比例 %1%").arg(p));
-        int count = std::max(1, iround(local * p / 100.));
+        int count = retainedFrameCount(local, p / 100.);
         KernelAdvice advice;
         if (lunar) {
             Settings setting = s;

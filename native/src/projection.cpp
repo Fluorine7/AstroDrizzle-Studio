@@ -2,6 +2,7 @@
 #include "math.hpp"
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <limits>
 #include <type_traits>
 
@@ -309,24 +310,48 @@ void centers(std::vector<double> &result, int start, int count, int stride, doub
 template <class T>
 void extractSite(cv::Mat &plane, const cv::Mat &source, const PlaneSite &site, cv::Size size, int stride,
                  double alpha) {
-    plane.create(size, source.depth());
+    plane.create(size, cv::traits::Depth<T>::value);
     const int channels = source.channels();
-    int channel = channels == 3 ? site.channel : 0;
+    const int channel = channels == 3 ? site.channel : 0;
     const float norm = float(1. / alpha);
-    for (int y = 0; y < plane.rows; ++y) {
-        const T *src = source.ptr<T>(y * stride + site.xy.y) + site.xy.x * channels + channel;
-        T *dst = plane.ptr<T>(y);
-        for (int x = 0; x < plane.cols; ++x) {
-            if constexpr (std::is_same_v<T, float>)
-                dst[x] = src[x * stride * channels] * norm;
-            else
-                dst[x] = src[x * stride * channels] / alpha;
+    // Read only this site's samples. Convert before normalizing, just as the
+    // whole-window convertTo did, including float rounding for scaled FITS.
+    auto gather = [&](const cv::Mat &raw, auto sample) {
+        using Pixel = decltype(sample);
+        for (int y = 0; y < plane.rows; ++y) {
+            const Pixel *src = raw.ptr<Pixel>(y * stride + site.xy.y) + site.xy.x * channels + channel;
+            T *dst = plane.ptr<T>(y);
+            for (int x = 0; x < plane.cols; ++x) {
+                const T value = static_cast<T>(src[x * stride * channels]);
+                if constexpr (std::is_same_v<T, float>)
+                    dst[x] = value * norm;
+                else
+                    dst[x] = value / alpha;
+            }
         }
+    };
+    switch (source.depth()) {
+    case CV_8U:
+        return gather(source, uint8_t{});
+    case CV_16U:
+        return gather(source, uint16_t{});
+    case CV_16S:
+        return gather(source, int16_t{});
+    case CV_32S:
+        return gather(source, int32_t{});
+    case CV_32F:
+        return gather(source, float{});
+    case CV_64F:
+        return gather(source, double{});
+    default:
+        cv::Mat converted;
+        source.convertTo(converted, plane.depth());
+        gather(converted, T{});
     }
 }
 
 struct WindowScratch {
-    cv::Mat source, values;
+    cv::Mat values;
     std::vector<double> xs, ys;
     SplatScratch splat;
 };
@@ -339,8 +364,8 @@ bool projectWindow(Image &out, const Frame &frame, const Patch &patch, const Win
     const cv::Rect observed = cv::Rect(window.origin, cv::Size(plan.side, plan.side)) & sensorRect;
     if (observed.empty())
         return false;
-    auto &[source, values, xs, ys, buffers] = scratch;
-    frame.raw(observed).convertTo(source, rotated ? CV_64F : CV_32F);
+    auto &[values, xs, ys, buffers] = scratch;
+    const cv::Mat source = frame.raw(observed);
     const double angle = rotated ? plan.angles[k] * (pi / 180) : 0;
     bool hit = false;
     for (const auto &site : sites) {
@@ -455,15 +480,8 @@ Image projectLunar(const Sequence &seq, const Alignment &alignment, const Sampli
     if (channels != 1 && channels != 3)
         throw std::invalid_argument("不支持的通道数量");
     cv::Size size = settings.outputSize;
-    if (size == cv::Size{}) {
-        const auto scaled = [&](int side) {
-            double n = std::nearbyint(settings.scale * side);
-            if (!(n >= 1 && n <= std::numeric_limits<int>::max()))
-                throw std::length_error("输出画幅尺寸超出范围");
-            return int(n);
-        };
-        size = {scaled(raw.cols), scaled(raw.rows)};
-    }
+    if (size == cv::Size{})
+        size = automaticOutputSize(raw.size(), settings.scale);
     if (size.empty())
         throw std::invalid_argument("输出画幅为空");
     // Guard the full numerator/weight store before allocating any of its planes.

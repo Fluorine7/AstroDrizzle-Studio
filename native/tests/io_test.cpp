@@ -5,9 +5,11 @@
 #include <QDir>
 #include <QTemporaryDir>
 #include <QtEndian>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 
 namespace {
 void expect(bool condition, const char *msg) {
@@ -125,6 +127,123 @@ void testFits(const QDir &root) {
     }
 }
 
+void writeFitsRow(const QString &path, int bits, const QByteArray &fields, const QByteArray &pixels) {
+    const auto width = pixels.size() / (std::abs(bits) / 8);
+    const auto header = card("SIMPLE", "T") + card("BITPIX", QByteArray::number(bits)) + card("NAXIS", "2") +
+                        card("NAXIS1", QByteArray::number(width)) + card("NAXIS2", "1") + fields + "END";
+    writeFile(path, header.leftJustified(2880) + pixels.leftJustified(2880, '\0'));
+}
+
+void testFitsScaling(const QDir &root) {
+    const auto path = root.filePath("scaled.fit");
+    const auto codes = QByteArray::fromHex("8000c00000007fff");
+    writeFitsRow(path, 16, {}, codes);
+    expect(astro::load(path).rawMax == 65535, "unscaled 16-bit convention changed");
+    for (bool reverse : {false, true}) {
+        const auto fields = card("BSCALE", reverse ? "-1D-5" : "1D-5") +
+                            card("BZERO", reverse ? "0.32767" : "0.32768");
+        writeFitsRow(path, 16, fields, codes);
+        auto data = astro::load(path);
+        expect(std::abs(data.rawMax - .65535) < 1e-10, "FITS physical upper bound");
+        astro::Image image;
+        data.frames[0].raw.convertTo(image.planes.emplace_back(), CV_32F, 1. / data.rawMax);
+        const auto file = root.filePath("scaled.tif");
+        astro::saveImage(file, image);
+        const auto strip = readFile(file).right(8);
+        const int samples[]{0, 16384, 32768, 65535};
+        for (int i = 0; i < 4; ++i)
+            expect(qFromLittleEndian<quint16>(strip.constData() + 2 * i) ==
+                       (reverse ? 65535 - samples[i] : samples[i]),
+                   "scaled FITS lost tonal range in TIFF");
+    }
+    writeFitsRow(path, 8, card("BSCALE", "-0.01") + card("BZERO", "2.55"), QByteArray::fromHex("00ff"));
+    expect(astro::load(path).rawMax == 2.55, "FITS negative 8-bit scale");
+}
+
+void testScaledLunarExport(const QDir &root) {
+    QDir dir(root.filePath("scaled-lunar"));
+    expect(dir.mkpath("."), "mkdir");
+    const auto header = card("SIMPLE", "T") + card("BITPIX", "16") + card("NAXIS", "2") +
+                        card("NAXIS1", "96") + card("NAXIS2", "96") +
+                        card("BZERO", "0.32768") + card("BSCALE", "1D-5") + "END";
+    for (int k = 0; k < 5; ++k) {
+        QByteArray pixels(96 * 96 * 2, Qt::Uninitialized);
+        for (int y = 0; y < 96; ++y)
+            for (int x = 0; x < 96; ++x) {
+                const int col = (x - k + 96) % 96;
+                const double signal = 15000 * std::sin(.17 * col + .11 * y) +
+                                      14000 * std::cos(.13 * col - .09 * y);
+                qToBigEndian<qint16>(qint16(signal), pixels.data() + 2 * (y * 96 + x));
+            }
+        writeFile(dir.filePath(QString::number(k) + ".fit"),
+                  header.leftJustified(2880) + pixels.leftJustified(7 * 2880, '\0'));
+    }
+    astro::Settings s;
+    s.pattern.clear();
+    s.keep = 1;
+    auto data = astro::load(dir.path());
+    astro::extract(data, s);
+    auto a = astro::align(data, s);
+    const auto result = astro::project(data, a, astro::select(data, a, s), s);
+    const auto file = root.filePath("lunar.tif");
+    astro::saveImage(file, result);
+    const auto pixels = readFile(file).right(192 * 192 * 2);
+    std::vector<bool> levels(65536);
+    for (int i = 0; i < pixels.size(); i += 2)
+        levels[qFromLittleEndian<quint16>(pixels.constData() + i)] = true;
+    expect(std::count(levels.begin(), levels.end(), true) > 10000, "Scaled lunar TIFF lost dynamic range");
+}
+
+void testInvalidFitsPixels(const QDir &root) {
+    QDir dir(root.filePath("invalid"));
+    expect(dir.mkpath("."), "mkdir");
+    writeFitsRow(dir.filePath("nan.fit"), -32, card("DATAMAX", "999"), QByteArray::fromHex("7fc00000"));
+    try {
+        astro::load(dir.path());
+        throw std::logic_error("all-invalid FITS accepted");
+    } catch (const astro::NoFitsFrames &e) {
+        const auto message = QString::fromUtf8(e.what());
+        expect(message.contains("nan.fit") && message.contains("NaN"), "missing bad FITS filename or reason");
+    }
+    writeFitsRow(dir.filePath("inf.fit"), -32, {}, QByteArray::fromHex("7f800000"));
+    writeFitsRow(dir.filePath("valid.fit"), -32, {}, QByteArray::fromHex("40000000"));
+    const auto data = astro::load(dir.path());
+    expect(data.frames.size() == 1 && data.frames[0].name == "valid.fit" && data.rawMax == 2. &&
+               data.skippedFiles.size() == 2,
+           "invalid FITS pixels or DATAMAX leaked into the sequence");
+    const auto path = root.filePath("blank.fit");
+    for (bool scaled : {false, true}) {
+        const auto fields = card("BLANK", "-32768") + (scaled ? card("BZERO", "32768") : QByteArray());
+        writeFitsRow(path, 16, fields, QByteArray::fromHex("00008000"));
+        try {
+            astro::load(path);
+            throw std::logic_error("FITS BLANK accepted");
+        } catch (const astro::NoFitsFrames &e) {
+            expect(QString::fromUtf8(e.what()).contains("BLANK"), "BLANK not tested before scaling");
+        }
+    }
+}
+
+void testFitsGroups(const QDir &root) {
+    QDir dir(root.filePath("groups"));
+    expect(dir.mkpath("."), "mkdir");
+    const auto rggb = card("BAYERPAT", "'RGGB'"), bggr = card("BAYERPAT", "'BGGR'");
+    for (int i = 0; i < 8; ++i)
+        writeFitsRow(dir.filePath(QString("a%1.fit").arg(i)), 8, i < 4 ? rggb : bggr, "1234");
+    for (int i = 0; i < 7; ++i)
+        writeFitsRow(dir.filePath(QString("b%1.fit").arg(i)), 8, i ? rggb : QByteArray(), "123456");
+    auto data = astro::load(dir.path());
+    expect(data.frames.size() == 7 && data.sensor.width == 6 && data.detectedPattern == "RGGB" &&
+               data.skippedFiles.size() == 8,
+           "FITS selection must count compatible Bayer frames including untagged ones");
+    for (int i = 0; i < 4; ++i)
+        writeFitsRow(dir.filePath(QString("b%1.fit").arg(i)), 8, card("BLANK", "49") + rggb, "123456");
+    data = astro::load(dir.path());
+    expect(data.frames.size() == 4 && data.sensor.width == 4 && data.detectedPattern == "RGGB" &&
+               data.skippedFiles.size() == 11,
+           "FITS group selection did not account for invalid samples");
+}
+
 void testOutputs(const QDir &dir) {
     astro::Image image;
     image.detailFrames = 3;
@@ -230,6 +349,18 @@ void testSpill(const QDir &dir) {
     seq.sensor = cv::Size(4, 4);
     auto cacheNames = [&] { return dir.entryList({"astrodrizzle-*.raw"}, QDir::Files | QDir::Hidden); };
     const auto before = cacheNames();
+    // Exaggerate only the header count. A single 16-byte frame suffices to
+    // verify that preflight happens before any cache payload is written.
+    try {
+        astro::Sequence large;
+        large.sensor = seq.sensor;
+        astro::io::FrameSink sink(large, std::numeric_limits<qint64>::max() / 16, 20);
+        append(sink, 19);
+        throw std::logic_error("unavailable cache space was not detected");
+    } catch (const std::runtime_error &e) {
+        expect(QString::fromUtf8(e.what()).contains("MiB"), "cache size not reported");
+    }
+    expect(cacheNames() == before, "preflight failure left a cache file");
     try {
         astro::io::FrameSink sink(seq, 100, 20);
         append(sink, 21);
@@ -256,6 +387,10 @@ int main(int argc, char **argv) {
         testPalettedAvi(dir, 3, false);
         testSer(dir);
         testFits(dir);
+        testFitsScaling(dir);
+        testScaledLunarExport(dir);
+        testInvalidFitsPixels(dir);
+        testFitsGroups(dir);
         testOutputs(dir);
         testSpill(QDir(QDir::tempPath()));
         std::cout << "AVI, SER, FITS, linear export, cancellation and mapped lifetime checks passed\n";

@@ -2,10 +2,48 @@
 #include "compact.hpp"
 #include "lunar_registration.hpp"
 #include "splat.hpp"
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace astro {
+cv::Size automaticOutputSize(cv::Size crop, double scale) {
+    auto side = [scale](int input) {
+        const double n = std::nearbyint(scale * input);
+        if (!(n >= 1 && n <= std::numeric_limits<int>::max()))
+            throw std::length_error("输出画幅尺寸超出范围");
+        return std::max(64, int(n) / 2 * 2);
+    };
+    return {side(crop.width), side(crop.height)};
+}
+
+int retainedFrameCount(int available, double fraction) {
+    if (available <= 0)
+        return 0;
+    if (!std::isfinite(fraction))
+        throw std::invalid_argument("保留比例无效");
+    fraction = std::clamp(fraction, .01, 1.);
+    // Multiply whole percentages before division so half-frame ties are exact,
+    // including fractions supplied as 70 * .01. Keep fractional CLI values.
+    const double percent = std::round(fraction * 100);
+    const double count = std::abs(fraction * 100 - percent) < 1e-12
+                             ? available * percent / 100.
+                             : available * fraction;
+    return std::max(1, int(std::nearbyint(count)));
+}
+
+void retainTopFrames(std::vector<int> &indices, const Sequence &seq, const Alignment *alignment,
+                     double fraction) {
+    const int count = retainedFrameCount(int(indices.size()), fraction);
+    if (count == int(indices.size()))
+        return;
+    auto score = [&](int k) { return alignment ? alignment->scores.at(k) : seq.frames.at(k).lap; };
+    // Preserve compact projection's accumulation order, including ties at the cutoff.
+    std::stable_sort(indices.begin(), indices.end(), [&](int a, int b) { return score(a) < score(b); });
+    indices.erase(indices.begin(), indices.end() - count);
+}
+
 Alignment align(const Sequence &data, const Settings &settings, const Progress &progress) {
     if (data.frames.empty())
         throw std::invalid_argument("No frames to align");

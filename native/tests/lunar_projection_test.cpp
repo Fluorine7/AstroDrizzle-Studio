@@ -68,6 +68,8 @@ void testReferenceResult(const Baseline &expected) {
     auto &s = f.settings;
     s.kernel = expected.kernel;
     s.scale = expected.scale;
+    // The Python fixture uses a deliberately tiny canvas, below the automatic minimum.
+    s.outputSize = {int(16 * s.scale), int(12 * s.scale)};
     s.epochOffset = expected.angle;
     auto plan = selectLunar(f.seq, f.alignment, s);
     std::vector<std::vector<int>> selected;
@@ -120,6 +122,16 @@ void testMonoAndDecodedRGB() {
 
 void testAbortAndDimensions() {
     Fixture f;
+    check(automaticOutputSize({128, 126}, 2.5) == cv::Size(320, 314), "Odd output height");
+    check(automaticOutputSize({16, 32}, 1.5) == cv::Size(64, 64), "Minimum output size");
+    check(retainedFrameCount(15, .70) == 10 && retainedFrameCount(15, 70 * .01) == 10 &&
+              retainedFrameCount(25, .70) == 18 && retainedFrameCount(0, .9) == 0 &&
+              retainedFrameCount(1000, .543) == 543,
+          "Keep fractions must round consistently without losing fractional CLI precision");
+    std::vector<int> indices{0, 1, 2, 3};
+    f.alignment.scores = {12., 11., 11., 10.};
+    retainTopFrames(indices, f.seq, &f.alignment, .5);
+    check(indices == std::vector<int>{2, 0}, "Compact cutoff ties and summation order");
     auto plan = selectLunar(f.seq, f.alignment, f.settings);
     bool stopped = false;
     struct Cancelled {};
@@ -172,18 +184,68 @@ void testInteriorSkyBudget() {
 
 void testTapOrder() {
     // The -1 tap must precede both zero taps, with ties kept in sensor order.
-    // These exactly representable floats expose a one-unit rounding difference.
+    // At +2^24 adding 1 rounds away, but at -2^24 it is exact. Both signs are
+    // needed to catch a reversed tap order and a reversed tie independently.
     const std::vector<double> coords{0., 0., 1.}, single{0.};
-    const cv::Mat samples = (cv::Mat_<float>(1, 3) << 16777216.f, 1.f, -16777216.f);
-    for (bool vertical : {false, true}) {
-        cv::Mat values = samples;
-        if (vertical)
-            values = samples.t();
-        cv::Mat1f sum(1, 1, 0.f), weight(1, 1, 0.f);
-        splat(sum, weight, values, {}, vertical ? single : coords, vertical ? coords : single, false, 1, 0,
-              "square", 3, 1, 1);
-        check(sum(0, 0) == 1.f && weight(0, 0) == 3.f, "Overlapping taps changed accumulation order");
+    for (float large : {16777216.f, -16777216.f}) {
+        const cv::Mat samples(cv::Matx13f{large, 1.f, -large});
+        for (bool vertical : {false, true}) {
+            cv::Mat values = samples;
+            if (vertical)
+                values = samples.t();
+            cv::Mat1f sum(1, 1, 0.f), weight(1, 1, 0.f);
+            splat(sum, weight, values, {}, vertical ? single : coords, vertical ? coords : single, false, 1,
+                  0, "square", 3, 1, 1);
+            check(sum(0, 0) == 1.f && weight(0, 0) == 3.f, "Overlapping taps changed accumulation order");
+        }
     }
+}
+
+void testNativeSampleConversion() {
+    // Include signed FITS, 32-bit values beyond exact float integer precision,
+    // fractional scaled FITS and interleaved decoded RGB. Use non-contiguous ROIs.
+    struct Input {
+        int type;
+        double scale, offset;
+    };
+    const int initial = cv::getNumThreads();
+    for (auto input : {Input{CV_16U, 251., 37.}, Input{CV_16S, 249., -31000.},
+                       Input{CV_32S, 1234567., -123456789.}, Input{CV_32F, .731, -23.45},
+                       Input{CV_64F, .731, -23.45}, Input{CV_16UC3, 201., 29.}}) {
+        Fixture f;
+        f.settings.scale = 2.5;
+        if (CV_MAT_CN(input.type) == 3)
+            f.settings.pattern.clear();
+        for (auto &frame : f.seq.frames) {
+            cv::Mat padded(frame.raw.rows + 1, frame.raw.cols + 2, input.type);
+            auto roi = padded(cv::Rect(1, 1, frame.raw.cols, frame.raw.rows));
+            if (roi.channels() == 3) {
+                cv::Mat rgb;
+                cv::merge(std::vector<cv::Mat>{frame.raw, frame.raw / 2, 255 - frame.raw}, rgb);
+                frame.raw = rgb;
+            }
+            frame.raw.convertTo(roi, roi.depth(), input.scale, input.offset);
+            frame.raw = roi;
+        }
+        for (double angle : {0., 13.}) {
+            f.settings.epochOffset = angle;
+            const auto plan = selectLunar(f.seq, f.alignment, f.settings);
+            auto converted = f.seq;
+            for (auto &frame : converted.frames)
+                frame.raw.convertTo(frame.raw, angle == 0 ? CV_32F : CV_64F);
+            cv::setNumThreads(1);
+            const auto reference = projectLunar(converted, f.alignment, plan, f.settings, {});
+            cv::setNumThreads(4);
+            const auto actual = projectLunar(f.seq, f.alignment, plan, f.settings, {});
+            for (int c = 0; c < 3; ++c) {
+                check(cv::norm(actual.planes[c], reference.planes[c], cv::NORM_INF) == 0,
+                      "Site conversion changed normalized samples");
+                check(cv::norm(actual.weights[c], reference.weights[c], cv::NORM_INF) == 0,
+                      "Site conversion changed coverage");
+            }
+        }
+    }
+    cv::setNumThreads(initial);
 }
 
 void testParallelPasses() {
@@ -254,6 +316,7 @@ int main() {
         testAbortAndDimensions();
         testInteriorSkyBudget();
         testTapOrder();
+        testNativeSampleConversion();
         testParallelPasses();
         return 0;
     } catch (const std::exception &error) {

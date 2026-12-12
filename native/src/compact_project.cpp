@@ -14,9 +14,7 @@ Image projectCompact(const Sequence &data, const Alignment &ar, const Settings &
         !std::isfinite(s.kernelWidth) || s.kernelWidth <= 0)
         throw std::invalid_argument("投影参数无效");
     int h = data.frames[0].raw.rows, w = data.frames[0].raw.cols;
-    cv::Size out = s.outputSize.empty()
-                       ? cv::Size(int(std::nearbyint(w * s.scale)), int(std::nearbyint(h * s.scale)))
-                       : s.outputSize;
+    const auto out = s.outputSize == cv::Size{} ? automaticOutputSize({w, h}, s.scale) : s.outputSize;
     if (out.empty())
         throw std::invalid_argument("输出画幅无效");
     std::vector<int> selected;
@@ -29,12 +27,8 @@ Image projectCompact(const Sequence &data, const Alignment &ar, const Settings &
         }
     if (selected.empty())
         throw std::invalid_argument("没有可用帧");
-    size_t keep = std::max(1, int(std::nearbyint(selected.size() * std::clamp(s.keep, .01, 1.))));
-    if (keep < selected.size()) {
-        std::stable_sort(selected.begin(), selected.end(),
-                         [&](int l, int r) { return ar.scores[l] < ar.scores[r]; });
-        selected.erase(selected.begin(), selected.end() - keep);
-    }
+    retainTopFrames(selected, data, &ar, s.keep);
+    const size_t keep = selected.size();
     std::vector<double> score;
     for (int k : selected)
         score.push_back(ar.scores[k]);
@@ -125,17 +119,18 @@ Image projectCompact(const Sequence &data, const Alignment &ar, const Settings &
         }
         report(observer, int(90 * (j + 1) / keep), QStringLiteral("原始像素 Drizzle 投影"));
     }
-    bool coverage = false;
     for (int c = 0; c < planes; c++) {
         auto &img = result.planes[c];
         auto &weight = result.weights[c];
-        coverage |= maximum(weight) > 1.e-12;
+        if (!(maximum(weight) > 1.e-12)) {
+            if (planes == 1)
+                throw std::runtime_error("重建无有效覆盖");
+            throw std::runtime_error(std::string(1, "RGB"[c]) + " 通道无有效覆盖，请检查掩膜和输出画幅");
+        }
         cv::divide(img, weight, img);
         img.setTo(0, weight <= 1.e-12);
         img /= float(std::max(data.rawMax, 1.e-6));
     }
-    if (!coverage)
-        throw std::runtime_error("重建无有效覆盖");
     result.used = int(keep);
     if (s.mode == Mode::Transit && s.smoothChroma && bayer && s.correctColor)
         smoothChroma(result, s.scale);

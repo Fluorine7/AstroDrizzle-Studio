@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <opencv2/imgproc.hpp>
 
@@ -42,6 +43,24 @@ astro::Sequence makeSequence() {
         seq.frames.push_back(std::move(f));
     }
     return seq;
+}
+
+void testNonfiniteLocalShift() {
+    auto seq = makeSequence();
+    cv::Mat ref;
+    seq.frames.front().raw.convertTo(ref, CV_32F);
+    astro::AP ap;
+    ap.center = {48, 48};
+    ap.shifts.resize(seq.frames.size());
+    std::vector<double> alphas(seq.frames.size(), 1.);
+    alphas[1] = std::numeric_limits<double>::quiet_NaN();
+    try {
+        astro::lunar::fitLocal(ap, seq, ref, "", 32, {0, 1},
+                              std::vector<astro::Point>(seq.frames.size()), alphas);
+    } catch (const std::runtime_error &) {
+        return;
+    }
+    throw std::runtime_error("Nonfinite local fit reached the sampling stage");
 }
 
 void testLocalFitAndRejectedFrames() {
@@ -279,6 +298,7 @@ void testAutomaticAPArea() {
 
 int main() {
     try {
+        testNonfiniteLocalShift();
         testLocalFitAndRejectedFrames();
         testFlatSurface();
         testPhaseCorrelationOnOverlapSizes();

@@ -18,6 +18,8 @@ class AstroCanvas : public QWidget {
     explicit AstroCanvas(QWidget *);
     void showImage(QImage, std::vector<cv::Mat>, bool fit, bool crosshair,
                    std::vector<std::pair<QRectF, bool>> grid = {});
+    void showComparison(QImage single, const std::shared_ptr<astro::Image> &result, double scale,
+                        int stretch, std::array<double, 3> balance, bool reset);
     void fit();
     void magnify(double scale);
     std::function<void(const QString &)> info;
@@ -34,6 +36,13 @@ class AstroCanvas : public QWidget {
 
   private:
     QImage image;
+    // Comparison uses two separate images and a virtual canvas. Only the left side plays.
+    QImage singleFrame;
+    std::weak_ptr<astro::Image> comparedResult;
+    std::array<double, 3> comparedBalance{};
+    int comparedStretch = -1;
+    double singleScale = 1;
+    QSizeF contentSize() const;
     std::vector<cv::Mat> linear;
     std::vector<std::pair<QRectF, bool>> boxes;
     QPointF offset;

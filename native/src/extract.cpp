@@ -1,5 +1,6 @@
 #include "math.hpp"
 #include "compact.hpp"
+#include <optional>
 #include <opencv2/imgproc.hpp>
 namespace astro {
 cv::Mat green(const cv::Mat &raw, const std::string &pattern) {
@@ -145,7 +146,7 @@ void extract(Sequence &data, const Settings &s, const Progress &observer) {
     std::vector<cv::Mat> bins(batch);
     std::vector<Point> shifts(batch);
     bins[0] = binMean(data.frames.front().raw, bin, true);
-    PhaseReference anchor(bins[0]);
+    std::optional<PhaseReference> anchor(std::in_place, bins[0]);
     Point anchorShift{};
     finish(data.frames.front(), bins[0], {});
     bins[0].release();
@@ -153,8 +154,9 @@ void extract(Sequence &data, const Settings &s, const Progress &observer) {
         report(observer, int(100 * done / data.frames.size()), QStringLiteral("月面提取与追踪"));
     };
     progress(1);
-    for (size_t start = 1; start < data.frames.size(); start += batch) {
-        const int count = int(std::min<size_t>(batch, data.frames.size() - start));
+    int nextBatch = batch;
+    for (size_t start = 1; start < data.frames.size();) {
+        const int count = int(std::min<size_t>(nextBatch, data.frames.size() - start));
         auto run = [&](const auto &work) {
             if (count == 1)
                 return work(0);
@@ -168,16 +170,16 @@ void extract(Sequence &data, const Settings &s, const Progress &observer) {
         };
         run([&](int i) {
             bins[i] = binMean(data.frames[start + i].raw, bin, true);
-            shifts[i] = anchor.measure(bins[i], count == 1);
+            shifts[i] = anchor->measure(bins[i], count == 1);
         });
         // Commit tracking decisions in capture order. A large jump invalidates only
         // the speculative measurements after it, not the already binned pixels.
         bool changed = false;
         for (int i = 0; i < count; ++i) {
-            const Point delta = changed ? anchor.measure(bins[i]) : shifts[i];
+            const Point delta = changed ? anchor->measure(bins[i]) : shifts[i];
             shifts[i] = anchorShift + delta * bin;
             if (cv::norm(delta) > .2 * std::min(bins[i].rows, bins[i].cols)) {
-                anchor = PhaseReference(bins[i]);
+                anchor.emplace(bins[i]); // Release the old FFT storage before rebuilding.
                 anchorShift = shifts[i];
                 changed = true;
             }
@@ -186,7 +188,10 @@ void extract(Sequence &data, const Settings &s, const Progress &observer) {
             finish(data.frames[start + i], bins[i], shifts[i]);
             bins[i].release();
         });
-        progress(start + count);
+        // After a jump, establish a stable reference before speculating on a full batch.
+        nextBatch = changed ? 1 : std::min(batch, 2 * count);
+        start += count;
+        progress(start);
     }
 }
 } // namespace astro

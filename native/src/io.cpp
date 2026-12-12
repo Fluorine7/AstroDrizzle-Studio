@@ -5,10 +5,12 @@
 #include <QFileInfo>
 #include <QHash>
 #include <QRegularExpression>
+#include <QStorageInfo>
 #include <QtEndian>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <optional>
 #include <tuple>
@@ -29,12 +31,39 @@ static cv::Mat mappedPlane(cv::Size size, int type, uchar *address, std::shared_
     return view;
 }
 
+void FrameSink::checkSpace(qint64 frameBytes) {
+    constexpr qint64 mib = 1LL << 20;
+    constexpr qint64 reserve = 512 * mib;
+    if (frameBytes > bytesUntilCheck) {
+        // Use the temp volume, not the input volume. The previous recording
+        // can still be mapped while the replacement is being decoded.
+        const QString path = QDir::tempPath();
+        const QStorageInfo volume(path);
+        const qint64 available = volume.bytesAvailable();
+        const qint64 required = std::max(frameBytes, expectedBytes - file->pos());
+        bytesUntilCheck = 64 * mib;
+        if (volume.isValid() && volume.isReady() && available >= 0) {
+            if (available - reserve < required)
+                fail(QStringLiteral("临时目录 %1 空间不足。帧缓存至少还需 %2 MiB，可用 %3 MiB，"
+                                    "另需保留 %4 MiB。")
+                         .arg(QDir::toNativeSeparators(path))
+                         .arg(1 + (required - 1) / mib)
+                         .arg(available / mib)
+                         .arg(reserve / mib));
+            bytesUntilCheck = std::min(bytesUntilCheck, available - reserve);
+        }
+    }
+    bytesUntilCheck -= frameBytes;
+}
+
 void FrameSink::spill(Frame &frame) {
     const cv::Mat &mat = frame.raw;
     const qint64 rowBytes = checkedSize(mat.cols, mat.elemSize());
+    const qint64 frameBytes = checkedSize(mat.rows, rowBytes);
+    checkSpace(frameBytes);
     layout.emplace_back(file->pos(), mat.type());
     if (mat.isContinuous()) {
-        writeAll(*file, reinterpret_cast<const char *>(mat.data), checkedSize(mat.rows, rowBytes));
+        writeAll(*file, reinterpret_cast<const char *>(mat.data), frameBytes);
     } else {
         for (int y = 0; y < mat.rows; ++y)
             writeAll(*file, mat.ptr<char>(y), rowBytes);
@@ -47,6 +76,10 @@ void FrameSink::append(Frame frame) {
         fail(QStringLiteral("帧尺寸与序列不一致"));
     const qint64 bytes = checkedSize(frame.raw.total(), frame.raw.elemSize());
     if (!file && (bytes > memoryLimit - stored || estimatedFrames > memoryLimit / bytes)) {
+        // Estimate with decoded storage, including promoted FITS doubles.
+        expectedBytes = stored + bytes;
+        if (estimatedFrames > 0)
+            expectedBytes = std::max(expectedBytes, checkedSize(estimatedFrames, bytes));
         file = std::make_shared<QTemporaryFile>(QDir::temp().filePath("astrodrizzle-XXXXXX.raw"));
         if (!file->open())
             fail(file->errorString());
@@ -146,6 +179,8 @@ struct FitsFile {
     Header header;
     qint64 offset;
     Layout layout;
+    QByteArray pattern;
+    QString error;
 };
 
 static double fitsNumber(QByteArray text) {
@@ -200,7 +235,10 @@ static std::optional<FitsFile> inspectFits(const QString &path) {
         fail(QStringLiteral("FITS 像素标度为零"));
     if (checkedSize(checkedSize(w, h), std::abs(bitpix) / 8) > file.size() - file.pos())
         fail(QStringLiteral("FITS 像元数据已截断"));
-    return FitsFile{path, header, file.pos(), {w, h, bitpix, zero, scale}};
+    QByteArray pattern = header.value("BAYERPAT").toUpper();
+    if (pattern != "RGGB" && pattern != "GRBG" && pattern != "BGGR" && pattern != "GBRG")
+        pattern.clear();
+    return FitsFile{path, header, file.pos(), {w, h, bitpix, zero, scale}, pattern, {}};
 }
 
 static double fitsTime(QString text) {
@@ -266,7 +304,17 @@ static Frame readFitsFrame(const FitsFile &src) {
     Frame out;
     out.name = QFileInfo(src.path).fileName();
     out.seconds = fitsTime(QString::fromLatin1(src.header.value("DATE-OBS")));
-    const bool isU16 = bitpix == 16 && std::abs(zero - 32768) < 1e-3 && std::abs(scale - 1) < 1e-6;
+    // BLANK is an integer *storage* code, before applying BZERO/BSCALE.
+    std::optional<qint64> blank;
+    if (bitpix > 0 && src.header.contains("BLANK")) {
+        bool ok;
+        blank = src.header.value("BLANK").toLongLong(&ok);
+        const qint64 low = bitpix == 8 ? 0 : -(1LL << (bitpix - 1));
+        const qint64 high = bitpix == 8 ? 255 : (1LL << (bitpix - 1)) - 1;
+        if (!ok || *blank < low || *blank > high)
+            fail(QStringLiteral("FITS BLANK 标记无效"));
+    }
+    const bool isU16 = bitpix == 16 && zero == 32768 && scale == 1;
     int type = isU16                       ? CV_16U
                : (zero != 0 || scale != 1) ? CV_64F
                : bitpix == 8               ? CV_8U
@@ -283,13 +331,32 @@ static Frame readFitsFrame(const FitsFile &src) {
             fail(QStringLiteral("读取帧失败：") + out.name);
         auto dest = out.raw.ptr(top ? i : h - 1 - i);
         const char *source = buf.constData();
-        if (zero == 0 && scale == 1) {
+        if (isU16 || (zero == 0 && scale == 1)) {
             if (bpp == 1)
                 std::memcpy(dest, source, bytes);
             else if (bpp == 2)
                 qFromBigEndian<quint16>(source, w, dest);
             else
                 qFromBigEndian<quint32>(source, w, dest);
+            if (bitpix == -32) {
+                const auto *row = reinterpret_cast<const float *>(dest);
+                if (std::any_of(row, row + w, [](float v) { return !std::isfinite(v); }))
+                    fail(QStringLiteral("FITS 像素含 NaN 或无穷大"));
+            } else if (blank) {
+                const auto containsBlank = [width = w, code = *blank](const auto *row) {
+                    return std::find(row, row + width, code) != row + width;
+                };
+                if (bitpix == 8    ? containsBlank(dest)
+                    : bitpix == 16 ? containsBlank(reinterpret_cast<const qint16 *>(dest))
+                                   : containsBlank(reinterpret_cast<const qint32 *>(dest)))
+                    fail(QStringLiteral("FITS 含 BLANK 缺失像素"));
+            }
+            if (isU16) {
+                // BITPIX=16, BZERO=32768 maps signed to unsigned exactly.
+                auto *row = reinterpret_cast<quint16 *>(dest);
+                for (int x = 0; x < w; ++x)
+                    row[x] ^= 0x8000;
+            }
             continue;
         }
         for (int x = 0; x < w; ++x) {
@@ -306,15 +373,61 @@ static Frame readFitsFrame(const FitsFile &src) {
                 std::memcpy(&sample, &bits, sizeof(sample));
                 value = sample;
             }
+            if (blank && value == *blank)
+                fail(QStringLiteral("FITS 含 BLANK 缺失像素"));
             value = value * scale + zero;
-            if (isU16)
-                reinterpret_cast<quint16 *>(dest)[x] =
-                    quint16(std::clamp(std::nearbyint(value), 0., 65535.));
-            else
-                reinterpret_cast<double *>(dest)[x] = value;
+            if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
+                fail(QStringLiteral("FITS 像素含 NaN、无穷大或超出浮点范围"));
+            reinterpret_cast<double *>(dest)[x] = value;
         }
     }
     return out;
+}
+
+static double defaultMax(const Layout &layout, double firstPeak) {
+    const auto [w, h, bits, zero, scale] = layout;
+    if (bits != 8 && bits != 16)
+        return std::max(1., firstPeak);
+    // Keep the historical full-depth scale for untransformed sensor ADUs.
+    if (zero == 0 && scale == 1)
+        return bits == 8 ? 255. : 65535.;
+    // Normalize in the same physical units as readFitsFrame. The highest
+    // physical sample is at the low code when BSCALE is negative.
+    const double a = (bits == 8 ? 0. : -32768.) * scale + zero;
+    const double b = (bits == 8 ? 255. : 32767.) * scale + zero;
+    const double upper = std::max(a, b);
+    return upper > 0 ? upper : -std::min(a, b);
+}
+
+struct FitsGroup {
+    Layout layout;
+    QByteArray pattern;
+    int count = 0;
+    bool accepts(const FitsFile &file) const {
+        return file.error.isEmpty() && file.layout == layout &&
+               (file.pattern.isEmpty() || file.pattern == pattern);
+    }
+};
+
+static FitsGroup largestGroup(const std::vector<FitsFile> &files) {
+    std::map<Layout, std::map<QByteArray, int>> counts;
+    for (const auto &file : files)
+        if (file.error.isEmpty())
+            ++counts[file.layout][file.pattern];
+    // Untagged frames fit any CFA of the same layout. Only count them once
+    // per candidate group. Lexicographic file order breaks ties as before.
+    FitsGroup chosen;
+    for (const auto &file : files) {
+        if (!file.error.isEmpty())
+            continue;
+        auto &patterns = counts.at(file.layout);
+        int count = patterns.at(file.pattern);
+        if (!file.pattern.isEmpty())
+            count += patterns[QByteArray{}];
+        if (count > chosen.count)
+            chosen = {file.layout, file.pattern, count};
+    }
+    return chosen;
 }
 
 static Sequence readFits(const QString &path, const Progress &observer) {
@@ -348,59 +461,55 @@ static Sequence readFits(const QString &path, const Progress &observer) {
     };
     if (std::any_of(candidates.begin(), candidates.end(), [&](const FitsFile &c) { return !oldExport(c); }))
         candidates.erase(std::remove_if(candidates.begin(), candidates.end(), oldExport), candidates.end());
-    std::map<Layout, int> counts;
-    for (const auto &c : candidates)
-        ++counts[c.layout];
-    const Layout chosen =
-        std::max_element(candidates.begin(), candidates.end(), [&](const auto &a, const auto &b) {
-            return counts.at(a.layout) < counts.at(b.layout);
-        })->layout;
-    std::map<QByteArray, int> patterns;
-    auto bayer = [](const FitsFile &c) {
-        const auto p = c.header.value("BAYERPAT").toUpper();
-        return p == "RGGB" || p == "GRBG" || p == "BGGR" || p == "GBRG" ? p : QByteArray();
-    };
-    for (auto &c : candidates)
-        if (c.layout == chosen && !bayer(c).isEmpty())
-            ++patterns[bayer(c)];
-    QByteArray detected;
-    int maxCount = 0;
-    for (auto &c : candidates)
-        if (c.layout == chosen && !bayer(c).isEmpty() && patterns[bayer(c)] > maxCount) {
-            detected = bayer(c);
-            maxCount = patterns[detected];
+    auto chosen = largestGroup(candidates);
+    for (;;) {
+        seq.detectedPattern = chosen.pattern.toStdString();
+        seq.sensor = {std::get<0>(chosen.layout), std::get<1>(chosen.layout)};
+        double maxADU = 0, firstPeak = 0;
+        FrameSink sink(seq, chosen.count);
+        int attempted = 0;
+        for (auto &c : candidates) {
+            if (!chosen.accepts(c))
+                continue;
+            report(observer, 10 + 90 * attempted++ / chosen.count, QStringLiteral("读取 FITS"));
+            Frame frame;
+            try {
+                frame = readFitsFrame(c);
+            } catch (const std::runtime_error &e) {
+                c.error = QString::fromUtf8(e.what());
+                seq.skippedFiles << QFileInfo(c.path).fileName() + ": " + c.error;
+                continue;
+            }
+            bool ok;
+            const double declared = c.header.value("DATAMAX").toUpper().replace('D', 'E').toDouble(&ok);
+            if (ok && std::isfinite(declared))
+                maxADU = std::max(maxADU, declared);
+            if (seq.frames.empty() && std::abs(std::get<2>(chosen.layout)) == 32 && maxADU <= 0)
+                cv::minMaxLoc(frame.raw, nullptr, &firstPeak);
+            sink.append(std::move(frame));
         }
-    seq.detectedPattern = detected.toStdString();
-    seq.sensor = {std::get<0>(chosen), std::get<1>(chosen)};
-    double maxADU = 0, firstPeak = 0;
-    FrameSink sink(seq, counts.at(chosen));
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        const auto &c = candidates[i];
-        if (c.layout != chosen || (!bayer(c).isEmpty() && bayer(c) != detected)) {
-            seq.skippedFiles << QFileInfo(c.path).fileName() +
-                                    QStringLiteral("：尺寸、像素标度或拜耳阵型与主要序列不同");
-            continue;
-        }
-        bool ok;
-        const double declared = c.header.value("DATAMAX").toUpper().replace('D', 'E').toDouble(&ok);
-        if (ok && std::isfinite(declared))
-            maxADU = std::max(maxADU, declared);
-        Frame frame = readFitsFrame(c);
-        if (seq.frames.empty() && std::abs(std::get<2>(chosen)) == 32 && maxADU <= 0) {
-            for (int y = 0; y < frame.raw.rows; ++y) {
-                cv::Mat row;
-                frame.raw.row(y).convertTo(row, CV_64F);
-                for (int x = 0; x < row.cols; ++x)
-                    if (std::isfinite(row.at<double>(0, x)))
-                        firstPeak = std::max(firstPeak, row.at<double>(0, x));
+        // A frame with invalid pixels can change the winning group. Re-evaluate
+        // only after a rejection and discard any stale cache before retrying.
+        if (int(seq.frames.size()) != chosen.count) {
+            const auto next = largestGroup(candidates);
+            if (!next.count)
+                throw NoFitsFrames((QStringLiteral("没有可用的原始 FITS 帧。") +
+                                    seq.skippedFiles.last()).toStdString());
+            if (next.layout != chosen.layout || next.pattern != chosen.pattern) {
+                chosen = next;
+                seq.frames.clear();
+                continue;
             }
         }
-        sink.append(std::move(frame));
-        report(observer, 10 + int(90 * (i + 1) / candidates.size()), QStringLiteral("读取 FITS"));
+        seq.rawMax = maxADU > 0 ? maxADU : defaultMax(chosen.layout, firstPeak);
+        sink.finish();
+        break;
     }
-    auto bits = std::get<2>(chosen);
-    seq.rawMax = maxADU > 0 ? maxADU : bits == 8 ? 255 : bits == 16 ? 65535 : std::max(1., firstPeak);
-    sink.finish();
+    for (const auto &c : candidates)
+        if (c.error.isEmpty() && !chosen.accepts(c))
+            seq.skippedFiles << QFileInfo(c.path).fileName() +
+                                    QStringLiteral("：尺寸、像素标度或拜耳阵型与主要序列不同");
+    report(observer, 100, QStringLiteral("读取 FITS"));
     relativeTimes(seq.frames);
     return seq;
 }
