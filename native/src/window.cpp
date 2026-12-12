@@ -16,12 +16,48 @@ const QString keepFormat = QStringLiteral("%1% (%2 帧)");
 
 // Let Qt route scrolling to the enclosing viewport, even when this control
 // has focus. Popup lists and the image canvas keep their own wheel handling.
-template <class Control> class WheelPassthrough final : public Control {
+template <class Control> class WheelPassthrough : public Control {
   public:
     using Control::Control;
 
   protected:
     void wheelEvent(QWheelEvent *event) override { event->ignore(); }
+};
+
+// Native arrows can disappear when the platform style is combined with QSS.
+// Draw at logical pixel size so disclosure controls also work on Retina/HiDPI.
+void drawChevron(QWidget *widget, bool down) {
+    QPainter painter(widget);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(widget->isEnabled() ? QColor("#A8B5C9") : QColor("#626E80"), 1.6,
+                        Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.translate(widget->width() - 15., widget->height() * .5);
+    if (!down)
+        painter.rotate(-90.);
+    painter.drawPolyline(QPolygonF{{-4., -2.}, {0., 2.}, {4., -2.}});
+}
+
+class ChoiceBox final : public WheelPassthrough<QComboBox> {
+    void paintEvent(QPaintEvent *event) override {
+        QComboBox::paintEvent(event);
+        drawChevron(this, true);
+    }
+};
+
+class SectionHeader final : public QPushButton {
+  public:
+    explicit SectionHeader(const QString &title) : QPushButton(title) {
+        setProperty("role", "sectionHeader");
+        setCheckable(true);
+        setChecked(true);
+        setToolTip("点击展开或收起本组设置");
+    }
+
+  protected:
+    void paintEvent(QPaintEvent *event) override {
+        QPushButton::paintEvent(event);
+        drawChevron(this, isChecked());
+    }
 };
 
 class ControlsScrollArea final : public QScrollArea {
@@ -88,20 +124,22 @@ QLabel *hint(const QString &text, QLayout *layout) {
     return label;
 }
 QComboBox *combo(const QStringList &labels = {}) {
-    auto *item = new WheelPassthrough<QComboBox>;
+    auto *item = new ChoiceBox;
     item->setSizeAdjustPolicy(QComboBox::AdjustToContents);
     item->addItems(labels);
     return item;
 }
 QHBoxLayout *row(QVBoxLayout *parent) {
     auto *layout = new QHBoxLayout;
-    layout->setSpacing(5);
+    layout->setSpacing(10);
     parent->addLayout(layout);
     return layout;
 }
 QFormLayout *form(QVBoxLayout *parent) {
     auto *layout = new QFormLayout;
     layout->setHorizontalSpacing(0);
+    layout->setVerticalSpacing(8);
+    layout->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     layout->setRowWrapPolicy(QFormLayout::WrapLongRows);
     layout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     parent->addLayout(layout);
@@ -109,8 +147,8 @@ QFormLayout *form(QVBoxLayout *parent) {
 }
 QFormLayout *wrappingToolbar() {
     auto *toolbar = new QFormLayout;
-    toolbar->setContentsMargins(6, 3, 6, 3);
-    toolbar->setHorizontalSpacing(18);
+    toolbar->setContentsMargins(10, 6, 10, 6);
+    toolbar->setHorizontalSpacing(20);
     toolbar->setVerticalSpacing(8);
     toolbar->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     toolbar->setRowWrapPolicy(QFormLayout::WrapLongRows);
@@ -118,11 +156,27 @@ QFormLayout *wrappingToolbar() {
     return toolbar;
 }
 QVBoxLayout *section(const QString &name, QVBoxLayout *parent) {
-    auto *box = new QGroupBox(name);
+    auto *box = new QFrame;
+    box->setProperty("role", "section");
     parent->addWidget(box);
-    auto *inner = new QVBoxLayout(box);
-    inner->setSpacing(5);
+    auto *panel = new QVBoxLayout(box);
+    panel->setContentsMargins(0, 0, 0, 0);
+    panel->setSpacing(0);
+    auto *heading = new SectionHeader(name);
+    panel->addWidget(heading);
+    auto *body = new QWidget;
+    body->setProperty("role", "sectionBody");
+    panel->addWidget(body);
+    QObject::connect(heading, &QPushButton::toggled, body, &QWidget::setVisible);
+    auto *inner = new QVBoxLayout(body);
+    inner->setContentsMargins(14, 2, 14, 14);
+    inner->setSpacing(10);
     return inner;
+}
+
+void setAdviceText(QLabel *label, const QString &text = {}) {
+    label->setText(text);
+    label->setVisible(!text.isEmpty());
 }
 QDoubleSpinBox *number(double low, double high, double value, int precision = 2,
                        const QString &suffix = {}) {
@@ -170,22 +224,40 @@ AstroWindow::AstroWindow() {
     auto *center = new QWidget;
     setCentralWidget(center);
     auto *root = new QVBoxLayout(center);
-    root->setContentsMargins(8, 8, 8, 6);
-    root->setSpacing(6);
+    root->setContentsMargins(12, 10, 12, 8);
+    root->setSpacing(8);
     auto *split = new QSplitter(Qt::Horizontal);
+    split->setHandleWidth(8);
+    split->setChildrenCollapsible(false);
     root->addWidget(split, 1);
+    auto *column = new QWidget;
+    column->setObjectName("settingsColumn");
+    auto *side = new QVBoxLayout(column);
+    side->setContentsMargins(0, 0, 0, 0);
+    side->setSpacing(10);
     auto *scroll = new ControlsScrollArea;
     scroll->setWidgetResizable(true);
+    // Reserve the gutter so folding a section never shifts the other fields sideways.
+    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
     controls = new QWidget;
     buildControls(controls);
     scroll->setWidget(controls);
-    scroll->setMaximumWidth(440);
-    split->addWidget(scroll);
+    side->addWidget(scroll, 1);
+    auto *finish = row(side);
+    finish->setContentsMargins(0, 0, 12, 0);
+    drizzleButton = button("3. 执行 Drizzle 重建", finish, "gold");
+    exportButton = button("导出结果文件…", finish);
+    connect(drizzleButton, &QPushButton::clicked, this, [this] { requestAdvice(Advice::Rebuild); });
+    connect(exportButton, &QPushButton::clicked, this, &AstroWindow::exportImage);
+    finish->setStretch(0, 3);
+    finish->setStretch(1, 2);
+    column->setMaximumWidth(460);
+    split->addWidget(column);
     auto *right = new QWidget;
     buildViewer(right);
     split->addWidget(right);
     split->setStretchFactor(1, 1);
-    split->setSizes({404, 980});
+    split->setSizes({396, 980});
     auto *statusLine = row(root);
     status = new QLabel("就绪");
     statusLine->addWidget(status, 1);
@@ -213,9 +285,9 @@ AstroWindow::~AstroWindow() {
 }
 void AstroWindow::buildControls(QWidget *pane) {
     auto *left = new QVBoxLayout(pane);
-    left->setContentsMargins(4, 2, 8, 6);
-    left->setSpacing(6);
-    auto *input = section("1. 数据导入与提取", left);
+    left->setContentsMargins(0, 0, 4, 0);
+    left->setSpacing(12);
+    auto *input = section("数据导入", left);
     auto *files = row(input);
     auto *openVideo = button("打开 AVI / SER 文件", files);
     auto *openFits = button("打开 FITS 文件夹", files);
@@ -235,10 +307,12 @@ void AstroWindow::buildControls(QWidget *pane) {
         }
     });
     sourceLabel = hint("未加载数据", input);
+    sourceLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     auto *fields = form(input);
     mode = combo({"行星 / 缓慢漂移 (土星/木星/火星)", "月面 / 太阳表面 (多点地貌对齐 AP)",
                   "空间站 / 高速凌过 (自动背景抠除)"});
     fields->addRow("目标模式", mode);
+    const int labelWidth = QFontMetrics(mode->font(), mode).horizontalAdvance("水滴核类型") + 12;
     sensor = combo({"彩色 Bayer (OSC)", "黑白 Mono"});
     fields->addRow("相机类型", sensor);
     pattern = combo();
@@ -246,6 +320,7 @@ void AstroWindow::buildControls(QWidget *pane) {
         pattern->addItem(QString("%1 (PixInsight/Siril 显示序)").arg(p), p);
     fields->addRow("拜耳阵型", pattern);
     auto *crops = new QHBoxLayout;
+    crops->setSpacing(8);
     crop = combo();
     crop->addItem("原分辨率 (传感器全画幅)", -2);
     sizes(crop, {128, 192, 256, 384, 512, 768, 1024});
@@ -257,51 +332,70 @@ void AstroWindow::buildControls(QWidget *pane) {
     crops->addWidget(cropCustom);
     fields->addRow("裁切大小", crops);
     extractButton = button("1. 扫描并提取帧", input, "primary");
-    auto *registration = section("2. 配准、筛片与消场旋", left);
+    auto *registration = section("配准与选帧", left);
     alignButton = button("2. 亚像素配准与质量评分", registration, "primary");
     auto *retain = row(registration);
-    retain->addWidget(new QLabel("保留比例"));
+    auto *keepCaption = new QLabel("保留比例");
+    keepCaption->setMinimumWidth(labelWidth - retain->spacing());
+    retain->addWidget(keepCaption);
     keep = new WheelPassthrough<QSlider>(Qt::Horizontal);
+    keep->setObjectName("keepSlider");
+    keep->setMinimumWidth(64);
     keep->setRange(1, 100);
     keep->setValue(50);
     keep->setTracking(false);
     retain->addWidget(keep, 1);
     keepLabel = new QLabel;
+    keepLabel->setObjectName("keepCount");
     keepLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     retain->addWidget(keepLabel);
     restoreButton = button("恢复全部", retain);
     auto *keepOptions = row(registration);
     autoKeep = check("配准后自动推荐保留比例", keepOptions, true);
+    autoKeep->setToolTip("完成配准后，根据质量曲线与核大小推荐保留比例。");
+    keepOptions->addStretch();
     keepButton = button("推荐比例", keepOptions);
-    keepHint = hint("完成配准后将综合质量曲线与核大小推荐保留比例。", registration);
+    keepHint = hint({}, registration);
+    keepHint->hide();
     apRow = new QWidget;
+    apRow->setProperty("role", "sectionBody");
     auto *apLayout = new QHBoxLayout(apRow);
     apLayout->setContentsMargins(0, 0, 0, 0);
-    apLayout->addWidget(new QLabel("AP 区块"));
+    apLayout->setSpacing(12);
+    auto *apCaption = new QLabel("AP 区块");
+    apCaption->setMinimumWidth(labelWidth - apLayout->spacing());
+    apLayout->addWidget(apCaption);
     ap = combo();
     ap->addItem("自动 (推荐)", 0);
     sizes(ap, {48, 64, 96, 128, 192, 256});
     apLayout->addWidget(ap, 1);
     apOverlay = check("显示 AP 网格", apLayout, true);
     registration->addWidget(apRow);
-    hint("经纬仪消场旋 (Alt–Az Derotation)", registration);
     auto *derotForm = form(registration);
     derot = combo({"关闭 (赤道仪 / 短时凌过)", "自动图像测算 (推荐)", "手动输入速率",
                    "经纬仪公式计算 (纬度/高度/方位)"});
     derotForm->addRow("消旋模式", derot);
+    derot->setToolTip("经纬仪消场旋 (Alt–Az Derotation)");
     angleBox = new QWidget;
+    angleBox->setProperty("role", "sectionBody");
     auto *angleLayout = new QVBoxLayout(angleBox);
     angleLayout->setContentsMargins(0, 0, 0, 0);
-    auto *angles = row(angleLayout);
-    angles->addWidget(new QLabel("速率 / 偏移"));
+    angleLayout->setSpacing(8);
+    auto *rateForm = form(angleLayout);
+    auto *angles = new QHBoxLayout;
+    angles->setSpacing(10);
+    rateForm->addRow("速率 / 偏移", angles);
     rate = number(-30, 30, 0, 3, " °/min");
     rate->setObjectName("rotationRate");
     epoch = number(-180, 180, 0, 2, " °");
     angles->addWidget(rate);
     angles->addWidget(epoch);
     formulaBox = new QWidget;
+    formulaBox->setProperty("role", "sectionBody");
     auto *location = new QFormLayout(formulaBox);
     location->setContentsMargins(0, 0, 0, 0);
+    location->setVerticalSpacing(8);
+    location->setHorizontalSpacing(0);
     latitude = number(-90, 90, 22.54);
     altitude = number(0, 89.5, 45);
     azimuth = number(0, 360, 180);
@@ -317,7 +411,7 @@ void AstroWindow::buildControls(QWidget *pane) {
     rotationButton = button("自动测算场旋", angleLayout);
     registration->addWidget(angleBox);
 
-    auto *stack = section("3. Drizzle 重建与导出", left);
+    auto *stack = section("Drizzle 重建设置", left);
     auto *projection = form(stack);
     scale = combo();
     for (double f : {1., 1.5, 2., 2.5, 3., 4.})
@@ -329,6 +423,7 @@ void AstroWindow::buildControls(QWidget *pane) {
     sizes(output, {128, 256, 384, 512, 768, 1024, 1536, 2048});
     output->addItem("自定义像素…", -1);
     auto *dimensions = new QHBoxLayout;
+    dimensions->setSpacing(8);
     dimensions->addWidget(output, 1);
     outCustom = sideLength(640);
     dimensions->addWidget(outCustom);
@@ -336,6 +431,7 @@ void AstroWindow::buildControls(QWidget *pane) {
     kernel = combo({"Gaussian 高斯核 (平滑)", "Square 方形核 (高锐)"});
     projection->addRow("水滴核类型", kernel);
     auto *parameters = new QHBoxLayout;
+    parameters->setSpacing(10);
     param = number(.15, 1.5, .35);
     param->setObjectName("kernelWidth");
     param->setSingleStep(.05);
@@ -344,20 +440,22 @@ void AstroWindow::buildControls(QWidget *pane) {
     paramLabel = new QLabel("核半径 σ");
     projection->addRow(paramLabel, parameters);
     autoKernel = check("配准/调参后自动推荐核参数", stack, true);
-    kernelHint = hint("完成配准后根据亚像素覆盖密度推荐核参数。", stack);
+    autoKernel->setToolTip("完成配准后，根据亚像素覆盖密度推荐核参数。");
+    kernelHint = hint({}, stack);
+    kernelHint->hide();
     normalize = check("逐帧光度归一化 (消除薄云闪烁)", stack, true);
     weighted = check("质量加权叠加", stack);
     rgb = check("自动校正 RGB 色差", stack, true);
     chroma = check("抑制凌过色块", stack);
     detail = check("保留凌过细节", stack);
-    drizzleButton = button("3. 执行 Drizzle 重建", stack, "gold");
-    exportButton = button("导出结果文件…", stack);
     // QFormLayout excludes inter-column spacing from its wrap decision. Include
     // the gap in the label width so a field that just fits still shows its text.
-    for (auto *layout : {fields, derotForm, projection}) {
+    for (auto *layout : {fields, derotForm, rateForm, location, projection}) {
         for (int i = 0; i < layout->rowCount(); ++i) {
-            if (auto *label = layout->itemAt(i, QFormLayout::LabelRole); label && label->widget())
-                label->widget()->setContentsMargins(0, 0, 6, 0);
+            if (auto *label = layout->itemAt(i, QFormLayout::LabelRole); label && label->widget()) {
+                label->widget()->setMinimumWidth(labelWidth);
+                label->widget()->setContentsMargins(0, 0, 10, 0);
+            }
         }
     }
     left->addStretch();
@@ -404,8 +502,6 @@ void AstroWindow::buildControls(QWidget *pane) {
     });
     connect(extractButton, &QPushButton::clicked, this, [this] { runExtract(); });
     connect(alignButton, &QPushButton::clicked, this, [this] { runAlign(); });
-    connect(drizzleButton, &QPushButton::clicked, this, [this] { requestAdvice(Advice::Rebuild); });
-    connect(exportButton, &QPushButton::clicked, this, [this] { exportImage(); });
     connect(rotationButton, &QPushButton::clicked, this, [this] { requestAdvice(Advice::Rotation); });
     connect(keepButton, &QPushButton::clicked, this, [this] { requestAdvice(Advice::Keep); });
     connect(kernelButton, &QPushButton::clicked, this, [this] { requestAdvice(Advice::Kernel); });
@@ -456,7 +552,7 @@ void AstroWindow::buildControls(QWidget *pane) {
 void AstroWindow::buildViewer(QWidget *parent) {
     auto *layout = new QVBoxLayout(parent);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(5);
+    layout->setSpacing(8);
     auto *toolbar = wrappingToolbar();
     layout->addLayout(toolbar);
 
@@ -464,24 +560,25 @@ void AstroWindow::buildViewer(QWidget *parent) {
     selectors->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     auto *fields = new QHBoxLayout(selectors);
     fields->setContentsMargins(0, 0, 0, 0);
-    fields->setSpacing(6);
+    fields->setSpacing(8);
     fields->addWidget(new QLabel("视图"));
     view = combo({"Drizzle 结果", "对齐后单帧 (配准居中检查)", "单帧原始 / 验色",
                   "对齐单帧 vs Drizzle 对比", "权重覆盖图 (Weight Map)"});
     view->setCurrentIndex(2);
     fields->addWidget(view);
-    fields->addSpacing(6);
+    fields->addSpacing(10);
     fields->addWidget(new QLabel("拉伸"));
     stretch =
         combo({"Gamma (0.55)", "Arcsinh 保色", "Linear 线性", "无 (不拉伸)", "极暗强拉 (查卫星/接缝)"});
     fields->addWidget(stretch);
 
     auto *actions = new QHBoxLayout;
-    actions->setSpacing(6);
+    actions->setSpacing(5);
     whiteBalance = check("中性白平衡预览", actions, true);
     whiteBalance->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     whiteBalance->setAttribute(Qt::WA_LayoutUsesWidgetRect);
-    actions->addSpacing(12);
+    actions->addStretch();
+    actions->addSpacing(14);
     auto *fit = button("适应", actions);
     auto *one = button("1:1", actions);
     auto *four = button("4×", actions);
@@ -489,19 +586,25 @@ void AstroWindow::buildViewer(QWidget *parent) {
         zoom->setAttribute(Qt::WA_LayoutUsesWidgetRect);
         zoom->setMinimumWidth(44);
     }
-    actions->addStretch();
-    psf = new QLabel("BXT PSF 推荐 –");
-    actions->addWidget(psf);
     toolbar->addRow(selectors, actions);
     auto *split = new QSplitter(Qt::Vertical);
+    split->setHandleWidth(9);
     layout->addWidget(split, 1);
     auto *preview = new QWidget;
     auto *top = new QVBoxLayout(preview);
     top->setContentsMargins(0, 0, 0, 0);
-    top->setSpacing(3);
+    top->setSpacing(4);
     canvas = new AstroCanvas(preview);
     top->addWidget(canvas, 1);
-    zoomLabel = hint("", top);
+    auto *readout = row(top);
+    readout->setContentsMargins(10, 2, 10, 2);
+    zoomLabel = new QLabel;
+    zoomLabel->setProperty("role", "hint");
+    zoomLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    readout->addWidget(zoomLabel, 1);
+    psf = new QLabel("BXT PSF 推荐 –");
+    psf->setProperty("role", "psf");
+    readout->addWidget(psf);
     canvas->info = [this](const QString &text) { zoomLabel->setText(text); };
     connect(fit, &QPushButton::clicked, canvas, &AstroCanvas::fit);
     connect(one, &QPushButton::clicked, this, [this] { canvas->magnify(1); });
@@ -510,16 +613,20 @@ void AstroWindow::buildViewer(QWidget *parent) {
     connect(stretch, &QComboBox::currentIndexChanged, this, [this] { refreshFrame(); });
     connect(whiteBalance, &QCheckBox::toggled, this, [this] { refreshFrame(); });
     playBar = new QWidget;
+    playBar->setObjectName("playbackBar");
     auto *controlsRow = wrappingToolbar();
     playBar->setLayout(controlsRow);
     auto *navigation = new QWidget;
+    navigation->setProperty("role", "navigation");
     navigation->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     auto *bar = new QHBoxLayout(navigation);
     bar->setContentsMargins(0, 0, 0, 0);
+    bar->setSpacing(7);
     play = button("▶ 播放", bar);
     reserveButtonSize(play, "⏸ 暂停");
     prev = button("◀", bar);
     next = button("▶", bar);
+    bar->addSpacing(6);
     fps = combo({"5 fps", "10 fps", "15 fps", "25 fps"});
     fps->setCurrentIndex(1);
     bar->addWidget(fps);
@@ -527,6 +634,7 @@ void AstroWindow::buildViewer(QWidget *parent) {
     filter->setToolTip("全局质量按整帧排序。月面各 AP 按局部质量和采样位置独立选帧。");
     bar->addWidget(filter);
     auto *timeline = new QHBoxLayout;
+    timeline->setSpacing(14);
     scrub = new WheelPassthrough<QSlider>(Qt::Horizontal);
     scrub->setObjectName("playbackSlider");
     scrub->setMinimumWidth(100);
@@ -581,6 +689,8 @@ void AstroWindow::buildViewer(QWidget *parent) {
     });
     connect(toggle, &QPushButton::clicked, this, [this] { toggleFrame(frameIndex); });
     auto *tabs = new QTabWidget;
+    tabs->setDocumentMode(true);
+    tabs->tabBar()->setDrawBase(false);
     graph = new FrameGraph(tabs);
     tabs->addTab(graph, "质量与光度曲线");
     table = new QTableWidget(0, 5);
@@ -612,7 +722,7 @@ void AstroWindow::buildViewer(QWidget *parent) {
     tabs->addTab(log, "运行日志");
     split->addWidget(preview);
     split->addWidget(tabs);
-    split->setSizes({580, 200});
+    split->setSizes({620, 162});
     split->setStretchFactor(0, 3);
 }
 astro::Settings AstroWindow::settings() const {
@@ -688,8 +798,8 @@ void AstroWindow::clearAlignment() {
     kernelPending = false;
     resetRotation();
     alignment.reset();
-    kernelHint->setText("完成配准后根据亚像素覆盖密度推荐核参数。");
-    keepHint->setText("完成配准后将综合质量曲线与核大小推荐保留比例。");
+    setAdviceText(kernelHint);
+    setAdviceText(keepHint);
     alignedFrames.clear();
 }
 void AstroWindow::clearExtraction() {
@@ -725,10 +835,10 @@ void AstroWindow::updateState() {
     paramLabel->setText(kernel->currentIndex() ? "水滴 pixfrac" : "核半径 σ");
     extractButton->setEnabled(hasSource);
     alignButton->setEnabled(any);
-    drizzleButton->setEnabled(any && alignment);
+    drizzleButton->setEnabled(idle && any && alignment);
     keepButton->setEnabled(any && alignment);
     kernelButton->setEnabled(any && alignment);
-    exportButton->setEnabled(bool(image));
+    exportButton->setEnabled(idle && image);
     restoreButton->setEnabled(data != nullptr);
     playBar->setEnabled(idle && data);
     play->setEnabled(!playlist.empty());
@@ -877,6 +987,7 @@ void AstroWindow::openSource(const QString &file) {
                                        : next->detectedPattern.empty()
                                            ? "Mono / 手动 Bayer"
                                            : QString::fromStdString(next->detectedPattern);
+            sourceLabel->setToolTip(file);
             sourceLabel->setText(QString("%1  (%2 帧，%3×%4，%5)")
                                      .arg(QFileInfo(file).fileName())
                                      .arg(next->frames.size())
@@ -966,8 +1077,8 @@ void AstroWindow::scheduleKernel() {
         return;
     if (!graph->includedCount()) {
         kernelPending = false;
-        kernelHint->clear();
-        keepHint->setText("没有有效帧，请先恢复帧。");
+        setAdviceText(kernelHint);
+        setAdviceText(keepHint, "没有有效帧，请先恢复帧。");
         return;
     }
     kernelPending = autoKernel->isChecked();
@@ -1015,12 +1126,12 @@ void AstroWindow::requestAdvice(Advice action) {
             }
             if (k) {
                 keep->setValue(k->percent);
-                keepHint->setText(k->reason);
+                setAdviceText(keepHint, k->reason);
             }
             if (width) {
                 kernelPending = false;
                 param->setValue(width->width);
-                kernelHint->setText(width->reason);
+                setAdviceText(kernelHint, width->reason);
             }
             applying = false;
             clearResult();
@@ -1224,8 +1335,8 @@ void AstroWindow::toggleFrame(int i) {
         status->setText("已恢复尚未配准的帧，请重新配准");
     } else if (alignment) {
         resetRotation();
-        keepHint->clear();
-        kernelHint->clear();
+        setAdviceText(keepHint);
+        setAdviceText(kernelHint);
     }
     clearResult();
     refreshSelection();
@@ -1248,8 +1359,8 @@ void AstroWindow::restoreAll() {
         status->setText("已恢复尚未配准的帧，请重新配准");
     } else if (alignment) {
         resetRotation();
-        keepHint->clear();
-        kernelHint->clear();
+        setAdviceText(keepHint);
+        setAdviceText(kernelHint);
     }
     clearResult();
     refreshSelection();

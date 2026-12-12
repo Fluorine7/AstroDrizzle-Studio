@@ -60,14 +60,40 @@ void makeLunarSer(const QString &path, int n = 12, bool stationary = false) {
         }
 }
 
+// Compare nested controls in pane coordinates, excluding multiline help text.
+void checkControlBounds(QWidget *pane) {
+    QRegion occupied;
+    for (auto *widget : pane->findChildren<QWidget *>()) {
+        if (!widget->isVisible() || widget->property("role").toString() == "hint")
+            continue;
+        auto *label = qobject_cast<QLabel *>(widget);
+        if (!label && !qobject_cast<QPushButton *>(widget) && !qobject_cast<QCheckBox *>(widget) &&
+            !qobject_cast<QComboBox *>(widget) && !qobject_cast<QAbstractSpinBox *>(widget) &&
+            !qobject_cast<QSlider *>(widget))
+            continue;
+        const QRect bounds(widget->mapTo(pane, QPoint()), widget->size());
+        if (!pane->rect().contains(bounds) || occupied.intersects(bounds) ||
+            (label && QFontMetricsF(label->font(), label).horizontalAdvance(label->text()) > bounds.width()) ||
+            ((qobject_cast<QAbstractButton *>(widget) || qobject_cast<QAbstractSpinBox *>(widget)) &&
+             bounds.width() < widget->minimumSizeHint().width())) {
+            qWarning() << "Pane" << pane->size() << widget << widget->property("text") << bounds;
+            throw std::runtime_error("Control clipped or overlapping a neighbour");
+        }
+        occupied += bounds;
+    }
+}
+
 void checkComboLabels(AstroWindow &window) {
     auto *sidebar = window.findChild<QScrollArea *>();
-    auto *split = qobject_cast<QSplitter *>(sidebar->parentWidget());
+    auto *column = window.findChild<QWidget *>("settingsColumn");
+    require(column && column->isAncestorOf(sidebar), "Missing settings column");
+    auto *split = qobject_cast<QSplitter *>(column->parentWidget());
     require(split, "Controls sidebar is missing its splitter");
     const auto initial = split->sizes();
     for (int width : {404, 320}) {
         split->setSizes({width, initial[0] + initial[1] - width});
         QApplication::processEvents();
+        checkControlBounds(sidebar->widget());
         for (auto *box : window.findChildren<QComboBox *>()) {
             if (!box->isVisible())
                 continue;
@@ -103,8 +129,49 @@ void checkComboLabels(AstroWindow &window) {
             }
         }
     }
+    auto *keep = column->findChild<QSlider *>("keepSlider");
+    auto *count = column->findChild<QLabel *>("keepCount");
+    require(keep && count && keep->isVisible() && count->isVisible(), "Missing keep controls");
+    const int saved = keep->value();
+    const auto text = count->text();
+    QPushButton *header = nullptr;
+    for (auto *button : column->findChildren<QPushButton *>())
+        if (button->property("role").toString() == "sectionHeader" && button->parentWidget()->isAncestorOf(keep))
+            header = button;
+    require(header && header->isChecked(), "Missing expanded registration panel");
+    header->click();
+    require(!keep->isVisible() && !count->isVisible(), "Collapsed panel left controls visible");
+    header->click();
+    require(keep->isVisible() && count->isVisible() && keep->value() == saved && count->text() == text,
+            "Expanding the panel changed the keep selection");
     split->setSizes(initial);
     QApplication::processEvents();
+}
+
+void checkExpandedSidebar(AstroWindow &window, QPushButton *stack, QPushButton *save) {
+    auto *column = window.findChild<QWidget *>("settingsColumn");
+    auto *sidebar = column->findChild<QScrollArea *>();
+    auto *split = qobject_cast<QSplitter *>(column->parentWidget());
+    split->setSizes({320, split->width() - 320});
+    for (auto *box : sidebar->findChildren<QComboBox *>())
+        if (box->findText("自定义像素…") >= 0)
+            box->setCurrentText("自定义像素…");
+    choice(window, "手动输入速率")->setCurrentText("经纬仪公式计算 (纬度/高度/方位)");
+    QApplication::processEvents();
+    if (sidebar->horizontalScrollBar()->maximum() != 0) {
+        qWarning() << "Sidebar" << sidebar->size() << "minimum" << sidebar->minimumSizeHint()
+                   << "content" << sidebar->widget()->size() << sidebar->widget()->minimumSizeHint()
+                   << "viewport" << sidebar->viewport()->size();
+        throw std::runtime_error("Expanded controls need horizontal scrolling");
+    }
+    for (auto *field : sidebar->findChildren<QAbstractSpinBox *>())
+        require(field->isVisible(), "Missing custom size or field rotation input");
+    checkControlBounds(sidebar->widget());
+    for (auto *button : {stack, save})
+        require(button->isVisible() && column->isAncestorOf(button) && !sidebar->isAncestorOf(button) &&
+                    column->rect().contains(QRect(button->mapTo(column, QPoint()), button->size())) &&
+                    button->width() >= button->minimumSizeHint().width(),
+                "Fixed reconstruction or export button is clipped");
 }
 
 void checkPreviewToolbar(AstroWindow &window, const QLabel *psf) {
@@ -140,6 +207,8 @@ void checkPreviewToolbar(AstroWindow &window, const QLabel *psf) {
         require(viewer->rect().contains(bounds(psf)), "PSF label extends past the preview pane");
         require(track && track->width() >= 100 && viewer->rect().contains(bounds(track)),
                 "Playback track does not fit the preview pane");
+        checkControlBounds(viewer);
+        checkControlBounds(track->parentWidget());
     }
     viewer->setMinimumWidth(minWidth);
     viewer->setMaximumWidth(maxWidth);
@@ -321,7 +390,7 @@ void checkLunarSettings(AstroWindow &window, const QTemporaryDir &dir) {
     require(rate->value() == 5, "Formula overwrote the saved manual rotation rate");
     rotation->setCurrentText("关闭 (赤道仪 / 短时凌过)");
 
-    auto *keep = labeled<QLabel>(window, "保留比例")->parentWidget()->findChild<QSlider *>();
+    auto *keep = window.findChild<QSlider *>("keepSlider");
     auto *filter = choice(window, "仅有效帧 (跳过剔除)");
     auto *scrub = window.findChild<QSlider *>("playbackSlider");
     require(keep && scrub && filter->itemText(1).contains("全局质量") && filter->itemText(1).contains("Top N%"),
@@ -485,8 +554,9 @@ int main(int argc, char **argv) {
         until([&] { return stack->isEnabled(); });
         auto *view = choice(window, "单帧原始 / 验色");
         require(view->currentIndex() == 1, "Aligned view not selected");
-        auto *retain = labeled<QLabel>(window, "保留比例")->parentWidget();
-        auto *keep = retain->findChild<QSlider *>();
+        auto *keep = window.findChild<QSlider *>("keepSlider");
+        require(keep, "Missing keep slider");
+        auto *retain = keep->parentWidget();
         const int savedPercent = keep->value();
         keep->setSliderDown(true);
         keep->setSliderPosition(9);
@@ -536,6 +606,7 @@ int main(int argc, char **argv) {
         checkPreviewToolbar(window, psf);
         if (argc != 2)
             checkLunarSettings(window, dir);
+        checkExpandedSidebar(window, stack, save);
         std::puts("Qt workflow passed: source, cancel/retry, frame exclusion/restore, alignment, "
                   "reconstruction, playback, 5 previews and FITS/TIFF/PNG export.");
         return 0;

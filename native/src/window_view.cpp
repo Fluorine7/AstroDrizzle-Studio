@@ -338,8 +338,9 @@ void FrameGraph::setKeep(int percent) {
 void FrameGraph::paintEvent(QPaintEvent *) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QColor("#A8B5C9"));
     if (quality.empty()) {
-        p.drawText(rect(), Qt::AlignCenter, "完成扫描并提取帧后，将显示质量分布与时间轴曲线");
+        p.drawText(rect(), Qt::AlignCenter, "提取帧后显示质量与光度曲线");
         return;
     }
     auto curve = [&](const QRectF &region, const std::vector<double> &samples, const QColor &color) {
@@ -359,12 +360,30 @@ void FrameGraph::paintEvent(QPaintEvent *) {
         p.setPen(QPen(color, 1.4));
         p.drawPath(path);
     };
-    const auto bounds = rect().adjusted(12, 8, -12, -12);
-    QRectF left(bounds.left(), bounds.top() + 22, bounds.width() / 2. - 13, bounds.height() - 23);
-    QRectF right(left.translated(bounds.width() / 2. + 12, 0));
-    p.setPen(QColor("#ABB4C4"));
-    p.drawText(left.topLeft() - QPointF(0, 7), "质量排序曲线 (由高到低)");
-    p.drawText(right.topLeft() - QPointF(0, 7), "时间轴锐度 & 光度 (蓝=光度／金=锐度)");
+    const QColor gold("#D0B68C"), blue("#51AADE"), text("#ABB4C4");
+    const auto bounds = QRectF(rect()).adjusted(12, 8, -12, -10);
+    const int line = p.fontMetrics().height();
+    const double half = (bounds.width() - 28) * .5;
+    const QRectF leftHeader(bounds.topLeft(), QSizeF(half, line));
+    const QRectF rightHeader = leftHeader.translated(half + 28, 0);
+    p.drawText(leftHeader, Qt::AlignLeft | Qt::AlignVCenter, "质量排序");
+    p.drawText(rightHeader, Qt::AlignLeft | Qt::AlignVCenter, "时间轴");
+    p.setPen(QColor("#70C6AC"));
+    p.drawText(leftHeader, Qt::AlignRight | Qt::AlignVCenter, QString("保留 %1%").arg(keep));
+    double x = rightHeader.right();
+    auto legend = [&](const QString &name, const QColor &color) {
+        const double width = p.fontMetrics().horizontalAdvance(name);
+        x -= width;
+        p.setPen(text);
+        p.drawText(QRectF(x, bounds.top(), width, line), Qt::AlignVCenter | Qt::AlignRight, name);
+        p.setPen(QPen(color, 2));
+        p.drawLine(QPointF(x - 19, rightHeader.center().y()), QPointF(x - 6, rightHeader.center().y()));
+        x -= 34;
+    };
+    legend("光度", blue);
+    legend("锐度", gold);
+    const QRectF left(bounds.left(), leftHeader.bottom() + 8, half, bounds.height() - line - 8);
+    const QRectF right = left.translated(half + 28, 0);
     for (const auto &area : {left, right}) {
         p.fillRect(area, QColor("#12151B"));
         p.setPen(QPen(QColor("#2A303D"), 1, Qt::DashLine));
@@ -375,7 +394,7 @@ void FrameGraph::paintEvent(QPaintEvent *) {
     }
     p.fillRect(QRectF(left.left(), left.top(), left.width() * keep / 100., left.height()),
                QColor(18, 102, 84, 80));
-    curve(left, sorted, QColor("#D0B68C"));
-    curve(right, light, QColor("#51AADE"));
-    curve(right, quality, QColor("#D0B68C"));
+    curve(left, sorted, gold);
+    curve(right, light, blue);
+    curve(right, quality, gold);
 }
