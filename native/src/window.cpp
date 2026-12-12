@@ -14,6 +14,16 @@ namespace {
 const QString frameCounterFormat = QStringLiteral("%1/%2 (帧#%3) %4");
 const QString keepFormat = QStringLiteral("%1% (%2 帧)");
 
+// Let Qt route scrolling to the enclosing viewport, even when this control
+// has focus. Popup lists and the image canvas keep their own wheel handling.
+template <class Control> class WheelPassthrough final : public Control {
+  public:
+    using Control::Control;
+
+  protected:
+    void wheelEvent(QWheelEvent *event) override { event->ignore(); }
+};
+
 class ControlsScrollArea final : public QScrollArea {
   public:
     QSize minimumSizeHint() const override {
@@ -78,7 +88,7 @@ QLabel *hint(const QString &text, QLayout *layout) {
     return label;
 }
 QComboBox *combo(const QStringList &labels = {}) {
-    auto *item = new QComboBox;
+    auto *item = new WheelPassthrough<QComboBox>;
     item->setSizeAdjustPolicy(QComboBox::AdjustToContents);
     item->addItems(labels);
     return item;
@@ -116,7 +126,7 @@ QVBoxLayout *section(const QString &name, QVBoxLayout *parent) {
 }
 QDoubleSpinBox *number(double low, double high, double value, int precision = 2,
                        const QString &suffix = {}) {
-    auto *box = new QDoubleSpinBox;
+    auto *box = new WheelPassthrough<QDoubleSpinBox>;
     box->setDecimals(precision);
     box->setRange(low, high);
     box->setValue(value);
@@ -124,7 +134,7 @@ QDoubleSpinBox *number(double low, double high, double value, int precision = 2,
     return box;
 }
 QSpinBox *sideLength(int value) {
-    auto *box = new QSpinBox;
+    auto *box = new WheelPassthrough<QSpinBox>;
     box->setRange(64, 4096);
     box->setSingleStep(16);
     box->setSuffix(" px");
@@ -251,7 +261,7 @@ void AstroWindow::buildControls(QWidget *pane) {
     alignButton = button("2. 亚像素配准与质量评分", registration, "primary");
     auto *retain = row(registration);
     retain->addWidget(new QLabel("保留比例"));
-    keep = new QSlider(Qt::Horizontal);
+    keep = new WheelPassthrough<QSlider>(Qt::Horizontal);
     keep->setRange(1, 100);
     keep->setValue(50);
     keep->setTracking(false);
@@ -517,7 +527,7 @@ void AstroWindow::buildViewer(QWidget *parent) {
     filter->setToolTip("全局质量按整帧排序。月面各 AP 按局部质量和采样位置独立选帧。");
     bar->addWidget(filter);
     auto *timeline = new QHBoxLayout;
-    scrub = new QSlider(Qt::Horizontal);
+    scrub = new WheelPassthrough<QSlider>(Qt::Horizontal);
     scrub->setObjectName("playbackSlider");
     scrub->setMinimumWidth(100);
     scrub->setRange(0, 0);

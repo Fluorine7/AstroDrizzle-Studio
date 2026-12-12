@@ -147,6 +147,32 @@ void checkPreviewToolbar(AstroWindow &window, const QLabel *psf) {
     QApplication::processEvents();
 }
 
+bool sendWheel(QWidget *widget, int delta) {
+    const QPoint center = widget->rect().center();
+    QWheelEvent event(center, widget->mapToGlobal(center), {}, QPoint(0, delta), Qt::NoButton,
+                      Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(widget, &event);
+    return event.isAccepted();
+}
+
+void checkWheelInput(AstroWindow &window) {
+    auto check = [](const auto &controls, auto value) {
+        for (auto *control : controls) {
+            const auto initial = (control->*value)();
+            if (control->isVisible())
+                control->setFocus();
+            for (int delta : {-120, 120}) {
+                require(!sendWheel(control, delta), "Parameter control consumed a wheel event");
+                require((control->*value)() == initial, "Wheel changed a parameter or playback position");
+            }
+        }
+    };
+    check(window.findChildren<QSpinBox *>(), &QSpinBox::value);
+    check(window.findChildren<QDoubleSpinBox *>(), &QDoubleSpinBox::value);
+    check(window.findChildren<QSlider *>(), &QSlider::value);
+    check(window.findChildren<QComboBox *>(), &QComboBox::currentIndex);
+}
+
 void checkPlayback(AstroWindow &window) {
     auto *play = labeled<QPushButton>(window, "▶ 播放");
     auto *slider = window.findChild<QSlider *>("playbackSlider");
@@ -249,6 +275,10 @@ void checkComparisonCanvas() {
     require(snapshot().pixelColor(196, 64).red() == 255, "Stale comparison stretch");
     canvas.showImage(frame, {}, true, false);
     require(snapshot().pixelColor(130, 64) == QColor(Qt::green), "Comparison persisted in single view");
+    canvas.magnify(1);
+    QString zoom;
+    canvas.info = [&](const QString &text) { zoom = text; };
+    require(sendWheel(&canvas, 120) && zoom.startsWith("缩放 120%"), "Preview wheel zoom stopped working");
 }
 
 void checkLunarSettings(AstroWindow &window, const QTemporaryDir &dir) {
@@ -445,6 +475,7 @@ int main(int argc, char **argv) {
                     QFontMetricsF(counter->font(), counter).horizontalAdvance(counter->text()) <= reservedWidth,
                 "Playback counter width was not reserved before extraction");
         checkPlayback(window);
+        checkWheelInput(window);
         labeled<QPushButton>(window, "剔除当前帧")->click();
         align->click();
         until([&] { return stack->isEnabled(); });
