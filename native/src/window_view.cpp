@@ -18,9 +18,6 @@ template <class T> double quantile(std::vector<T> &samples, double q) {
     const double a = *lower;
     return x == i ? a : a + (x - i) * (*std::min_element(lower + 1, samples.end()) - a);
 }
-int statStep(const cv::Mat &plane) {
-    return plane.total() > 1000000 ? std::max(1, int(std::sqrt(plane.total() / 400000.0))) : 1;
-}
 } // namespace
 
 astro::DisplayOptions displayOptions(int stretch, std::array<double, 3> wb) {
@@ -46,33 +43,41 @@ QImage weightPreview(const std::vector<cv::Mat> &weights) {
     return stretchPreview(weights, 3, {gain, gain, gain});
 }
 
-std::array<double, 3> previewBalance(const astro::Image &image) {
-    std::array<double, 3> wb{1, 1, 1};
-    if (image.planes.size() != 3)
-        return wb;
-    const auto &p = image.planes;
-    std::vector<float> sample;
-    const int step = statStep(p[0]);
-    for (int y = 0; y < p[0].rows; y += step)
-        for (int x = 0; x < p[0].cols; x += step)
-            sample.push_back((p[0].at<float>(y, x) + p[1].at<float>(y, x) + p[2].at<float>(y, x)) / 3);
-    const double cut = std::max(quantile(sample, .988), 1e-5);
-    std::array<double, 3> sum{};
-    size_t count = 0;
-    for (int y = 0; y < p[0].rows; y++) {
+std::optional<std::array<double, 3>> previewBalance(const std::vector<cv::Mat> &p) {
+    if (p.size() != 3 || p.front().empty())
+        return std::nullopt;
+    // An odd stride visits all Bayer phases. Bound the work even for large Drizzle results.
+    const int step = int(std::ceil(std::sqrt(p[0].total() / 400000.0))) | 1;
+    const size_t samples = size_t(1 + (p[0].rows - 1) / step) * (1 + (p[0].cols - 1) / step);
+    std::vector<float> levels;
+    std::vector<cv::Vec3f> rgb;
+    levels.reserve(samples);
+    rgb.reserve(samples);
+    for (int y = 0; y < p[0].rows; y += step) {
         const auto *r = p[0].ptr<float>(y), *g = p[1].ptr<float>(y), *b = p[2].ptr<float>(y);
-        for (int x = 0; x < p[0].cols; x++)
-            if ((r[x] + g[x] + b[x]) / 3 > cut) {
-                sum[0] += r[x];
-                sum[1] += g[x];
-                sum[2] += b[x];
-                count++;
-            }
+        for (int x = 0; x < p[0].cols; x += step) {
+            if (!(r[x] > 0 && g[x] > 0 && b[x] > 0 && r[x] < 1 && g[x] < 1 && b[x] < 1))
+                continue;
+            rgb.emplace_back(r[x], g[x], b[x]);
+            levels.push_back(r[x] + g[x] + b[x]);
+        }
     }
-    if (count)
-        for (int c : {0, 2})
-            wb[c] = std::clamp(sum[1] / std::max(1e-6 * count, sum[c]), .5, 2.);
-    return wb;
+    if (levels.size() < 8)
+        return std::nullopt;
+    // Include flat highlights and reject isolated colour outliers using median ratios.
+    const size_t rank = std::min(levels.size() - 8, size_t(.988 * levels.size()));
+    std::nth_element(levels.begin(), levels.begin() + rank, levels.end());
+    const float cut = std::max(levels[rank], 3e-5f);
+    std::vector<double> red, blue;
+    for (const auto &v : rgb)
+        if (v[0] + v[1] + v[2] >= cut) {
+            red.push_back(double(v[1]) / v[0]);
+            blue.push_back(double(v[1]) / v[2]);
+        }
+    if (red.size() < 8)
+        return std::nullopt;
+    return std::array<double, 3>{std::clamp(quantile(red, .5), .25, 4.), 1.,
+                                 std::clamp(quantile(blue, .5), .25, 4.)};
 }
 
 std::vector<cv::Mat> framePreview(const astro::Frame &f, const astro::Settings &s, double rawMax,

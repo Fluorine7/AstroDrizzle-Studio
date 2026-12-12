@@ -94,6 +94,7 @@ class AstroWindow final : public QMainWindow {
     std::vector<int> playlist;
     std::vector<bool> alignedFrames;
     std::array<double, 3> balance{1, 1, 1};
+    std::optional<std::array<double, 3>> frameBalance;
     std::optional<double> automaticRate;
     double manualRate = 0, formulaRate = 0, rotationMidpoint = 0;
     bool kernelPending = false;

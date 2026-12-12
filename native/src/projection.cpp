@@ -28,12 +28,22 @@ struct Axis {
     std::vector<double> common;
     int first, last;
 };
+struct Pixel {
+    double x, y, weightedValue, weight;
+    int ix, iy;
+};
+struct ScanRun {
+    int begin, end;
+};
 
 // Local to a worker range. Reuse allocations across frames and Bayer sites, never
 // across concurrent jobs or reconstructions.
 struct SplatScratch {
     Axis x, y;
     std::vector<float> tmpNum, tmpDen, weighted;
+    std::vector<Pixel> pixels;
+    std::vector<ScanRun> runs;
+    std::vector<double> horizontal;
 };
 
 bool regular(const std::vector<double> &coords) {
@@ -107,7 +117,8 @@ bool separable(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat 
                const std::vector<double> &xs, const std::vector<double> &ys, bool gaussian, double width,
                double fw, SplatScratch &scratch) {
     bool lattice = regular(xs) && regular(ys);
-    auto &[x, y, tmpNum, tmpDen, weighted] = scratch;
+    auto &x = scratch.x, &y = scratch.y;
+    auto &tmpNum = scratch.tmpNum, &tmpDen = scratch.tmpDen, &weighted = scratch.weighted;
     footprints(x, xs, num.cols, width, gaussian, lattice, 1);
     footprints(y, ys, num.rows, width, gaussian, lattice, fw);
     if (x.taps.empty() || y.taps.empty())
@@ -191,19 +202,81 @@ double rotatedArea(double dx, double dy, double c, double s, double half) {
     return std::clamp(integral, 0., std::min(1., area));
 }
 
-struct Pixel {
-    double x, y, weightedValue, weight;
-    int ix, iy;
-};
+// The original loops visited offsets (dy, dx) in ascending order, then source pixels.
+// At a fixed destination that is exactly descending (iy, ix), stable for ties.
+// Sort short lists of scanline runs instead of all samples for ordinary field rotation.
+template <typename Visit> void visitGaussianBatch(SplatScratch &scratch, Visit visit) {
+    auto &pixels = scratch.pixels;
+    auto &runs = scratch.runs;
+    runs.clear();
+    for (int begin = 0, n = int(pixels.size()); begin < n;) {
+        int end = begin + 1;
+        while (end < n && pixels[end].iy == pixels[begin].iy && pixels[end].ix > pixels[end - 1].ix)
+            ++end;
+        runs.push_back({begin, end});
+        begin = end;
+    }
+    auto earlier = [](const Pixel &a, const Pixel &b) {
+        return a.iy != b.iy ? a.iy > b.iy : a.ix > b.ix;
+    };
+    std::sort(runs.begin(), runs.end(), [&](ScanRun a, ScanRun b) {
+        return earlier(pixels[a.begin], pixels[b.begin]);
+    });
+    for (size_t i = 1; i < runs.size(); ++i) {
+        if (!earlier(pixels[runs[i - 1].begin], pixels[runs[i].end - 1])) {
+            // Interleaved runs or repeated centres require preserving input order for ties.
+            std::stable_sort(pixels.begin(), pixels.end(), earlier);
+            for (const auto &p : pixels)
+                visit(p);
+            return;
+        }
+    }
+    for (auto run : runs)
+        for (int j = run.end; j > run.begin;)
+            visit(pixels[--j]);
+}
+
+bool gaussianBatch(cv::Mat &num, cv::Mat &den, double width, int radius, SplatScratch &scratch) {
+    auto &wx = scratch.horizontal;
+    wx.resize(std::min(num.cols, 2 * radius + 1));
+    const double extent = 2.5 * width;
+    bool used = false;
+    visitGaussianBatch(scratch, [&](const Pixel &p) {
+        int left = std::max(0, p.ix - radius), right = std::min(num.cols - 1, p.ix + radius);
+        while (left <= right && p.x - left > extent)
+            ++left;
+        while (right >= left && right - p.x > extent)
+            --right;
+        if (left > right)
+            return;
+        for (int x = left; x <= right; ++x)
+            wx[x - left] = axisWeight(x - p.x, width, true);
+        const int last = std::min(num.rows - 1, p.iy + radius);
+        for (int y = std::max(0, p.iy - radius); y <= last; ++y) {
+            const double wy = axisWeight(y - p.y, width, true);
+            if (wy <= 0)
+                continue;
+            auto *n = num.ptr<float>(y);
+            auto *d = den.ptr<float>(y);
+            for (int x = left; x <= right; ++x) {
+                const double weight = wx[x - left] * wy;
+                n[x] = float(n[x] + weight * p.weightedValue);
+                d[x] = float(d[x] + weight * p.weight);
+            }
+            used = true;
+        }
+    });
+    return used;
+}
 
 bool rotatedSplat(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat &weights,
                   const std::vector<double> &xs, const std::vector<double> &ys, double c, double s,
-                  bool gaussian, double width, double fw) {
+                  bool gaussian, double width, double fw, SplatScratch &scratch) {
     const double extent = gaussian ? 2.5 * width : .5 * width * (std::abs(c) + std::abs(s)) + .5;
     const int radius = int(std::ceil(extent));
     const int batchRows = std::max(1, 65536 / values.cols);
     bool used = false;
-    std::vector<Pixel> pixels;
+    auto &pixels = scratch.pixels;
     for (int start = 0; start < values.rows; start += batchRows) {
         pixels.clear();
         for (int i = start; i < std::min(values.rows, start + batchRows); ++i) {
@@ -221,6 +294,10 @@ bool rotatedSplat(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::M
                     {x, y, val[j] * weight, weight, int(std::floor(x + .5)), int(std::floor(y + .5))});
             }
         }
+        if (gaussian) {
+            used |= gaussianBatch(num, den, width, radius, scratch);
+            continue;
+        }
         for (int dy = -radius; dy <= radius; ++dy) {
             for (int dx = -radius; dx <= radius; ++dx) {
                 for (const auto &p : pixels) {
@@ -228,8 +305,7 @@ bool rotatedSplat(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::M
                     if (tx < 0 || tx >= num.cols || ty < 0 || ty >= num.rows)
                         continue;
                     double ddx = tx - p.x, ddy = ty - p.y;
-                    double weight = gaussian ? axisWeight(ddx, width, true) * axisWeight(ddy, width, true)
-                                             : rotatedArea(ddx, ddy, c, s, .5 * width);
+                    double weight = rotatedArea(ddx, ddy, c, s, .5 * width);
                     if (weight <= 0)
                         continue;
                     auto &n = num.at<float>(ty, tx);
@@ -260,8 +336,8 @@ bool splatImpl(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat 
         (!weights.empty() && (weights.size() != values.size() || weights.type() != CV_32F)))
         throw std::invalid_argument("Invalid splat plane");
     bool gauss = kernel == "gaussian";
-    return rotated ? rotatedSplat(num, den, values, weights, xs, ys, cosine, sine, gauss, param * step,
-                                  frameWeight)
+    return rotated ? rotatedSplat(num, den, values, weights, xs, ys, cosine, sine, gauss, width,
+                                  frameWeight, scratch)
                    : separable(num, den, values, weights, xs, ys, gauss, width, frameWeight, scratch);
 }
 

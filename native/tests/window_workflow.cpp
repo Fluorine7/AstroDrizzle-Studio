@@ -37,13 +37,13 @@ void until(const std::function<bool()> &ready) {
         QThread::msleep(2);
     }
 }
-void makeLunarSer(const QString &path, int n = 12, bool stationary = false) {
+void makeLunarSer(const QString &path, int n = 12, bool stationary = false, int bayer = 8) {
     constexpr int w = 128, h = 96;
     QFile file(path);
     require(file.open(QIODevice::WriteOnly), "Could not create fixture");
     QByteArray header(178, 0);
     memcpy(header.data(), "LUCAM-RECORDER", 14);
-    for (auto [offset, value] : {std::pair{18, 8}, {26, w}, {30, h}, {34, 16}, {38, n}})
+    for (auto [offset, value] : {std::pair{18, bayer}, {26, w}, {30, h}, {34, 16}, {38, n}})
         qToLittleEndian<quint32>(value, header.data() + offset);
     require(file.write(header) == 178, "Incomplete SER header");
     QByteArray row(w * 2, Qt::Uninitialized);
@@ -52,7 +52,9 @@ void makeLunarSer(const QString &path, int n = 12, bool stationary = false) {
             for (int x = 0; x < w; x++) {
                 double a = x - .2 * (stationary ? 0 : k), b = y - .15 * (stationary ? 0 : k);
                 double s = 12000 + 4700 * std::sin(.14 * a + .07 * b) + 1800 * std::cos(.033 * a - .19 * b);
-                if ((x % 2) == (y % 2))
+                if (bayer == 10) // GBRG with a strong green cast on an otherwise neutral surface.
+                    s *= (x % 2) == (y % 2) ? 1. : (x % 2 ? .58 : .65);
+                else if ((x % 2) == (y % 2))
                     s *= x % 2 ? .83 : 1.06;
                 qToLittleEndian<quint16>(quint16(s), row.data() + 2 * x);
             }
@@ -419,6 +421,60 @@ void checkComparisonCanvas() {
     require(sendWheel(&canvas, 120) && zoom.startsWith("缩放 120%"), "Preview wheel zoom stopped working");
 }
 
+void checkPreviewBalance(AstroWindow &window, const QTemporaryDir &dir) {
+    std::vector<cv::Mat> flat;
+    for (float level : {.125f, .375f, .25f})
+        flat.emplace_back(12, 12, CV_32F, cv::Scalar(level));
+    flat[1].at<float>(0, 0) = 1.f;
+    flat[2].at<float>(0, 1) = 0.f;
+    const auto gains = previewBalance(flat);
+    require(gains && *gains == std::array<double, 3>{3., 1., 1.5},
+            "Flat highlights or clipped samples broke the neutral preview");
+    for (auto &channel : flat)
+        channel.setTo(0);
+    require(!previewBalance(flat), "An empty frame must not set the sequence white balance");
+
+    const auto path = dir.filePath("moon-green.ser");
+    makeLunarSer(path, 6, false, 10);
+    auto *canvas = window.findChild<QWidget *>("previewCanvas");
+    auto *balance = labeled<QCheckBox>(window, "中性白平衡预览");
+    auto *scan = labeled<QPushButton>(window, "1. 扫描并提取帧");
+    auto *align = labeled<QPushButton>(window, "2. 亚像素配准与质量评分");
+    auto *stack = labeled<QPushButton>(window, "3. 执行 Drizzle 重建");
+    require(canvas, "Missing preview canvas");
+    window.openSource(path);
+    until([&] { return scan->isEnabled(); });
+    choice(window, "Gamma (0.55)")->setCurrentText("Gamma (0.55)");
+    labeled<QCheckBox>(window, "显示 AP 网格")->setChecked(false);
+    auto sample = [&](bool enabled) {
+        balance->setChecked(enabled);
+        QImage image(canvas->size(), QImage::Format_RGB32);
+        canvas->render(&image);
+        // Average an interior patch clear of the alignment crosshair at 1:1.
+        const QRect patch(image.rect().center() + QPoint(8, 8), QSize(24, 20));
+        return image.copy(patch).scaled(1, 1, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).pixelColor(0, 0);
+    };
+    auto check = [&](const char *stage) {
+        labeled<QPushButton>(window, "1:1")->click();
+        const QColor raw = sample(false), wb = sample(true);
+        std::printf("Preview %s RGB: off %d %d %d, on %d %d %d\n", stage, raw.red(), raw.green(), raw.blue(),
+                    wb.red(), wb.green(), wb.blue());
+        require(raw.green() > std::max(raw.red(), raw.blue()) + 20, "Fixture lost the green cast");
+        require(wb.green() > 80 && std::abs(wb.green() - wb.red()) < 8 && std::abs(wb.green() - wb.blue()) < 8,
+                "Neutral preview did not balance a green Bayer frame before reconstruction");
+        require(sample(false) == raw, "Unchecking white balance did not restore the original colors");
+        balance->setChecked(true);
+    };
+    check("loaded");
+    scan->click();
+    until([&] { return align->isEnabled(); });
+    check("extracted");
+    align->click();
+    until([&] { return stack->isEnabled(); });
+    require(choice(window, "单帧原始 / 验色")->currentIndex() == 1, "Missing aligned single-frame preview");
+    check("aligned");
+}
+
 void checkRotatingPlayback(AstroWindow &window, const QTemporaryDir &dir) {
     // A ten-minute time lapse with two off-axis targets. Recover the actual angle
     // between them from the rendered view, independent of the global XY shift.
@@ -458,6 +514,11 @@ void checkRotatingPlayback(AstroWindow &window, const QTemporaryDir &dir) {
     require(track && canvas && angleLabel, "Missing registered preview controls");
     window.openSource(file.fileName());
     until([&] { return scan->isEnabled(); });
+    auto *balance = labeled<QCheckBox>(window, "中性白平衡预览");
+    const auto mono = canvas->grab().toImage();
+    balance->setChecked(false);
+    require(mono == canvas->grab().toImage(), "New mono source inherited the previous Bayer balance");
+    balance->setChecked(true);
     scan->click();
     until([&] { return align->isEnabled(); });
     align->click();
@@ -766,6 +827,7 @@ int main(int argc, char **argv) {
         checkComboLabels(window);
         checkPreviewToolbar(window, psf);
         if (argc != 2) {
+            checkPreviewBalance(window, dir);
             checkRotatingPlayback(window, dir);
             checkLunarSettings(window, dir);
         }

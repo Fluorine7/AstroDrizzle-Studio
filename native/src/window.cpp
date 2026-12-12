@@ -821,6 +821,7 @@ void AstroWindow::clearAlignment() {
 void AstroWindow::clearExtraction() {
     stopPlayback();
     clearAlignment();
+    frameBalance.reset();
     data.reset();
     frameIndex = 0;
     clearResult();
@@ -1180,10 +1181,10 @@ void AstroWindow::runDrizzle() {
         const auto projectedMs = elapsed.elapsed();
         if (out->planes.empty())
             throw std::runtime_error("重建结果为空");
-        auto wb = previewBalance(*out);
+        auto wb = previewBalance(out->planes);
         return [this, out, wb, cfg, elapsed, selectedMs, projectedMs] {
             image = out;
-            balance = wb;
+            balance = wb.value_or(frameBalance.value_or(std::array<double, 3>{1, 1, 1}));
             resultSettings = cfg;
             if (out->fwhm > 0) {
                 const bool theory = out->fwhmMethod == "theoretical";
@@ -1421,7 +1422,7 @@ void AstroWindow::refreshFrame(bool reset) {
         const bool aligned = data && alignment && (index == 1 || index == 3) && alignedFrames.at(frameIndex);
         const bool showRotation = aligned && derot->currentIndex() != 0 && graph->includedCount();
         angleLabel->setVisible(showRotation);
-        const auto wb = whiteBalance->isChecked() ? balance : std::array<double, 3>{1, 1, 1};
+        auto wb = whiteBalance->isChecked() ? balance : std::array<double, 3>{1, 1, 1};
         std::vector<cv::Mat> linear;
         std::vector<std::pair<QRectF, bool>> boxes;
         QImage display;
@@ -1457,6 +1458,13 @@ void AstroWindow::refreshFrame(bool reset) {
                 linear = framePreview(cropFrame, cfg, ds.rawMax, nullptr);
             } else {
                 linear = framePreview(f, cfg, ds.rawMax, aligned ? &alignment->shifts.at(k) : nullptr, angle);
+            }
+            // Keep the same gains during playback. A blank frame must not lock in unity gains.
+            // Both halves of comparison use the reconstructed image's balance.
+            if (whiteBalance->isChecked() && index != 3 && linear.size() == 3) {
+                if (!frameBalance)
+                    frameBalance = previewBalance(linear);
+                wb = frameBalance.value_or(wb);
             }
             cross = aligned && index == 1;
             if (data && alignment && apOverlay->isChecked() && (index == 1 || index == 2)) {

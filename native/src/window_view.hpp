@@ -11,7 +11,7 @@ astro::DisplayOptions displayOptions(int stretch, std::array<double, 3> balance 
 QImage stretchPreview(const std::vector<cv::Mat> &planes, int stretch,
                       std::array<double, 3> balance = {1, 1, 1});
 QImage weightPreview(const std::vector<cv::Mat> &weights);
-std::array<double, 3> previewBalance(const astro::Image &);
+std::optional<std::array<double, 3>> previewBalance(const std::vector<cv::Mat> &planes);
 std::vector<cv::Mat> framePreview(const astro::Frame &, const astro::Settings &, double rawMax,
                                   const astro::Point *alignment, double correctionDegrees = 0);
 class AstroCanvas : public QWidget {

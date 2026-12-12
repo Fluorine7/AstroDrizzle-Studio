@@ -201,6 +201,54 @@ void testTapOrder() {
     }
 }
 
+void testRotatedGaussianOrder() {
+    // Rows 255 and 256 overlap across the original 65536-sample batch boundary.
+    // A half-pixel Y offset makes the rounded row change as X crosses zero.
+    constexpr int cols = 256, rows = 260;
+    constexpr double fw = .713;
+    std::vector<double> xs(cols), ys(rows);
+    cv::Mat1d values(rows, cols);
+    cv::Mat1f weights(rows, cols);
+    for (int x = 0; x < cols; ++x)
+        xs[x] = (x - 128) * 4. + .25;
+    for (int y = 0; y < rows; ++y) {
+        ys[y] = (y - 256) * 4. + .5;
+        for (int x = 0; x < cols; ++x) {
+            values(y, x) = (x * 23 + y * 13) % 101 + .237;
+            weights(y, x) = float((x + 7 * y) % 17) / 17.f;
+        }
+    }
+    for (double angle : {-.0027, .0027, .31}) {
+        if (angle == .31)
+            xs[128] = xs[127]; // Equal centers must retain sensor order.
+        const double c = std::cos(angle), s = std::sin(angle);
+        cv::Mat1f sum(32, 40, .123f), den(32, 40, .37f);
+        cv::Mat1f expected = sum.clone(), coverage = den.clone();
+        check(splat(sum, den, values, weights, xs, ys, true, c, s, "gaussian", .5, 2., fw),
+              "Rotated Gaussian missed the canvas");
+        // Scalar reference in the original batch, dy, dx, sensor order for sigma = 1.
+        for (int start = 0; start < rows; start += 256)
+            for (int dy = -3; dy <= 3; ++dy)
+                for (int dx = -3; dx <= 3; ++dx)
+                    for (int i = start; i < std::min(start + 256, rows); ++i)
+                        for (int j = 0; j < cols; ++j) {
+                            const double x = c * xs[j] - s * ys[i] + .5 * sum.cols;
+                            const double y = s * xs[j] + c * ys[i] + .5 * sum.rows;
+                            const int u = int(std::floor(x + .5)) + dx, v = int(std::floor(y + .5)) + dy;
+                            if (u < 0 || u >= sum.cols || v < 0 || v >= sum.rows ||
+                                std::abs(u - x) > 2.5 || std::abs(v - y) > 2.5)
+                                continue;
+                            const double w = weights(i, j) * float(fw);
+                            const double k = std::exp(-(u - x) * (u - x) * .5) *
+                                             std::exp(-(v - y) * (v - y) * .5);
+                            expected(v, u) = float(expected(v, u) + k * (values(i, j) * w));
+                            coverage(v, u) = float(coverage(v, u) + k * w);
+                        }
+        check(cv::norm(sum, expected, cv::NORM_INF) == 0 && cv::norm(den, coverage, cv::NORM_INF) == 0,
+              "Rotated Gaussian changed sample or weight accumulation");
+    }
+}
+
 void testNativeSampleConversion() {
     // Include signed FITS, 32-bit values beyond exact float integer precision,
     // fractional scaled FITS and interleaved decoded RGB. Use non-contiguous ROIs.
@@ -316,6 +364,7 @@ int main() {
         testAbortAndDimensions();
         testInteriorSkyBudget();
         testTapOrder();
+        testRotatedGaussianOrder();
         testNativeSampleConversion();
         testParallelPasses();
         return 0;
