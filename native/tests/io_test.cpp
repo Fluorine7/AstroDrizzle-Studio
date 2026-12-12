@@ -32,18 +32,18 @@ QByteArray chunk(QByteArray id, const QByteArray &body) {
     return id + little<quint32>(quint32(body.size())) + body + QByteArray(body.size() % 2, 0);
 }
 
-void testPalettedAvi(const QDir &root) {
-    // Two 4 x 2 pal8 DIB frames. The gray palette is intentionally inverted:
+void testPalettedAvi(const QDir &root, int width, bool topDown) {
+    // Two 4-byte-stride pal8 DIB frames. The gray palette is intentionally inverted:
     // Bayer ADUs must retain the indices even when the displayed gray values differ.
     auto u16 = [](quint16 x) { return little(x); };
     auto u32 = [](quint32 x) { return little(x); };
     const QByteArray hd = u32(50000) + u32(160) + u32(0) + u32(0) + u32(2) + u32(0) + u32(1) + u32(8) +
-                          u32(4) + u32(2) + QByteArray(16, 0);
+                          u32(width) + u32(2) + QByteArray(16, 0);
     const QByteArray sh = QByteArray("vidsDIB ") + u32(0) + u16(0) + u16(0) + u32(0) + u32(1) + u32(20) +
-                          u32(0) + u32(2) + u32(8) + u32(0xffffffff) + u32(0) + u16(0) + u16(0) + u16(4) +
+                          u32(0) + u32(2) + u32(8) + u32(0xffffffff) + u32(0) + u16(0) + u16(0) + u16(width) +
                           u16(2);
-    QByteArray fmt =
-        u32(40) + u32(4) + u32(2) + u16(1) + u16(8) + u32(0) + u32(8) + u32(0) + u32(0) + u32(256) + u32(0);
+    QByteArray fmt = u32(40) + u32(width) + u32(topDown ? -2 : 2) + u16(1) + u16(8) + u32(0) + u32(8) +
+                     u32(0) + u32(0) + u32(256) + u32(0);
     for (int c = 255; c >= 0; --c)
         fmt += QByteArray(3, char(c)) + QByteArray(1, 0);
     auto streams = chunk("LIST", "strl" + chunk("strh", sh) + chunk("strf", fmt));
@@ -56,8 +56,8 @@ void testPalettedAvi(const QDir &root) {
     expect(seq.frames.size() == 2 && seq.frames[0].raw.type() == CV_8UC1, "PAL8 channel/depth");
     for (int k = 0; k < 2; k++) {
         for (int y = 0; y < 2; y++)
-            for (int x = 0; x < 4; x++)
-                expect(seq.frames[k].raw.at<uchar>(y, x) == 1 + 8 * k + 4 * y + x,
+            for (int x = 0; x < width; x++)
+                expect(seq.frames[k].raw.at<uchar>(y, x) == 1 + 8 * k + 4 * (topDown ? 1 - y : y) + x,
                        "PAL8 flipped or palette-mapped");
         expect(std::abs(seq.frames[k].seconds - double(k) / 20) < 1e-12, "AVI time");
     }
@@ -251,7 +251,9 @@ int main(int argc, char **argv) {
         qputenv("TMPDIR", QFile::encodeName(work.path()));
         qputenv("TEMP", QFile::encodeName(work.path()));
         qputenv("TMP", QFile::encodeName(work.path()));
-        testPalettedAvi(dir);
+        testPalettedAvi(dir, 4, false);
+        testPalettedAvi(dir, 4, true);
+        testPalettedAvi(dir, 3, false);
         testSer(dir);
         testFits(dir);
         testOutputs(dir);

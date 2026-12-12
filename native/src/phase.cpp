@@ -14,14 +14,13 @@ size_t fftThreads(const cv::Mat &plane) {
     return std::clamp<size_t>(plane.total() / (128 * 128), 1, std::clamp(cv::getNumThreads(), 1, 4));
 }
 
-cv::Mat windowedSpectrum(const cv::Mat &input, const cv::Mat &window) {
-    cv::Mat centered;
+cv::Mat windowedSpectrum(const cv::Mat &input, const cv::Mat &window, size_t threads, cv::Mat &centered) {
     input.convertTo(centered, CV_64F);
     centered -= cv::mean(input)[0];
     cv::multiply(centered, window, centered);
     cv::Mat spectrum(input.rows, input.cols / 2 + 1, CV_64FC2);
     pocketfft::r2c(shape(input), strides(centered), strides(spectrum), {0, 1}, pocketfft::FORWARD,
-                   centered.ptr<double>(), spectrum.ptr<std::complex<double>>(), 1., fftThreads(input));
+                   centered.ptr<double>(), spectrum.ptr<std::complex<double>>(), 1., threads);
     return spectrum;
 }
 } // namespace
@@ -48,13 +47,28 @@ PhaseReference::PhaseReference(const cv::Mat &ref) {
         for (int x = 0; x < frequencies; x++)
             lp[x] = frequencyY * frequencyX[x];
     }
-    spectrum = windowedSpectrum(ref, window);
+    cv::Mat centered;
+    spectrum = windowedSpectrum(ref, window, fftThreads(ref), centered);
 }
-Point PhaseReference::measure(const cv::Mat &mov) const {
+int PhaseReference::batchSize(const cv::Mat &raw, int bin) {
+    // Binned plane, spectrum, correlation and windowed input. Leave headroom
+    // for tracking-plane extraction and conversion of non-integer inputs.
+    size_t bytes = 40 * size_t(raw.rows / bin) * (raw.cols / bin);
+    if (raw.channels() > 1)
+        bytes += raw.total() * raw.elemSize1();
+    if (raw.depth() != CV_8U && raw.depth() != CV_16U)
+        bytes += raw.total() * sizeof(double);
+    return int(std::clamp<size_t>((96u << 20) / std::max<size_t>(1, bytes), 1,
+                                  std::clamp(cv::getNumThreads(), 1, 8)));
+}
+Point PhaseReference::measure(const cv::Mat &mov, bool parallel) const {
     const int w = mov.cols, h = mov.rows;
     if (w < 8 || h < 8)
         return {};
-    cv::Mat r(mov.size(), CV_64F), m = windowedSpectrum(mov, window);
+    const size_t threads = parallel ? fftThreads(mov) : 1;
+    // The forward FFT has consumed its real input before the inverse needs an output.
+    cv::Mat r;
+    cv::Mat m = windowedSpectrum(mov, window, threads, r);
     cv::mulSpectrums(m, spectrum, m, 0, true);
     auto normalizeRows = [&](const cv::Range &range) {
         for (int y = range.start; y < range.end; ++y) {
@@ -64,12 +78,12 @@ Point PhaseReference::measure(const cv::Mat &mov) const {
                 row[x] *= lp[x] / std::max(1e-9, std::hypot(row[x][0], row[x][1]));
         }
     };
-    if (m.total() >= 128 * 128)
+    if (parallel && m.total() >= 128 * 128)
         cv::parallel_for_(cv::Range(0, h), normalizeRows, 8);
     else
         normalizeRows(cv::Range(0, h));
     pocketfft::c2r(shape(r), strides(m), strides(r), {0, 1}, pocketfft::BACKWARD,
-                   m.ptr<std::complex<double>>(), r.ptr<double>(), 1. / r.total(), fftThreads(r));
+                   m.ptr<std::complex<double>>(), r.ptr<double>(), 1. / r.total(), threads);
     cv::Point peak;
     cv::minMaxLoc(r, nullptr, nullptr, nullptr, &peak);
     auto value = [&](int x, int y) { return r.at<double>((y + h) % h, (x + w) % w); };

@@ -1,5 +1,6 @@
 #include "analysis.hpp"
 #include "math.hpp"
+#include <atomic>
 #include <climits>
 #include <limits>
 #include <set>
@@ -111,9 +112,10 @@ KernelAdvice compactAdvice(const Sequence &seq, const Alignment &al, const Setti
 }
 
 struct Geometry {
-    Point rawFirst, rawLast, origin, interiorFirst, interiorLast;
+    Point origin, interiorFirst, interiorLast;
     double co, si;
     int frame;
+    std::array<Point, 2> first, last;
 };
 struct PatchInfo {
     std::vector<cv::Mat> spectra;
@@ -140,15 +142,18 @@ bool hasHoles(const PatchInfo &patch, const Sampling &plan, cv::Size crop, cv::S
                   low(Point(window.origin) + Point(plan.side, plan.side), Point(crop.width, crop.height)) -
                   Point(1, 1);
         Point dir = angles[window.frame];
-        Geometry g{first,
-                   last,
-                   window.center - selected.offset,
+        Geometry g{window.center - selected.offset,
                    {-INFINITY, -INFINITY},
                    {INFINITY, INFINITY},
                    dir.x,
                    dir.y,
-                   window.frame};
+                   window.frame,
+                   {},
+                   {}};
         for (int a = 0; a < (bayer ? 2 : 1); a++) {
+            Point site = pattern[a * 3];
+            g.first[a] = first + Point(mod(site.x - first.x, pitch), mod(site.y - first.y, pitch));
+            g.last[a] = last - Point(mod(last.x - site.x, pitch), mod(last.y - site.y, pitch));
             int c = 2 * a;
             Point shift = plan.colorOffset[c][window.frame];
             double factor = plan.colorScale[c];
@@ -183,10 +188,7 @@ bool hasHoles(const PatchInfo &patch, const Sampling &plan, cv::Size crop, cv::S
                     if (!found[a]) {
                         int c = 2 * a;
                         Point site = pattern[a * 3];
-                        Point first = g.rawFirst + Point(mod(site.x - g.rawFirst.x, pitch),
-                                                         mod(site.y - g.rawFirst.y, pitch));
-                        Point last = g.rawLast - Point(mod(g.rawLast.x - site.x, pitch),
-                                                       mod(g.rawLast.y - site.y, pitch));
+                        Point first = g.first[a], last = g.last[a];
                         if (first.x > last.x || first.y > last.y)
                             continue;
                         double factor = plan.colorScale[c], halfOut = .5 * factor / s.scale;
@@ -296,6 +298,8 @@ KernelAdvice lunarAdvice(const Sequence &seq, const Alignment &al, const Setting
                       patches.end());
     if (patches.empty())
         return {gaussian ? .45 : .90, 0, 0, QStringLiteral("没有可用的 AP 帧")};
+    const int count = int(patches.size());
+    const int workers = std::clamp(cv::getNumThreads(), 1, std::min(count, 12));
     auto evaluate = [&](double p) {
         std::vector<cv::Mat> kernels;
         for (int a = 0; a < colors; a++) {
@@ -307,26 +311,31 @@ KernelAdvice lunarAdvice(const Sequence &seq, const Alignment &al, const Setting
             cv::dft(axis * axis.t(), response, cv::DFT_COMPLEX_OUTPUT);
             kernels.push_back(response);
         }
-        int holes = 0;
-        Values minima, variations;
-        for (auto &ap : patches) {
-            double minWeight = INFINITY, var = 0;
-            for (int a = 0; a < colors; a++) {
+        Values minima(count), variations(count);
+        cv::parallel_for_(
+            cv::Range(0, count),
+            [&](const cv::Range &range) {
                 cv::Mat convolution, response;
-                cv::mulSpectrums(kernels[a], ap.spectra[a], convolution, 0);
-                cv::dft(convolution, response, cv::DFT_INVERSE | cv::DFT_REAL_OUTPUT | cv::DFT_SCALE);
-                cv::Scalar m, sd;
-                cv::meanStdDev(response, m, sd);
-                double floor;
-                cv::minMaxLoc(response, &floor, nullptr);
-                double avg = std::max(m[0], 1e-12);
-                minWeight = std::min(minWeight, std::max(0., floor / avg));
-                var = std::max(var, sd[0] / avg);
-            }
-            holes += minWeight < 1e-6;
-            minima.push_back(minWeight);
-            variations.push_back(var);
-        }
+                for (int i = range.start; i < range.end; ++i) {
+                    const auto &ap = patches[i];
+                    double minWeight = INFINITY, var = 0;
+                    for (int a = 0; a < colors; a++) {
+                        cv::mulSpectrums(kernels[a], ap.spectra[a], convolution, 0);
+                        cv::dft(convolution, response, cv::DFT_INVERSE | cv::DFT_REAL_OUTPUT | cv::DFT_SCALE);
+                        cv::Scalar m, sd;
+                        cv::meanStdDev(response, m, sd);
+                        double floor;
+                        cv::minMaxLoc(response, &floor, nullptr);
+                        double avg = std::max(m[0], 1e-12);
+                        minWeight = std::min(minWeight, std::max(0., floor / avg));
+                        var = std::max(var, sd[0] / avg);
+                    }
+                    minima[i] = minWeight;
+                    variations[i] = var;
+                }
+            },
+            workers);
+        const int holes = int(std::count_if(minima.begin(), minima.end(), [](double v) { return v < 1e-6; }));
         return std::make_tuple(holes, percentile(variations, .90), percentile(minima, .1),
                                *std::min_element(minima.begin(), minima.end()));
     };
@@ -350,9 +359,28 @@ KernelAdvice lunarAdvice(const Sequence &seq, const Alignment &al, const Setting
     bool holes = false;
     if (verify && transformed) {
         auto anyHoles = [&](double width) {
-            return std::any_of(patches.begin(), patches.end(), [&](auto &ap) {
-                return hasHoles(ap, plan, crop, out, s, bayer, width, angles, progress);
-            });
+            if (workers == 1)
+                return std::any_of(patches.begin(), patches.end(), [&](auto &ap) {
+                    return hasHoles(ap, plan, crop, out, s, bayer, width, angles, progress);
+                });
+            // Only the caller invokes the progress/cancellation callback. Limit speculative
+            // work on narrow kernels where the first failing patch ends the search.
+            std::atomic<bool> found{false};
+            for (int start = 0; start < count; start += workers * 2) {
+                report(progress, 85, QStringLiteral("核验实际投影覆盖"));
+                cv::parallel_for_(
+                    cv::Range(start, std::min(count, start + workers * 2)),
+                    [&](const cv::Range &range) {
+                        for (int i = range.start; i < range.end && !found.load(std::memory_order_relaxed);
+                             ++i)
+                            if (hasHoles(patches[i], plan, crop, out, s, bayer, width, angles, {}))
+                                found.store(true, std::memory_order_relaxed);
+                    },
+                    workers);
+                if (found.load(std::memory_order_relaxed))
+                    return true;
+            }
+            return false;
         };
         holes = anyHoles(advice.width);
         if (holes && advice.width < widths.back()) {

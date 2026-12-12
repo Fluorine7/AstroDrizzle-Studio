@@ -121,6 +121,13 @@ void testPhaseCorrelationOnOverlapSizes() {
 }
 
 void testScanStatistics() {
+    cv::Mat1f pixels(13, 17);
+    cv::RNG input(193);
+    input.fill(pixels, cv::RNG::UNIFORM, 1., 200.);
+    const auto original = pixels.clone();
+    const auto interpolated = astro::green(pixels, "GBRG");
+    check(cv::norm(pixels, original, cv::NORM_INF) == 0 && interpolated.data != pixels.data,
+          "green interpolation modified the input sensor pixels");
     for (const auto size : {cv::Size(1032, 1032), cv::Size(1030, 94), cv::Size(99, 83)}) {
         for (int type : {CV_8UC1, CV_16UC1, CV_8UC3, CV_32FC1}) {
             cv::Mat sensor(size, type);
@@ -163,6 +170,37 @@ void testScanStatistics() {
     }
 }
 
+void testParallelTrackingJump() {
+    astro::Sequence seq;
+    seq.sensor = {192, 144};
+    cv::Mat terrain(seq.sensor, CV_16U);
+    cv::RNG rng(111);
+    rng.fill(terrain, cv::RNG::UNIFORM, 0, 4000);
+    for (int dx : {0, 4, 36, 40, 72, 76, 42, 38, 10, 6}) {
+        const cv::Matx23d shift(1, 0, dx, 0, 1, 0);
+        cv::warpAffine(terrain, seq.frames.emplace_back().raw, shift, seq.sensor, cv::INTER_NEAREST,
+                       cv::BORDER_WRAP);
+    }
+    astro::Settings settings;
+    settings.crop = 96;
+    auto serial = seq;
+    const int initial = cv::getNumThreads();
+    cv::setNumThreads(1);
+    astro::extract(serial, settings);
+    cv::setNumThreads(4);
+    astro::extract(seq, settings);
+    cv::setNumThreads(initial);
+    check(serial.frames[2].centroid.x > 126 && serial.frames[4].centroid.x > 160,
+          "fixture must change the tracking reference inside a batch");
+    for (size_t i = 0; i < seq.frames.size(); ++i) {
+        const auto &a = serial.frames[i], &b = seq.frames[i];
+        check(a.centroid == b.centroid && a.origin == b.origin && a.included == b.included &&
+                  a.lap == b.lap && a.flux == b.flux && a.peak == b.peak &&
+                  cv::norm(a.raw, b.raw, cv::NORM_INF) == 0,
+              "batched tracking changed the crop or statistics after a jump");
+    }
+}
+
 void testParallelAlignment() {
     astro::Sequence seq;
     seq.sensor = {192, 160};
@@ -186,8 +224,9 @@ void testParallelAlignment() {
     cv::setNumThreads(4);
     const auto parallel = astro::alignLunar(seq, settings, {});
     cv::setNumThreads(initialThreads);
-    check(serial.reference == parallel.reference && serial.aps.size() == parallel.aps.size() &&
-          serial.colorOffset == parallel.colorOffset && serial.colorScale == parallel.colorScale,
+    check(serial.shifts == parallel.shifts && serial.alphas == parallel.alphas &&
+              serial.reference == parallel.reference && serial.aps.size() == parallel.aps.size() &&
+              serial.colorOffset == parallel.colorOffset && serial.colorScale == parallel.colorScale,
           "thread count changed CFA registration or reference");
     for (size_t i = 0; i < serial.aps.size(); ++i) {
         const auto &a = serial.aps[i], &b = parallel.aps[i];
@@ -244,6 +283,7 @@ int main() {
         testFlatSurface();
         testPhaseCorrelationOnOverlapSizes();
         testScanStatistics();
+        testParallelTrackingJump();
         testParallelAlignment();
         testAutomaticAPArea();
         return 0;

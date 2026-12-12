@@ -178,8 +178,16 @@ static void checkTransformedAP() {
             ap.scores.push_back(1 + 2 * k);
             ap.shifts.emplace_back();
         }
-        a.aps.push_back(ap);
+        a.aps.assign(5, ap);
+        const int initial = cv::getNumThreads();
+        cv::setNumThreads(1);
+        const auto serial = recommendKernel(seq, a, s);
+        cv::setNumThreads(4);
         const auto advice = recommendKernel(seq, a, s);
+        cv::setNumThreads(initial);
+        require(serial.width == advice.width && serial.cv == advice.cv &&
+                    serial.minRelative == advice.minRelative,
+                "Thread count changed transformed AP coverage");
         require(advice.width == test.expected && (advice.minRelative == 0) == test.holes,
                 "Incorrect transformed CFA lattice coverage");
     }

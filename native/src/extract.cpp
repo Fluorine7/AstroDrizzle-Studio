@@ -1,4 +1,3 @@
-#include <optional>
 #include "math.hpp"
 #include "compact.hpp"
 #include <opencv2/imgproc.hpp>
@@ -7,9 +6,12 @@ cv::Mat green(const cv::Mat &raw, const std::string &pattern) {
     cv::Mat plane = asFloat(trackingPlane(raw));
     if (pattern.empty() || raw.channels() == 3)
         return plane;
-    cv::Mat result = plane.clone();
+    // Only non-green sites are written. Their four neighbours are untouched
+    // green sites, or the current sample on a clamped edge.
+    if (plane.data == raw.data)
+        plane = plane.clone();
     for (int y = 0; y < plane.rows; y++) {
-        auto *row = result.ptr<float>(y);
+        auto *row = plane.ptr<float>(y);
         const float *prev = plane.ptr<float>(std::max(0, y - 1)),
                     *next = plane.ptr<float>(std::min(y + 1, plane.rows - 1)), *src = plane.ptr<float>(y);
         int x = pattern[(y % 2) * 2] == 'G' ? 1 : 0;
@@ -17,7 +19,7 @@ cv::Mat green(const cv::Mat &raw, const std::string &pattern) {
             row[x] =
                 .25f * (prev[x] + next[x] + src[std::max(0, x - 1)] + src[std::min(x + 1, plane.cols - 1)]);
     }
-    return result;
+    return plane;
 }
 template <class Pixel, class Value, int FixedFactor = 0>
 static cv::Mat binRaw(const cv::Mat &src, int requested = FixedFactor) {
@@ -116,22 +118,7 @@ void extract(Sequence &data, const Settings &s, const Progress &observer) {
     if (roi.width < 8 || roi.height < 8)
         throw std::invalid_argument("Crop too small");
     const int bin = std::max(w, h) > 1024 ? 4 : 2;
-    std::optional<PhaseReference> anchor;
-    Point anchorShift;
-    for (size_t k = 0; k < data.frames.size(); k++) {
-        auto &frame = data.frames[k];
-        auto binned = binMean(frame.raw, bin, true);
-        Point shift{};
-        if (!anchor)
-            anchor.emplace(binned);
-        else {
-            Point delta = anchor->measure(binned);
-            shift = anchorShift + delta * bin;
-            if (cv::norm(delta) > .2 * std::min(binned.rows, binned.cols)) {
-                anchor.emplace(binned);
-                anchorShift = shift;
-            }
-        }
+    auto finish = [&](Frame &frame, const cv::Mat &binned, Point shift) {
         frame.centroid = Point(.5 * w, .5 * h) + shift;
         int dx = evenRound(frame.centroid.x - .5 * roi.width),
             dy = evenRound(frame.centroid.y - .5 * roi.height);
@@ -153,7 +140,53 @@ void extract(Sequence &data, const Settings &s, const Progress &observer) {
                                plane.cols % bin == 0 && plane.rows % bin == 0;
         frame.flux = cv::mean(exactBins ? binned : plane)[0];
         cv::minMaxLoc(plane, nullptr, &frame.peak);
-        report(observer, int(100 * (k + 1) / data.frames.size()), QStringLiteral("月面提取与追踪"));
+    };
+    const int batch = PhaseReference::batchSize(data.frames.front().raw, bin);
+    std::vector<cv::Mat> bins(batch);
+    std::vector<Point> shifts(batch);
+    bins[0] = binMean(data.frames.front().raw, bin, true);
+    PhaseReference anchor(bins[0]);
+    Point anchorShift{};
+    finish(data.frames.front(), bins[0], {});
+    bins[0].release();
+    const auto progress = [&](size_t done) {
+        report(observer, int(100 * done / data.frames.size()), QStringLiteral("月面提取与追踪"));
+    };
+    progress(1);
+    for (size_t start = 1; start < data.frames.size(); start += batch) {
+        const int count = int(std::min<size_t>(batch, data.frames.size() - start));
+        auto run = [&](const auto &work) {
+            if (count == 1)
+                return work(0);
+            cv::parallel_for_(
+                cv::Range(0, count),
+                [&](const cv::Range &range) {
+                    for (int i = range.start; i < range.end; ++i)
+                        work(i);
+                },
+                count);
+        };
+        run([&](int i) {
+            bins[i] = binMean(data.frames[start + i].raw, bin, true);
+            shifts[i] = anchor.measure(bins[i], count == 1);
+        });
+        // Commit tracking decisions in capture order. A large jump invalidates only
+        // the speculative measurements after it, not the already binned pixels.
+        bool changed = false;
+        for (int i = 0; i < count; ++i) {
+            const Point delta = changed ? anchor.measure(bins[i]) : shifts[i];
+            shifts[i] = anchorShift + delta * bin;
+            if (cv::norm(delta) > .2 * std::min(bins[i].rows, bins[i].cols)) {
+                anchor = PhaseReference(bins[i]);
+                anchorShift = shifts[i];
+                changed = true;
+            }
+        }
+        run([&](int i) {
+            finish(data.frames[start + i], bins[i], shifts[i]);
+            bins[i].release();
+        });
+        progress(start + count);
     }
 }
 } // namespace astro

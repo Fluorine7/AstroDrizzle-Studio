@@ -170,6 +170,22 @@ void testInteriorSkyBudget() {
     }
 }
 
+void testTapOrder() {
+    // The -1 tap must precede both zero taps, with ties kept in sensor order.
+    // These exactly representable floats expose a one-unit rounding difference.
+    const std::vector<double> coords{0., 0., 1.}, single{0.};
+    const cv::Mat samples = (cv::Mat_<float>(1, 3) << 16777216.f, 1.f, -16777216.f);
+    for (bool vertical : {false, true}) {
+        cv::Mat values = samples;
+        if (vertical)
+            values = samples.t();
+        cv::Mat1f sum(1, 1, 0.f), weight(1, 1, 0.f);
+        splat(sum, weight, values, {}, vertical ? single : coords, vertical ? coords : single, false, 1, 0,
+              "square", 3, 1, 1);
+        check(sum(0, 0) == 1.f && weight(0, 0) == 3.f, "Overlapping taps changed accumulation order");
+    }
+}
+
 void testParallelPasses() {
     Fixture f;
     const cv::Point2d growth(7 * 16, 5 * 12);
@@ -237,6 +253,7 @@ int main() {
         testMonoAndDecodedRGB();
         testAbortAndDimensions();
         testInteriorSkyBudget();
+        testTapOrder();
         testParallelPasses();
         return 0;
     } catch (const std::exception &error) {

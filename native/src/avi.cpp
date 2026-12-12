@@ -208,6 +208,28 @@ Sequence readAvi(const QString &path, const Progress &progress) {
     FrameSink sink(seq, stream->nb_frames);
     Pixels info;
     int64_t firstPts = 0;
+    auto append = [&](cv::Mat raw, int64_t pts) {
+        Frame decoded;
+        decoded.raw = std::move(raw);
+        decoded.name = videoFrameName(seq.frames.size());
+        decoded.seconds = pts == AV_NOPTS_VALUE ? seq.frames.size() / fps
+                                                : double(pts - firstPts) * av_q2d(stream->time_base);
+        sink.append(std::move(decoded));
+        if ((seq.frames.size() % 8) == 1) {
+            int pct =
+                stream->nb_frames > 0 ? std::min(99, int(100. * seq.frames.size() / stream->nb_frames)) : 0;
+            report(progress, pct, QStringLiteral("解码 AVI"));
+        }
+    };
+    // FFmpeg decodes the first DIB to establish the palette, row order and timestamps.
+    // For tightly packed 8-bit grayscale frames the sensor samples are the indices
+    // themselves. Copy whole rows instead of unpacking every index through rawvideo.
+    bool direct = false, bottomUp = false;
+    auto packed = [&](const AVPacket *packet) {
+        return packet->data && packet->flags == AV_PKT_FLAG_KEY &&
+               packet->size == qint64(seq.sensor.width) * seq.sensor.height &&
+               packet->pts != AV_NOPTS_VALUE && packet->pts == packet->dts;
+    };
     auto receive = [&]() {
         for (;;) {
             int status = avcodec_receive_frame(decoder.codec, decoder.frame);
@@ -222,33 +244,36 @@ Sequence readAvi(const QString &path, const Progress &progress) {
                 seq.rawMax = (1u << info.depth) - 1;
                 firstPts =
                     frame->best_effort_timestamp == AV_NOPTS_VALUE ? 0 : frame->best_effort_timestamp;
+                direct = decoder.codec->codec_id == AV_CODEC_ID_RAWVIDEO && !decoder.codec->codec_tag &&
+                         decoder.codec->bits_per_coded_sample == 8 && info.paletted && !info.color &&
+                         frame->width % 4 == 0 && packed(decoder.packet) && decoder.packet->pts == firstPts;
+                bottomUp = frame->linesize[0] < 0;
             }
             if (frame->width != seq.sensor.width || frame->height != seq.sensor.height ||
                 frame->format != info.format)
                 fail(QStringLiteral("AVI 视频途中改变了尺寸或像素格式"));
-            Frame decoded;
-            decoded.raw = unpack(decoder, info);
-            decoded.name = videoFrameName(seq.frames.size());
-            decoded.seconds =
-                frame->best_effort_timestamp == AV_NOPTS_VALUE
-                    ? seq.frames.size() / fps
-                    : double(frame->best_effort_timestamp - firstPts) * av_q2d(stream->time_base);
-            sink.append(std::move(decoded));
+            append(unpack(decoder, info), frame->best_effort_timestamp);
             av_frame_unref(frame);
-            if ((seq.frames.size() % 8) == 1) {
-                int pct = stream->nb_frames > 0
-                              ? std::min(99, int(100. * seq.frames.size() / stream->nb_frames))
-                              : 0;
-                report(progress, pct, QStringLiteral("解码 AVI"));
-            }
         }
     };
     int status;
     while ((status = av_read_frame(decoder.input, decoder.packet)) >= 0) {
         if (decoder.packet->stream_index == stream->index) {
-            avCheck(avcodec_send_packet(decoder.codec, decoder.packet),
-                    QStringLiteral("读取 AVI 数据包失败"));
-            receive();
+            const auto packet = decoder.packet;
+            if (direct && !packet->side_data_elems && packed(packet)) {
+                const cv::Mat indices(seq.sensor, CV_8UC1, packet->data);
+                cv::Mat raw;
+                if (bottomUp)
+                    cv::flip(indices, raw, 0);
+                else
+                    indices.copyTo(raw);
+                append(std::move(raw), packet->pts);
+            } else {
+                // A palette update, padding or unusual timing restores normal decoding.
+                direct = false;
+                avCheck(avcodec_send_packet(decoder.codec, packet), QStringLiteral("读取 AVI 数据包失败"));
+                receive();
+            }
         }
         av_packet_unref(decoder.packet);
     }

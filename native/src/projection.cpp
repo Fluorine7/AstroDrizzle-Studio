@@ -24,7 +24,15 @@ struct Tap {
 };
 struct Axis {
     std::vector<Tap> taps;
+    std::vector<double> common;
     int first, last;
+};
+
+// Local to a worker range. Reuse allocations across frames and Bayer sites, never
+// across concurrent jobs or reconstructions.
+struct SplatScratch {
+    Axis x, y;
+    std::vector<float> tmpNum, tmpDen, weighted;
 };
 
 bool regular(const std::vector<double> &coords) {
@@ -40,50 +48,79 @@ bool regular(const std::vector<double> &coords) {
     return true;
 }
 
-Axis footprints(const std::vector<double> &coords, int dimension, double width, bool gaussian, bool lattice,
-                double frameWeight) {
+void footprints(Axis &axis, const std::vector<double> &coords, int dimension, double width, bool gaussian,
+                bool lattice, double frameWeight) {
     const int radius = int(std::ceil(width * (gaussian ? 2.5 : .5) + .5));
-    Axis axis{{}, dimension, -1};
+    axis.taps.clear();
+    axis.first = dimension;
+    axis.last = -1;
     axis.taps.reserve(coords.size() * (2 * radius + 1));
     const double latticeStart = std::floor(coords.front() + .5);
     const double pitch = lattice ? std::nearbyint(coords[1] - coords[0]) : 0.;
-    // Retain tap-major accumulation order on both axes, including overlapping drops.
-    for (int tap = -radius; tap <= radius; ++tap) {
-        const double first = latticeStart + tap;
-        const double common = axisWeight(first - coords.front(), width, gaussian);
-        if (lattice && common <= 0)
-            continue;
-        for (int i = 0; i < int(coords.size()); ++i) {
-            const double position = lattice ? first + pitch * i : std::floor(coords[i] + .5) + tap;
+    if (lattice) {
+        axis.common.resize(2 * radius + 1);
+        for (int tap = -radius; tap <= radius; ++tap)
+            axis.common[tap + radius] = axisWeight(latticeStart + tap - coords.front(), width, gaussian);
+    }
+    // For a given target, tap = target - rounded center. Visiting centers in
+    // descending order exactly reproduces the former ascending-tap sums. Keep
+    // the original source order for ties (e.g. a slightly compressed channel).
+    const auto rounded = [&](int i) {
+        return lattice ? latticeStart + pitch * i : std::floor(coords[i] + .5);
+    };
+    auto add = [&](int i) {
+        const double center = rounded(i);
+        for (int tap = -radius; tap <= radius; ++tap) {
+            const double position = center + tap;
             if (!(position >= 0 && position < dimension))
                 continue;
             const int pixel = int(position);
-            double weight = lattice ? common : axisWeight(pixel - coords[i], width, gaussian);
+            double weight =
+                lattice ? axis.common[tap + radius] : axisWeight(pixel - coords[i], width, gaussian);
             if (weight <= 0)
                 continue;
             axis.taps.push_back({i, pixel, float(weight * frameWeight)});
             axis.first = std::min(axis.first, pixel);
             axis.last = std::max(axis.last, pixel);
         }
+    };
+    if (lattice || std::is_sorted(coords.begin(), coords.end())) {
+        for (int end = int(coords.size()); end > 0;) {
+            int begin = end - 1;
+            while (!lattice && begin > 0 && rounded(begin - 1) == rounded(end - 1))
+                --begin;
+            for (int i = begin; i < end; ++i)
+                add(i);
+            end = begin;
+        }
+    } else {
+        std::vector<int> order(coords.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](int i, int j) { return rounded(i) > rounded(j); });
+        for (int i : order)
+            add(i);
     }
-    return axis;
 }
 
 bool separable(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat &weights,
                const std::vector<double> &xs, const std::vector<double> &ys, bool gaussian, double width,
-               double fw) {
+               double fw, SplatScratch &scratch) {
     bool lattice = regular(xs) && regular(ys);
-    Axis x = footprints(xs, num.cols, width, gaussian, lattice, 1);
-    Axis y = footprints(ys, num.rows, width, gaussian, lattice, fw);
+    auto &[x, y, tmpNum, tmpDen, weighted] = scratch;
+    footprints(x, xs, num.cols, width, gaussian, lattice, 1);
+    footprints(y, ys, num.rows, width, gaussian, lattice, fw);
     if (x.taps.empty() || y.taps.empty())
         return false;
     const int span = x.last - x.first + 1;
-    cv::Mat tmpNum = cv::Mat::zeros(values.rows, span, CV_32F);
-    cv::Mat tmpDen = cv::Mat::zeros(values.rows, span, CV_32F);
-    std::vector<float> weighted(weights.empty() ? 0 : values.cols);
+    tmpNum.resize(span);
+    tmpDen.resize(span);
+    weighted.resize(weights.empty() ? 0 : values.cols);
     for (auto &tap : x.taps)
         tap.target -= x.first;
-    for (int row = 0; row < values.rows; ++row) {
+    // All vertical taps for one source row are adjacent. Consume the horizontal
+    // projection immediately, keeping only one span of each intermediate plane.
+    for (size_t j = 0; j < y.taps.size();) {
+        const int row = y.taps[j].source;
         auto *val = values.ptr<float>(row);
         auto *win = weights.empty() ? nullptr : weights.ptr<float>(row);
         if (win) {
@@ -91,20 +128,22 @@ bool separable(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat 
                 weighted[i] = val[i] * win[i];
             val = weighted.data();
         }
-        float *n = tmpNum.ptr<float>(row), *d = tmpDen.ptr<float>(row);
+        float *tn = tmpNum.data(), *td = tmpDen.data();
+        std::fill_n(tn, span, 0.f);
+        std::fill_n(td, span, 0.f);
         for (auto tap : x.taps) {
             const float ap = win ? win[tap.source] : 1.f;
-            n[tap.target] += val[tap.source] * tap.weight;
-            d[tap.target] += ap * tap.weight;
+            tn[tap.target] += val[tap.source] * tap.weight;
+            td[tap.target] += ap * tap.weight;
         }
-    }
-    for (auto tap : y.taps) {
-        const float *tn = tmpNum.ptr<float>(tap.source), *td = tmpDen.ptr<float>(tap.source);
-        float *n = num.ptr<float>(tap.target) + x.first, *d = den.ptr<float>(tap.target) + x.first;
-        for (int i = 0; i < span; ++i) {
-            n[i] += tn[i] * tap.weight;
-            d[i] += td[i] * tap.weight;
-        }
+        do {
+            const auto tap = y.taps[j++];
+            float *n = num.ptr<float>(tap.target) + x.first, *d = den.ptr<float>(tap.target) + x.first;
+            for (int i = 0; i < span; ++i) {
+                n[i] += tn[i] * tap.weight;
+                d[i] += td[i] * tap.weight;
+            }
+        } while (j < y.taps.size() && y.taps[j].source == row);
     }
     return true;
 }
@@ -204,11 +243,10 @@ bool rotatedSplat(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::M
     return used;
 }
 
-} // namespace
-
-bool splat(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat &weights,
-           const std::vector<double> &xs, const std::vector<double> &ys, bool rotated, double cosine,
-           double sine, const std::string &kernel, double param, double step, double frameWeight) {
+bool splatImpl(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat &weights,
+               const std::vector<double> &xs, const std::vector<double> &ys, bool rotated, double cosine,
+               double sine, const std::string &kernel, double param, double step, double frameWeight,
+               SplatScratch &scratch) {
     if (values.empty())
         return false;
     if (kernel != "gaussian" && kernel != "square")
@@ -223,10 +261,9 @@ bool splat(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat &wei
     bool gauss = kernel == "gaussian";
     return rotated ? rotatedSplat(num, den, values, weights, xs, ys, cosine, sine, gauss, param * step,
                                   frameWeight)
-                   : separable(num, den, values, weights, xs, ys, gauss, param * step, frameWeight);
+                   : separable(num, den, values, weights, xs, ys, gauss, width, frameWeight, scratch);
 }
 
-namespace {
 struct PlaneSite {
     int channel;
     cv::Point xy;
@@ -260,19 +297,19 @@ double projectAxis(double raw, double offset, double center, double scale, doubl
     return (offset + (raw - center)) * scale - (translation * step + (scale - step) * raw);
 }
 
-std::vector<double> centers(int start, int count, int stride, double offset, double center, double scale,
-                            double translation, double chromaticScale, double outCenter) {
-    std::vector<double> result(count);
+void centers(std::vector<double> &result, int start, int count, int stride, double offset, double center,
+             double scale, double translation, double chromaticScale, double outCenter) {
+    result.resize(count);
     for (int i = 0; i < count; ++i) {
         const double raw = start + stride * i;
         result[i] = projectAxis(raw, offset, center, scale, translation, chromaticScale) + outCenter;
     }
-    return result;
 }
 
 template <class T>
-cv::Mat extractSite(const cv::Mat &source, const PlaneSite &site, cv::Size size, int stride, double alpha) {
-    cv::Mat plane(size, source.depth());
+void extractSite(cv::Mat &plane, const cv::Mat &source, const PlaneSite &site, cv::Size size, int stride,
+                 double alpha) {
+    plane.create(size, source.depth());
     const int channels = source.channels();
     int channel = channels == 3 ? site.channel : 0;
     const float norm = float(1. / alpha);
@@ -286,23 +323,30 @@ cv::Mat extractSite(const cv::Mat &source, const PlaneSite &site, cv::Size size,
                 dst[x] = src[x * stride * channels] / alpha;
         }
     }
-    return plane;
 }
+
+struct WindowScratch {
+    cv::Mat source, values;
+    std::vector<double> xs, ys;
+    SplatScratch splat;
+};
 
 bool projectWindow(Image &out, const Frame &frame, const Patch &patch, const Window &window,
                    const Sampling &plan, const Settings &settings, const std::vector<PlaneSite> &sites,
-                   bool rotated, int stride, double alpha) {
+                   bool rotated, int stride, double alpha, int channel, WindowScratch &scratch) {
     const int k = window.frame;
     const cv::Rect sensorRect(0, 0, frame.raw.cols, frame.raw.rows);
     const cv::Rect observed = cv::Rect(window.origin, cv::Size(plan.side, plan.side)) & sensorRect;
     if (observed.empty())
         return false;
-    cv::Mat source;
+    auto &[source, values, xs, ys, buffers] = scratch;
     frame.raw(observed).convertTo(source, rotated ? CV_64F : CV_32F);
     const double angle = rotated ? plan.angles[k] * (pi / 180) : 0;
     bool hit = false;
     for (const auto &site : sites) {
         int c = site.channel;
+        if (channel >= 0 && c != channel)
+            continue;
         int width = (observed.width + stride - 1 - site.xy.x) / stride;
         int height = (observed.height + stride - 1 - site.xy.y) / stride;
         if (!width || !height)
@@ -310,16 +354,19 @@ bool projectWindow(Image &out, const Frame &frame, const Patch &patch, const Win
         const cv::Point local = observed.tl() - window.origin;
         const cv::Rect region(local.x / stride, local.y / stride, width, height);
         cv::Mat weights = site.window(region);
-        cv::Mat values = rotated ? extractSite<double>(source, site, region.size(), stride, alpha)
-                                 : extractSite<float>(source, site, region.size(), stride, alpha);
+        if (rotated)
+            extractSite<double>(values, source, site, region.size(), stride, alpha);
+        else
+            extractSite<float>(values, source, site, region.size(), stride, alpha);
         const double step = settings.scale / plan.colorScale[c];
         Point shift = plan.colorOffset[c][k];
-        auto xs = centers(observed.x + site.xy.x, width, stride, patch.offset.x, window.center.x,
-                          settings.scale, shift.x, step, rotated ? 0 : .5 * out.planes[c].cols);
-        auto ys = centers(observed.y + site.xy.y, height, stride, patch.offset.y, window.center.y,
-                          settings.scale, shift.y, step, rotated ? 0 : .5 * out.planes[c].rows);
-        hit |= splat(out.planes[c], out.weights[c], values, weights, xs, ys, rotated, std::cos(angle),
-                     std::sin(angle), settings.kernel, settings.kernelWidth, step, window.weight);
+        centers(xs, observed.x + site.xy.x, width, stride, patch.offset.x, window.center.x, settings.scale,
+                shift.x, step, rotated ? 0 : .5 * out.planes[c].cols);
+        centers(ys, observed.y + site.xy.y, height, stride, patch.offset.y, window.center.y, settings.scale,
+                shift.y, step, rotated ? 0 : .5 * out.planes[c].rows);
+        hit |=
+            splatImpl(out.planes[c], out.weights[c], values, weights, xs, ys, rotated, std::cos(angle),
+                      std::sin(angle), settings.kernel, settings.kernelWidth, step, window.weight, buffers);
     }
     return hit;
 }
@@ -389,6 +436,14 @@ std::vector<std::vector<int>> projectionPasses(const Sampling &plan, const Setti
 }
 } // namespace
 
+bool splat(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat &weights,
+           const std::vector<double> &xs, const std::vector<double> &ys, bool rotated, double cosine,
+           double sine, const std::string &kernel, double param, double step, double frameWeight) {
+    SplatScratch scratch;
+    return splatImpl(num, den, values, weights, xs, ys, rotated, cosine, sine, kernel, param, step,
+                     frameWeight, scratch);
+}
+
 Image projectLunar(const Sequence &seq, const Alignment &alignment, const Sampling &plan,
                    const Settings &settings, const Progress &progress) {
     if (seq.frames.empty() || plan.patches.empty() || plan.side <= 0 ||
@@ -437,29 +492,41 @@ Image projectLunar(const Sequence &seq, const Alignment &alignment, const Sampli
     const int workers = int(std::clamp<size_t>((128u << 20) / std::max<size_t>(1, 96 * pixels), 1, 12));
     const size_t chunk = std::clamp<size_t>(1000000 / pixels, 1, 128);
     for (const auto &pass : passes) {
-        std::vector<std::vector<int>> hits(pass.size());
+        // A narrow pass may have fewer independent patches than cores. Split by
+        // output plane, keeping both green sites and all frames in their original order.
+        const int planes = int(pass.size()) < std::min(workers, cv::getNumThreads()) ? channels : 1;
+        const int jobs = int(pass.size()) * planes;
+        std::vector<std::vector<int>> hits(jobs);
         size_t longest = 0;
         for (int m : pass)
             longest = std::max(longest, plan.patches[m].windows.size());
         for (size_t start = 0; start < longest; start += chunk) {
-            cv::parallel_for_(cv::Range(0, int(pass.size())), [&](const cv::Range &range) {
-                for (int i = range.start; i < range.end; ++i) {
-                    const auto &patch = plan.patches[pass[i]];
-                    for (size_t j = start; j < std::min(start + chunk, patch.windows.size()); ++j) {
-                        const auto &window = patch.windows[j];
-                        const int k = window.frame;
-                        const double alpha = settings.normalize ? std::max(1e-3, alignment.alphas.at(k)) : 1.;
-                        if (projectWindow(out, seq.frames.at(k), patch, window, plan, settings, siteWindows,
-                                          rotated, bayer ? 2 : 1, alpha))
-                            hits[i].push_back(k);
+            cv::parallel_for_(
+                cv::Range(0, jobs),
+                [&](const cv::Range &range) {
+                    WindowScratch scratch;
+                    for (int i = range.start; i < range.end; ++i) {
+                        const auto &patch = plan.patches[pass[i / planes]];
+                        const int channel = planes == 1 ? -1 : i % planes;
+                        for (size_t j = start; j < std::min(start + chunk, patch.windows.size()); ++j) {
+                            const auto &window = patch.windows[j];
+                            const int k = window.frame;
+                            const double alpha =
+                                settings.normalize ? std::max(1e-3, alignment.alphas.at(k)) : 1.;
+                            if (projectWindow(out, seq.frames.at(k), patch, window, plan, settings,
+                                              siteWindows, rotated, bayer ? 2 : 1, alpha, channel, scratch))
+                                hits[i].push_back(k);
+                        }
                     }
-                }
-            }, std::min(workers, int(pass.size())));
-            for (size_t i = 0; i < pass.size(); ++i) {
-                for (int k : hits[i])
+                },
+                std::min(workers, jobs));
+            for (auto &frames : hits) {
+                for (int k : frames)
                     used[k] = true;
-                hits[i].clear();
-                const size_t n = plan.patches[pass[i]].windows.size();
+                frames.clear();
+            }
+            for (int m : pass) {
+                const size_t n = plan.patches[m].windows.size();
                 if (n > start)
                     done += std::min(chunk, n - start);
             }

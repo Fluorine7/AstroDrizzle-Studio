@@ -368,36 +368,70 @@ Alignment alignLunar(const Sequence &sequence, const Settings &settings, const P
     std::optional<PhaseReference> prepared;
     const Point cropCenter(size.width * .5, size.height * .5);
     std::vector<double> alphas;
-    for (size_t j = 0; j < included.size(); ++j) {
-        int k = included[j];
+    const int batchSize = PhaseReference::batchSize(first.raw, bin);
+    auto estimate = [&](int k) {
         const auto &frame = sequence.frames[k];
+        return (frame.centroid - frame.origin) - (first.centroid - first.origin);
+    };
+    auto rounded = [&](Point guess) {
+        return cv::Point(int(std::nearbyint(guess.x / bin)), int(std::nearbyint(guess.y / bin)));
+    };
+    for (int start = 0; start < int(included.size());) {
+        const int k = included[start];
+        int end = start + 1;
         if (k != ref) {
-            Point guess = (frame.centroid - frame.origin) - (first.centroid - first.origin);
-            cv::Point delta(int(std::nearbyint(guess.x / bin)), int(std::nearbyint(guess.y / bin)));
+            const Point guess = estimate(k);
+            const cv::Point delta = rounded(guess);
             int left = std::max(0, -delta.x), top = std::max(0, -delta.y);
             int width = refBin.cols - std::abs(delta.x), height = refBin.rows - std::abs(delta.y);
             if (width >= 24 && height >= 24) {
                 cv::Rect overlap(left, top, width, height);
-                cv::Mat a = refBin(overlap), b = binMean(frame.raw, bin, false)(overlap + delta);
+                cv::Mat a = refBin(overlap);
                 if (!prepared || overlap != cachedOverlap) {
                     prepared.emplace(a);
                     cachedOverlap = overlap;
                 }
-                drift[k] = (Point(delta) + prepared->measure(b)) * bin;
-                const float ma = float(cv::mean(a)[0]), mb = float(cv::mean(b)[0]);
-                result.alphas[k] = std::clamp(mb / std::max(double(ma), 1e-6), .35, 2.5);
+                // Adjacent frames with identical overlap share one immutable reference FFT.
+                while (end < int(included.size()) && end - start < batchSize && included[end] != ref &&
+                       rounded(estimate(included[end])) == delta)
+                    ++end;
+                const float ma = float(cv::mean(a)[0]);
+                const auto measure = [&](int index) {
+                    auto b = binMean(sequence.frames[index].raw, bin, false)(overlap + delta);
+                    drift[index] = (Point(delta) + prepared->measure(b, end - start == 1)) * bin;
+                    const float mb = float(cv::mean(b)[0]);
+                    result.alphas[index] = std::clamp(mb / std::max(double(ma), 1e-6), .35, 2.5);
+                };
+                if (end - start == 1)
+                    measure(k);
+                else
+                    cv::parallel_for_(
+                        cv::Range(start, end),
+                        [&](const cv::Range &range) {
+                            for (int j = range.start; j < range.end; ++j)
+                                measure(included[j]);
+                        },
+                        end - start);
             } else
                 drift[k] = guess;
         }
-        result.shifts[k] = frame.origin + cropCenter + drift[k];
-        alphas.push_back(result.alphas[k]);
-        report(progress, 8 + int(18 * (j + 1) / included.size()), QStringLiteral("锁定全画幅漂移"));
+        for (int j = start; j < end; ++j) {
+            const int index = included[j];
+            result.shifts[index] = sequence.frames[index].origin + cropCenter + drift[index];
+            alphas.push_back(result.alphas[index]);
+        }
+        report(progress, 8 + int(18 * end / included.size()), QStringLiteral("锁定全画幅漂移"));
+        start = end;
     }
     prepared.reset();
+    refBin.release();
     const double median = std::max(.001, percentile(std::move(alphas), .5));
     for (auto &a : result.alphas)
         a /= median;
-    cv::Mat reference = green(first.raw, pattern).clone();
+    cv::Mat reference = green(first.raw, pattern);
+    // A mono float plane can be a view into the original (possibly mapped) sensor data.
+    if (reference.data == first.raw.data)
+        reference = reference.clone();
     const float divisor = float(std::max(.001, result.alphas[ref]));
     for (int y = 0; y < reference.rows; ++y) {
         auto *row = reference.ptr<float>(y);
@@ -443,6 +477,7 @@ Alignment alignLunar(const Sequence &sequence, const Settings &settings, const P
             end - firstAP);
         report(progress, 52 + int(38 * end / textured.size()), QStringLiteral("拟合局部视宁度位移"));
     }
+    reference.release();
     for (auto &ap : result.aps) {
         if (ap.textured || textured.empty())
             continue;

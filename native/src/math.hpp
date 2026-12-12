@@ -50,7 +50,8 @@ cv::Mat binMean(const cv::Mat &, int, bool);
 class PhaseReference {
   public:
     explicit PhaseReference(const cv::Mat &reference);
-    Point measure(const cv::Mat &moving) const;
+    Point measure(const cv::Mat &moving, bool parallel = true) const;
+    static int batchSize(const cv::Mat &raw, int bin);
 
   private:
     cv::Mat spectrum, window, lowpass;
