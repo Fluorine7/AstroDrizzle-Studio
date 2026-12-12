@@ -487,12 +487,15 @@ Alignment alignLunar(const Sequence &sequence, const Settings &settings, const P
             const auto &p = result.aps[m];
             Point d = p.center - ap.center;
             double w = 1. / (d.dot(d) + .25 * side * side);
+            ap.neighbors.emplace_back(m, w);
             for (int k : included)
                 ap.shifts[k] += w * p.shifts[k];
             total += w;
         }
         for (int k : included)
             ap.shifts[k] /= total;
+        for (auto &neighbor : ap.neighbors)
+            neighbor.second /= total;
     }
     std::vector<double> local(n), lap;
     std::vector<int> counts(n);

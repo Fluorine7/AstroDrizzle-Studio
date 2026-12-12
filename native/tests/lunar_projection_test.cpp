@@ -182,6 +182,52 @@ void testInteriorSkyBudget() {
     }
 }
 
+void testTrackedRotation() {
+    // The reference frame and the middle of the selected interval need not coincide.
+    Fixture f;
+    f.settings.keep = 1.;
+    f.settings.rotationRate = 12.;
+    f.settings.epochOffset = 7.;
+    f.alignment.reference = 2;
+    auto &ap = f.alignment.aps[0];
+    auto &sky = f.alignment.aps[1];
+    auto &other = f.alignment.aps[2];
+    ap.textured = other.textured = true;
+    ap.fittedFrames = {0, 2, 3, 7};
+    other.fittedFrames = {1, 2, 4};
+    sky.neighbors = {{0, .25}, {2, .75}};
+    const Point crop(8, 6);
+    auto motion = [&](const AP &source, int k) {
+        if (std::find(source.fittedFrames.begin(), source.fittedFrames.end(), k) == source.fittedFrames.end())
+            return Point{};
+        auto rotate = [&](int i) {
+            const double r = (f.seq.frames[i].seconds - f.seq.frames[2].seconds) * .2 * CV_PI / 180.;
+            auto p = source.center - crop;
+            return Point(std::cos(r) * p.x - std::sin(r) * p.y, std::sin(r) * p.x + std::cos(r) * p.y);
+        };
+        Point mean;
+        for (int i : source.fittedFrames)
+            mean += rotate(i);
+        return rotate(k) - mean / double(source.fittedFrames.size());
+    };
+    const Point seeing(.13, -.28);
+    for (int k = 0; k < int(f.seq.frames.size()); ++k) {
+        ap.shifts[k] = seeing + motion(ap, k);
+        other.shifts[k] = seeing + motion(other, k);
+        sky.shifts[k] = ap.shifts[k] * .25 + other.shifts[k] * .75;
+    }
+    f.seq.frames[7].included = false; // Excluded after fitting: must still enter the original fit mean.
+    const auto plan = selectLunar(f.seq, f.alignment, f.settings);
+    for (const auto &patch : plan.patches) {
+        check(!patch.windows.empty(), "Missing rotation test patch");
+        for (const auto &w : patch.windows) {
+            const auto &frame = f.seq.frames[w.frame];
+            Point expected = f.alignment.shifts[w.frame] - frame.origin + patch.offset + seeing;
+            check(cv::norm(w.center - expected) < 1.e-10, "Local motion or interpolated AP rotation lost");
+        }
+    }
+}
+
 void testTapOrder() {
     // The -1 tap must precede both zero taps, with ties kept in sensor order.
     // At +2^24 adding 1 rounds away, but at -2^24 it is exact. Both signs are
@@ -363,6 +409,7 @@ int main() {
         testMonoAndDecodedRGB();
         testAbortAndDimensions();
         testInteriorSkyBudget();
+        testTrackedRotation();
         testTapOrder();
         testRotatedGaussianOrder();
         testNativeSampleConversion();

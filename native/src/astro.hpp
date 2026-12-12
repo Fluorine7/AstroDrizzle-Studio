@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace astro {
@@ -57,6 +58,10 @@ struct AP {
     std::vector<Point> shifts;
     std::vector<double> scores;
     std::vector<unsigned char> valid;
+    // fitLocal centres shifts on just the accepted fits. Other APs interpolate
+    // those shifts from (AP index, normalized weight) pairs.
+    std::vector<int> fittedFrames;
+    std::vector<std::pair<int, double>> neighbors;
 };
 struct Alignment {
     int reference = 0, apSize = 0;
@@ -81,8 +86,8 @@ struct Image {
 };
 struct Window {
     int frame;
-    Point center;
-    cv::Point origin;
+    Point center; // Projection anchor, excluding motion handled by field rotation.
+    cv::Point origin; // Even sensor crop origin following the measured motion.
     double weight;
 };
 struct Patch {

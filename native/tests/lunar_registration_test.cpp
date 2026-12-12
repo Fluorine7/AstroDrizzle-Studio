@@ -1,5 +1,6 @@
 #include "lunar_registration.hpp"
 #include "math.hpp"
+#include "splat.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -294,6 +295,78 @@ void testAutomaticAPArea() {
     s.apSize = 64;
     check(astro::alignLunar(seq, s, {}).apSize == 64, "manual AP size changed");
 }
+
+void testLunarDerotation() {
+    // Four bright landmarks on a textured disk. At 2x the first and last three
+    // frames differ by 4.19 tangential pixels before registration.
+    const cv::Point axes[] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
+    constexpr int side = 256, radius = 80;
+    for (double rate : {-1., 1.}) {
+        astro::Sequence seq;
+        seq.sensor = {side, side};
+        seq.rawMax = 4095;
+        for (int k = 0; k < 9; ++k) {
+            auto &frame = seq.frames.emplace_back();
+            frame.seconds = 15. * k;
+            const double theta = rate * (frame.seconds / 60. - 1.) * astro::pi / 180.;
+            const double c = std::cos(theta), s = std::sin(theta);
+            frame.raw = cv::Mat::zeros(seq.sensor, CV_16U);
+            for (int y = 0; y < side; ++y)
+                for (int x = 0; x < side; ++x) {
+                    const int dx = x - side / 2, dy = y - side / 2;
+                    if (dx * dx + dy * dy > 111 * 111)
+                        continue;
+                    const double u = c * dx + s * dy, v = -s * dx + c * dy;
+                    double value = 900 + 140 * std::sin(.52 * u + .15 * v) + 130 * std::sin(.45 * v - .13 * u)
+                                   + 90 * std::cos(.87 * v - .63 * u) + 130 * std::cos(.25 * u + .14 * v);
+                    for (auto axis : axes) {
+                        const auto d = astro::Point(u, v) - astro::Point(axis * radius);
+                        value += 2800 * std::exp(-d.dot(d) / 6.);
+                    }
+                    frame.raw.at<uint16_t>(y, x) = uint16_t(value);
+                }
+        }
+        astro::Settings cfg;
+        cfg.pattern = "GBRG";
+        cfg.apSize = 48;
+        cfg.keep = 1.;
+        cfg.correctColor = cfg.normalize = false;
+        astro::extract(seq, cfg);
+        seq.frames[3].lap = 1.e7; // Reference deliberately differs from the midpoint.
+        const auto alignment = astro::align(seq, cfg);
+        cfg.rotationRate = rate; // Like automatic rotation, supplied after AP fitting.
+        const auto plan = astro::select(seq, alignment, cfg);
+        check(plan.angles.front() == rate && plan.angles.back() == -rate, "Incorrect field rotation");
+        auto tangentialPositions = [&](int start) {
+            auto subset = plan; // Keep the same registration and time origin across both stacks.
+            for (auto &patch : subset.patches) {
+                auto &w = patch.windows;
+                w.erase(std::remove_if(w.begin(), w.end(), [start](const auto &item) {
+                    return item.frame < start || item.frame >= start + 3;
+                }), w.end());
+            }
+            const auto image = astro::projectLunar(seq, alignment, subset, cfg, {});
+            std::array<double, 4> offsets{};
+            for (int i = 0; i < 4; ++i) {
+                const auto center = cv::Point(side, side) + axes[i] * (2 * radius);
+                double total = 0;
+                for (int y = -12; y <= 12; ++y)
+                    for (int x = -12; x <= 12; ++x) {
+                        const auto p = center + axes[i] * x + axes[(i + 1) % 4] * y;
+                        const double w = std::max(0., image.planes[1].at<float>(p) - .36);
+                        offsets[i] += w * y;
+                        total += w;
+                    }
+                check(total > 5, "Lunar landmark missing from reconstruction");
+                offsets[i] /= total;
+            }
+            return offsets;
+        };
+        const auto first = tangentialPositions(0), last = tangentialPositions(6);
+        for (int i = 0; i < 4; ++i)
+            check(std::abs(first[i] - last[i]) < 1., "Residual lunar rotation after AP reconstruction");
+    }
+}
 } // namespace
 
 int main() {
@@ -306,6 +379,7 @@ int main() {
         testParallelTrackingJump();
         testParallelAlignment();
         testAutomaticAPArea();
+        testLunarDerotation();
         return 0;
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';

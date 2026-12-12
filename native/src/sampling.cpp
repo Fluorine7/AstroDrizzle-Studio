@@ -12,6 +12,33 @@ struct Candidate {
     std::array<int, 2> cells;
 };
 
+// AP fits measure displacement in the input frame relative to the reference.
+// The projected correction rotates in the opposite direction. Remove only the
+// displacement already tracked by fitLocal, with its original zero-mean convention.
+void trackedRotation(std::vector<Point> &motion, const AP &ap, const Alignment &alignment,
+                     Point cropCenter, const std::vector<Point> &relative) {
+    motion.assign(relative.size(), Point{});
+    auto add = [&](const AP &source, double weight) {
+        if (source.fittedFrames.size() < 2)
+            return;
+        const Point offset = source.center - cropCenter;
+        Point mean;
+        for (int k : source.fittedFrames)
+            mean += relative[k];
+        mean /= double(source.fittedFrames.size());
+        // The fitted subset can differ between APs and does not change when
+        // frames are subsequently excluded or the keep fraction is adjusted.
+        for (int k : source.fittedFrames) {
+            const Point r = relative[k] - mean;
+            motion[k] += weight * Point(r.x * offset.x - r.y * offset.y,
+                                        r.y * offset.x + r.x * offset.y);
+        }
+    };
+    add(ap, 1.);
+    for (auto [index, weight] : ap.neighbors)
+        add(alignment.aps.at(index), weight);
+}
+
 double mod2(double value) { return value - 2 * std::floor(value / 2); }
 
 int phaseCell(Point site, Point apOffset, Point center, Point translation, double scale, double cosine,
@@ -120,9 +147,16 @@ Sampling selectLunar(const Sequence &seq, const Alignment &alignment, const Sett
     if (!rotated)
         std::fill(result.angles.begin(), result.angles.end(), 0.);
     std::vector<double> cosine(n), sine(n);
+    std::vector<Point> relative, motion;
+    if (rotated && settings.rotationRate != 0)
+        relative.resize(n);
     for (int k = 0; k < n; k++) {
         cosine[k] = std::cos(result.angles[k] * (pi / 180));
         sine[k] = std::sin(result.angles[k] * (pi / 180));
+        if (!relative.empty()) {
+            const double delta = (result.angles.at(alignment.reference) - result.angles[k]) * (pi / 180);
+            relative[k] = {std::cos(delta) - 1., std::sin(delta)};
+        }
     }
     result.patches.reserve(alignment.aps.size());
     auto lastReport = std::chrono::steady_clock::now();
@@ -133,16 +167,19 @@ Sampling selectLunar(const Sequence &seq, const Alignment &alignment, const Sett
             lastReport = std::chrono::steady_clock::now();
         }
         Patch patch{ap.center - cropCenter, {}};
+        if (!relative.empty())
+            trackedRotation(motion, ap, alignment, cropCenter, relative);
         std::vector<Candidate> candidates;
         for (int k = 0; k < n; ++k) {
             if (!seq.frames[k].included || !ap.valid.at(k))
                 continue;
             Point global = alignment.shifts.at(k) - seq.frames[k].origin - cropCenter;
-            Point center = ap.center + global + ap.shifts.at(k);
-            cv::Point origin(evenRound(center.x - result.side / 2), evenRound(center.y - result.side / 2));
+            const Point measured = ap.center + global + ap.shifts.at(k);
+            cv::Point origin(evenRound(measured.x - result.side / 2), evenRound(measured.y - result.side / 2));
             if (origin.x >= size.width || origin.y >= size.height || origin.x + result.side <= 0 ||
                 origin.y + result.side <= 0)
                 continue;
+            const Point center = motion.empty() ? measured : measured - motion[k];
             const double score = ap.scores.at(k);
             Candidate item{{k, center, origin, 1},
                            std::isfinite(score) ? score : -std::numeric_limits<double>::infinity(),

@@ -153,6 +153,8 @@ bool accept(const Template &model, const Observation &observation, cv::Mat &warp
 void fitLocal(AP &ap, const Sequence &sequence, const cv::Mat &reference, const std::string &pattern,
               int side, const std::vector<int> &included, const std::vector<Point> &drift,
               const std::vector<double> &alphas) {
+    auto &accepted = ap.fittedFrames;
+    accepted.clear();
     const int half = side / 2;
     std::vector<int> visible;
     for (int k : included) {
@@ -172,7 +174,6 @@ void fitLocal(AP &ap, const Sequence &sequence, const cv::Mat &reference, const 
         coarse.emplace(halfSize(ref), coarsePad);
     const int count = int(visible.size());
     const int chunk = count > 128 ? 64 : count;
-    std::vector<int> accepted;
     Point sum;
     for (int first = 0; first < count; first += chunk) {
         std::vector<Observation> batch;
