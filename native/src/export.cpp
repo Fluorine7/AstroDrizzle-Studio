@@ -46,10 +46,22 @@ void writeFits(QIODevice &file, const Image &image, const Settings *s, const Pro
     num("DATAMIN", 0);
     num("DATAMAX", 1);
     str("SWCREATE", "AstroDrizzle Studio");
+    str("SWVER", ASTRODRIZZLE_VERSION);
     num("NFRAMES", image.used);
     if (image.detailFrames > 0)
         num("DRZDET", image.detailFrames);
     if (s) {
+        constexpr std::array<const char *, 3> modes{"LUNAR", "PLANET", "TRANSIT"};
+        constexpr std::array<const char *, 4> rotationModes{"OFF", "AUTO", "MANUAL", "ALTAZ"};
+        str("DRZMODE", modes.at(static_cast<size_t>(s->mode)));
+        str("ROTMODE", rotationModes.at(static_cast<size_t>(s->rotationMode)));
+        // Use the reconstruction's rate, including its sign and sub-display precision.
+        card("ROTRATE", QByteArray::number(s->rotationRate, 'f', 12).rightJustified(20) +
+                            " / [deg/min] Field drift, positive CW (top down)");
+        card("ROTOFF", QByteArray::number(s->epochOffset, 'f', 12).rightJustified(20) +
+                           " / [deg] Midpoint correction, +CW (top down)");
+        if (s->mode == Mode::Lunar && s->apSize > 0)
+            num("APSIZE", s->apSize);
         num("DRZSCALE", s->scale);
         num("DRZPARAM", s->kernelWidth);
         str("DRZKERN", QByteArray::fromStdString(s->kernel).toUpper());

@@ -15,6 +15,7 @@ using Point = cv::Point2d;
 // Calling the progress observer can throw to cancel. No partial result is published.
 using Progress = std::function<void(int, const QString &)>;
 enum class Mode { Lunar, Planet, Transit };
+enum class RotationMode { Off, Auto, Manual, AltAz };
 
 struct Settings {
     Mode mode = Mode::Lunar;
@@ -25,6 +26,7 @@ struct Settings {
     std::string kernel = "gaussian";
     bool normalize = true, qualityWeights = false, correctColor = true;
     bool preserveDetail = false, smoothChroma = false;
+    RotationMode rotationMode = RotationMode::Off; // Provenance only. An automatic estimate can be zero.
     double rotationRate = 0, epochOffset = 0;
     // Forward correction in top-down image coordinates. Rate is in degrees per minute.
     double correctionDegrees(double seconds, double midpoint) const {

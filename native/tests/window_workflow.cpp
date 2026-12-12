@@ -1,4 +1,5 @@
 #include "window.hpp"
+#include "export_dialog.hpp"
 #include <QtEndian>
 #include <QtWidgets>
 #include <cmath>
@@ -355,14 +356,37 @@ void checkRankedPlayback(AstroWindow &window) {
     track->setValue(saved);
 }
 
-void exportThroughDialog(AstroWindow &window, const QString &path) {
+enum class ExportAction { Create, CancelOverwrite, Overwrite };
+
+void exportThroughDialog(AstroWindow &window, const QString &path,
+                         ExportAction action = ExportAction::Create, const QString &expectedDir = {},
+                         bool omitSuffix = false) {
     // Run actual QFileDialog interaction inside its nested event loop.
+    int confirmations = 0;
+    bool submitted = false, correctPath = false;
+    const QFileInfo target(path);
     QTimer choose;
     choose.setInterval(10);
     QObject::connect(&choose, &QTimer::timeout, &choose, [&] {
-        if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
-            choose.stop();
-            const QFileInfo target(path);
+        auto *modal = QApplication::activeModalWidget();
+        if (auto *prompt = qobject_cast<QMessageBox *>(modal)) {
+            ++confirmations;
+            correctPath = (prompt->text() + prompt->informativeText()).contains(QDir::toNativeSeparators(path))
+                          && prompt->defaultButton() == prompt->button(QMessageBox::Cancel);
+            auto *button = prompt->button(action == ExportAction::Overwrite ? QMessageBox::Save
+                                                                            : QMessageBox::Cancel);
+            if (button)
+                button->click();
+            else
+                prompt->reject();
+            return;
+        }
+        if (auto *dialog = qobject_cast<QFileDialog *>(modal); dialog && !submitted) {
+            submitted = true;
+            if (!expectedDir.isEmpty() && dialog->directory() != QDir(expectedDir)) {
+                dialog->reject();
+                return;
+            }
             dialog->setDirectory(target.absolutePath());
             for (const auto &name : dialog->nameFilters()) {
                 if (name.contains("*." + target.suffix())) {
@@ -370,19 +394,77 @@ void exportThroughDialog(AstroWindow &window, const QString &path) {
                     break;
                 }
             }
-            if (auto *edit = dialog->findChild<QLineEdit *>("fileNameEdit"))
-                edit->setText(target.fileName());
-            else
-                dialog->selectFile(path);
-            QMetaObject::invokeMethod(dialog, "accept");
+            auto *edit = dialog->findChild<QLineEdit *>("fileNameEdit");
+            if (edit)
+                edit->setText(omitSuffix ? target.completeBaseName() : target.fileName());
+            auto *preview = dialog->findChild<QPlainTextEdit *>("exportDestination");
+            if (!preview || preview->toPlainText() != QDir::toNativeSeparators(path)) {
+                dialog->reject();
+                return;
+            }
+            for (auto *box : dialog->findChildren<QComboBox *>()) {
+                const int before = box->currentIndex();
+                box->setFocus();
+                sendWheel(box, -120);
+                if (before != box->currentIndex()) {
+                    dialog->reject();
+                    return;
+                }
+            }
+            QMetaObject::invokeMethod(dialog, "accept", Qt::QueuedConnection);
+            correctPath = true;
         }
     });
     choose.start();
     labeled<QPushButton>(window, "导出结果文件…")->click();
+    choose.stop();
+    require(submitted && correctPath, "Wrong export directory, destination preview, or overwrite prompt");
+    require(confirmations == (action == ExportAction::Create ? 0 : 1), "Incorrect overwrite confirmation count");
+    if (action == ExportAction::CancelOverwrite)
+        return;
     until([&] {
         return QFileInfo::exists(path) && labeled<QPushButton>(window, "导出结果文件…")->isEnabled();
     });
     require(QFileInfo(path).size() > 0, "Export file is empty");
+}
+
+void checkExportFallback(AstroWindow &window, const QTemporaryDir &dir) {
+    const auto source = dir.filePath("FITS input/");
+    require(QDir().mkpath(source), "Missing FITS input folder");
+    const auto missing = dir.filePath("removed");
+    QSettings().setValue("export/lastDirectory", missing);
+    bool correct = false;
+    QTimer::singleShot(0, &window, [&] {
+        if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+            const auto file = dialog->selectedFiles().value(0);
+            correct = dialog->directory() == QDir(dir.path()) && QFileInfo(file).fileName().startsWith("FITS input_");
+            dialog->reject();
+        }
+    });
+    const auto path = chooseExportPath(&window, source, {}, {});
+    require(correct && path.isEmpty() && QSettings().value("export/lastDirectory").toString() == missing,
+            "Missing remembered directory did not fall back to the parent of the FITS folder");
+}
+
+void checkOverwrite(AstroWindow &window, const QTemporaryDir &dir) {
+    const QString folder = dir.filePath("月面 结果");
+    require(QDir().mkpath(folder), "Failed to create second export directory");
+    const auto sameName = dir.filePath("stack.fit");
+    const auto selected = QDir(folder).filePath("stack.fit");
+    QFile other(sameName), old(selected);
+    require(other.open(QIODevice::WriteOnly) && old.open(QIODevice::WriteOnly), "Missing export fixtures");
+    other.write("same name, different directory");
+    other.close();
+    old.write("original");
+    old.close();
+    exportThroughDialog(window, selected, ExportAction::CancelOverwrite, dir.path());
+    require(old.open(QIODevice::ReadOnly) && old.readAll() == "original", "Cancelled overwrite changed file");
+    old.close();
+    exportThroughDialog(window, selected, ExportAction::Overwrite, dir.path(), true);
+    require(old.open(QIODevice::ReadOnly) && old.read(6) == "SIMPLE", "Selected file not replaced");
+    require(other.open(QIODevice::ReadOnly) && other.readAll() == "same name, different directory",
+            "Changed same name in another folder");
+    require(QSettings().value("export/lastDirectory").toString() == folder, "Export folder not persisted");
 }
 
 void checkComparisonCanvas() {
@@ -642,6 +724,8 @@ void checkLunarSettings(AstroWindow &window, const QTemporaryDir &dir) {
     };
     require(value("DRZSCALE") == 3 && value("DRZPARAM") == applied && value("NFRAMES") == 10,
             "FITS parameters or selected count differ from the displayed settings");
+    require(header.contains("ROTMODE = 'OFF") && value("APSIZE") > 0 && header.contains(ASTRODRIZZLE_VERSION),
+            "Missing rotation, resolved AP size or build version");
     auto *recommend = labeled<QPushButton>(window, "自动推荐");
     recommend->click();
     until([&] { return recommend->isEnabled(); });
@@ -680,6 +764,9 @@ int main(int argc, char **argv) {
         app.setStyleSheet(QString::fromUtf8(sheet.readAll()));
         QTemporaryDir dir;
         require(dir.isValid(), "Could not create test directory");
+        app.setOrganizationName("AstroDrizzleTests");
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
         QString source = dir.filePath("moon.ser");
         if (argc == 2)
             source = QString::fromLocal8Bit(argv[1]);
@@ -688,6 +775,8 @@ int main(int argc, char **argv) {
         AstroWindow window;
         window.resize(1512, 860);
         window.show();
+        if (argc != 2)
+            checkExportFallback(window, dir);
         auto *psf = labeled<QLabel>(window, "BXT PSF 推荐 –");
 #ifdef Q_OS_WIN
         if (QGuiApplication::platformName() == QStringLiteral("windows")) {
@@ -819,7 +908,11 @@ int main(int argc, char **argv) {
         require(header.contains("BITPIX  =                  -32") && header.contains("DRZSCALE") &&
                     header.contains("BAYERIN"),
                 "FITS format or reconstruction metadata missing");
-        exportThroughDialog(window, dir.filePath("stack.png"));
+        fits.close();
+        if (argc != 2)
+            checkOverwrite(window, dir);
+        exportThroughDialog(window, dir.filePath("stack.png"), ExportAction::Create,
+                            argc == 2 ? dir.path() : dir.filePath("月面 结果"));
         require(!QImage(dir.filePath("stack.png")).isNull(), "PNG preview is unreadable");
         exportThroughDialog(window, dir.filePath("stack.tif"));
         QFile tiff(dir.filePath("stack.tif"));

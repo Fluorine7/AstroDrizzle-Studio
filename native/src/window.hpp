@@ -86,7 +86,7 @@ class AstroWindow final : public QMainWindow {
     AstroCanvas *canvas{};
     FrameGraph *graph{};
 
-    QString path, lastVideo, lastFits, lastExport, rotationWarning;
+    QString path, lastVideo, lastFits, rotationWarning;
     std::shared_ptr<astro::Sequence> loaded, data;
     std::shared_ptr<astro::Alignment> alignment;
     std::shared_ptr<astro::Image> image;

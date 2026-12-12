@@ -120,12 +120,12 @@ QComboBox {
     combobox-popup: 0;
 }
 
-QComboBox::drop-down {
+QComboBox[role="choice"]::drop-down {
     border: none;
     width: 24px;
 }
 
-QComboBox::down-arrow {
+QComboBox[role="choice"]::down-arrow {
     image: none;
     width: 0;
     height: 0;

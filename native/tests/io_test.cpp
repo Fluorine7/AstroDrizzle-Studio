@@ -244,6 +244,47 @@ void testFitsGroups(const QDir &root) {
            "FITS group selection did not account for invalid samples");
 }
 
+void testFitsProvenance(const QDir &dir) {
+    const auto path = dir.filePath("provenance.fit");
+    astro::Image image;
+    image.planes.emplace_back(2, 2, CV_32F, cv::Scalar(.25));
+    astro::saveImage(path, image);
+    const auto plain = readFile(path).first(2880);
+    expect(plain.contains(card("SWCREATE", "'AstroDrizzle Studio'")) &&
+               plain.contains(card("SWVER", "'" ASTRODRIZZLE_VERSION "'")) && !plain.contains("ROTMODE"),
+           "FITS without settings must identify the writer without inventing rotation metadata");
+
+    astro::Settings settings;
+    settings.apSize = 128;
+    settings.rotationMode = astro::RotationMode::Auto;
+    astro::saveImage(path, image, settings);
+    const auto automatic = readFile(path).first(2880);
+    expect(automatic.contains(card("SWVER", "'" ASTRODRIZZLE_VERSION "'")) &&
+               automatic.contains(card("DRZMODE", "'LUNAR'")) && automatic.contains(card("ROTMODE", "'AUTO'")) &&
+               automatic.contains(card("APSIZE", QByteArray("128").rightJustified(20))),
+           "FITS should retain automatic rotation at zero rate and the actual lunar AP size");
+
+    settings.mode = astro::Mode::Planet;
+    settings.rotationMode = astro::RotationMode::Manual;
+    settings.rotationRate = -.157012345678;
+    settings.epochOffset = 1.23456789;
+    astro::saveImage(path, image, settings);
+    const auto manual = readFile(path).first(2880);
+    expect(manual.contains(card("DRZMODE", "'PLANET'")) && manual.contains(card("ROTMODE", "'MANUAL'")) &&
+               !manual.contains("APSIZE"),
+           "FITS should omit lunar AP metadata outside lunar mode");
+    auto rotationCard = [&](const QByteArray &key, double value, const QByteArray &unit) {
+        const auto i = manual.indexOf(key.leftJustified(8) + "= ");
+        expect(i >= 0 && i % 80 == 0, "Misaligned or missing FITS rotation card");
+        bool ok = false;
+        const auto number = manual.mid(i + 10, 20).toDouble(&ok);
+        expect(ok && std::abs(number - value) < 1.e-12 && manual.mid(i + 30, 50).contains(unit),
+               "FITS rotation parameters lost sign, precision or units");
+    };
+    rotationCard("ROTRATE", settings.rotationRate, "[deg/min]");
+    rotationCard("ROTOFF", settings.epochOffset, "[deg]");
+}
+
 void testOutputs(const QDir &dir) {
     astro::Image image;
     image.detailFrames = 3;
@@ -391,6 +432,7 @@ int main(int argc, char **argv) {
         testScaledLunarExport(dir);
         testInvalidFitsPixels(dir);
         testFitsGroups(dir);
+        testFitsProvenance(dir);
         testOutputs(dir);
         testSpill(QDir(QDir::tempPath()));
         std::cout << "AVI, SER, FITS, linear export, cancellation and mapped lifetime checks passed\n";

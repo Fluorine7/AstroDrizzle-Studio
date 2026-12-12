@@ -1,6 +1,7 @@
 #include "window.hpp"
 #include "analysis.hpp"
 #include "compact.hpp"
+#include "export_dialog.hpp"
 #include <QtWidgets>
 #include <cmath>
 #include <numeric>
@@ -125,6 +126,7 @@ QLabel *hint(const QString &text, QLayout *layout) {
 }
 QComboBox *combo(const QStringList &labels = {}) {
     auto *item = new ChoiceBox;
+    item->setProperty("role", "choice");
     item->setSizeAdjustPolicy(QComboBox::AdjustToContents);
     item->addItems(labels);
     return item;
@@ -260,6 +262,8 @@ AstroWindow::AstroWindow() {
     split->setSizes({396, 980});
     auto *statusLine = row(root);
     status = new QLabel("就绪");
+    status->setTextFormat(Qt::PlainText);
+    status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     statusLine->addWidget(status, 1);
     progress = new QProgressBar;
     progress->setFixedWidth(260);
@@ -771,6 +775,9 @@ astro::Settings AstroWindow::settings() const {
     o.preserveDetail = o.mode == astro::Mode::Transit && detail->isChecked();
     o.smoothChroma = o.mode == astro::Mode::Transit && o.correctColor && chroma->isChecked();
     if (derot->currentIndex() != 0) {
+        o.rotationMode = derot->currentIndex() == 1   ? astro::RotationMode::Auto
+                         : derot->currentIndex() == 2 ? astro::RotationMode::Manual
+                                                      : astro::RotationMode::AltAz;
         o.rotationRate = derot->currentIndex() == 1 ? automaticRate.value_or(0.) : rate->value();
         o.epochOffset = epoch->value();
     }
@@ -875,6 +882,7 @@ void AstroWindow::startJob(const QString &caption, Job job) {
     stopPlayback();
     stop = false;
     progress->setValue(0);
+    status->setToolTip({});
     status->setText(caption);
     struct Outcome {
         Completion commit;
@@ -1171,7 +1179,9 @@ void AstroWindow::runDrizzle() {
         return;
     const auto d = data;
     const auto a = alignment;
-    const auto cfg = settings();
+    auto cfg = settings();
+    if (cfg.mode == astro::Mode::Lunar)
+        cfg.apSize = a->apSize;
     QElapsedTimer elapsed;
     elapsed.start();
     startJob("正在执行 Drizzle 投影重建…", [this, d, a, cfg, elapsed](const astro::Progress &report) {
@@ -1498,40 +1508,9 @@ void AstroWindow::refreshFrame(bool reset) {
 void AstroWindow::exportImage() {
     if (!image || worker)
         return;
-    const QFileInfo source(path);
-    const QString dir = lastExport.isEmpty()
-                            ? (source.isDir() ? source.absoluteFilePath() : source.absolutePath())
-                            : lastExport;
-    auto base = QString("%1_%2x_%3_%4%5_P%6_N%7")
-                    .arg(source.isDir() ? source.fileName() : source.completeBaseName())
-                    .arg(resultSettings.scale, 0, 'f', 1)
-                    .arg(image->planes.size() == 1        ? "MonoDrizzle"
-                         : resultSettings.pattern.empty() ? "RGBDrizzle"
-                                                          : "BayerDrizzle")
-                    .arg(resultSettings.kernel == "gaussian" ? "gauss" : "sq")
-                    .arg(qRound(resultSettings.kernelWidth * 100), 3, 10, QChar('0'))
-                    .arg(qRound(resultSettings.keep * 100))
-                    .arg(image->used);
-    if (image->detailFrames)
-        base += "_Detail";
-    const QStringList filters{"32-bit 线性 FITS (*.fit *.fits *.fts)", "16-bit 线性 TIFF (*.tif *.tiff)",
-                              "拉伸预览 PNG (*.png)"};
-    QString chosen = filters.front();
-    const auto picked = QFileDialog::getSaveFileName(
-        this, "导出结果文件", QDir(dir).filePath(base + ".fit"), filters.join(";;"), &chosen);
-    if (picked.isEmpty())
+    const auto file = chooseExportPath(this, path, *image, resultSettings);
+    if (file.isEmpty())
         return;
-    QString file = picked;
-    QString ext = QFileInfo(file).suffix().toLower();
-    const QStringList allowed{"fit", "fits", "fts", "tif", "tiff", "png"};
-    if (!allowed.contains(ext)) {
-        ext = chosen == filters[1] ? "tif" : chosen == filters[2] ? "png" : "fit";
-        file += "." + ext;
-        if (QFileInfo::exists(file) &&
-            QMessageBox::question(this, "覆盖确认", "文件已存在，是否覆盖？\n" + file,
-                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
-            return;
-    }
     const auto result = image;
     const auto wb = whiteBalance->isChecked() ? balance : std::array<double, 3>{1, 1, 1};
     const auto display = displayOptions(stretch->currentIndex(), wb);
@@ -1539,8 +1518,11 @@ void AstroWindow::exportImage() {
     startJob("正在导出结果…", [this, result, file, display, cfg](const astro::Progress &report) {
         astro::saveImage(file, *result, cfg, display, report);
         return [this, file] {
-            lastExport = QFileInfo(file).absolutePath();
-            log->appendPlainText("已导出 " + file);
+            rememberExportDirectory(file);
+            const auto message = "已导出 " + QDir::toNativeSeparators(file);
+            log->appendPlainText(message);
+            status->setToolTip(message);
+            status->setText(status->fontMetrics().elidedText(message, Qt::ElideMiddle, status->width()));
         };
     });
 }
