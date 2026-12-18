@@ -15,8 +15,9 @@ extern "C" {
 namespace astro::io {
 namespace {
 struct Decoder {
-    explicit Decoder(const QString &path) : file(path) {}
+    Decoder(const QString &path, StopToken stop) : file(path), stop(stop) {}
     QFile file;
+    StopToken stop;
     AVFormatContext *input = nullptr;
     AVIOContext *io = nullptr;
     AVCodecContext *codec = nullptr;
@@ -41,12 +42,21 @@ void avCheck(int code, const QString &action) {
     av_strerror(code, message, sizeof(message));
     fail(action + QStringLiteral("：") + QString::fromUtf8(message));
 }
+// FFmpeg can read many packets while probing, before the first frame callback.
+// Return an error to C rather than throwing through the AVIO stack.
+int interrupted(void *device) {
+    return static_cast<Decoder *>(device)->stop.requested();
+}
 int readPacket(void *device, uint8_t *buf, int size) {
-    const auto count = static_cast<QFile *>(device)->read(reinterpret_cast<char *>(buf), size);
+    if (interrupted(device))
+        return AVERROR_EXIT;
+    const auto count = static_cast<Decoder *>(device)->file.read(reinterpret_cast<char *>(buf), size);
     return count > 0 ? int(count) : count == 0 ? AVERROR_EOF : AVERROR(EIO);
 }
 int64_t seekPacket(void *device, int64_t offset, int flags) {
-    auto file = static_cast<QFile *>(device);
+    if (interrupted(device))
+        return AVERROR_EXIT;
+    auto file = &static_cast<Decoder *>(device)->file;
     switch (flags & ~AVSEEK_FORCE) {
     case AVSEEK_SIZE:
         return file->size();
@@ -155,17 +165,17 @@ cv::Mat unpack(Decoder &d, const Pixels &info) {
 }
 } // namespace
 
-Sequence readAvi(const QString &path, const Progress &progress) {
+Sequence readAvi(const QString &path, const Progress &progress, StopToken stop) {
     // A QFile-backed AVIOContext works for Unicode and long paths on Windows
     // and prevents the demuxer treating a local filename as a URL.
-    Decoder decoder(path);
+    Decoder decoder(path, stop);
     if (!decoder.file.open(QIODevice::ReadOnly))
         fail(decoder.file.errorString());
     constexpr int bufSize = 65536;
     auto buf = static_cast<unsigned char *>(av_malloc(bufSize));
     if (!buf)
         throw std::bad_alloc();
-    decoder.io = avio_alloc_context(buf, bufSize, 0, &decoder.file, readPacket, nullptr, seekPacket);
+    decoder.io = avio_alloc_context(buf, bufSize, 0, &decoder, readPacket, nullptr, seekPacket);
     if (!decoder.io) {
         av_free(buf);
         throw std::bad_alloc();
@@ -174,6 +184,7 @@ Sequence readAvi(const QString &path, const Progress &progress) {
     if (!decoder.input)
         throw std::bad_alloc();
     decoder.input->pb = decoder.io;
+    decoder.input->interrupt_callback = {interrupted, &decoder};
     decoder.input->flags |= AVFMT_FLAG_CUSTOM_IO;
     avCheck(avformat_open_input(&decoder.input, nullptr, nullptr, nullptr), QStringLiteral("打开录像失败"));
     if (std::strcmp(decoder.input->iformat->name, "avi") != 0)
@@ -205,7 +216,7 @@ Sequence readAvi(const QString &path, const Progress &progress) {
     const double rate = av_q2d(av_guess_frame_rate(decoder.input, stream, nullptr));
     const double fps = std::isfinite(rate) && rate > 0 ? rate : 30.;
     Sequence seq;
-    FrameSink sink(seq, stream->nb_frames);
+    FrameSink sink(seq, stream->nb_frames, stop);
     Pixels info;
     int64_t firstPts = 0;
     auto append = [&](cv::Mat raw, int64_t pts) {
@@ -232,6 +243,7 @@ Sequence readAvi(const QString &path, const Progress &progress) {
     };
     auto receive = [&]() {
         for (;;) {
+            stop.check();
             int status = avcodec_receive_frame(decoder.codec, decoder.frame);
             if (status == AVERROR(EAGAIN) || status == AVERROR_EOF)
                 return;
@@ -258,6 +270,7 @@ Sequence readAvi(const QString &path, const Progress &progress) {
     };
     int status;
     while ((status = av_read_frame(decoder.input, decoder.packet)) >= 0) {
+        stop.check();
         if (decoder.packet->stream_index == stream->index) {
             const auto packet = decoder.packet;
             if (direct && !packet->side_data_elems && packed(packet)) {
@@ -277,6 +290,7 @@ Sequence readAvi(const QString &path, const Progress &progress) {
         }
         av_packet_unref(decoder.packet);
     }
+    stop.check();
     if (status != AVERROR_EOF)
         avCheck(status, QStringLiteral("AVI 数据提前结束"));
     avCheck(avcodec_send_packet(decoder.codec, nullptr), QStringLiteral("结束 AVI 解码失败"));

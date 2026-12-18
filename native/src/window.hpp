@@ -38,12 +38,16 @@ class AstroWindow final : public QMainWindow {
     using Job = std::function<Completion(const astro::Progress &)>;
     void buildControls(QWidget *);
     void buildViewer(QWidget *);
-    void startJob(const QString &, Job);
+    enum class JobKind { Other, Load, Scan };
+    void startJob(const QString &, Job, JobKind kind = JobKind::Other);
     void showError(const QString &);
     void updateState();
     void modeChanged();
+    void cameraChanged();
+    void refreshSourceLabel();
     void clearExtraction();
     void clearAlignment();
+    void applyRotationEstimate(const astro::RotationEstimate &);
     void resetRotation();
     void clearResult();
     void runExtract();
@@ -51,7 +55,7 @@ class AstroWindow final : public QMainWindow {
     enum class Advice { Pending, Keep, Kernel, Rotation, Rebuild };
     void requestAdvice(Advice action);
     void runDrizzle();
-    void scheduleKernel();
+    void scheduleAdvice(bool inputsChanged = false);
     void exportImage();
     astro::Settings settings() const;
     void refreshFrame(bool reset = false);
@@ -67,12 +71,13 @@ class AstroWindow final : public QMainWindow {
     void toggleFrame(int);
     void restoreAll();
     QWidget *controls{}, *apRow{}, *angleBox{}, *formulaBox{}, *playBar{};
+    std::vector<QWidget *> idleOnly;
     QComboBox *mode{}, *sensor{}, *pattern{}, *crop{}, *ap{}, *derot{}, *scale{}, *output{}, *kernel{},
         *view{}, *stretch{}, *fps{}, *filter{}, *playbackOrder{};
     QSpinBox *cropCustom{}, *outCustom{};
     QDoubleSpinBox *rate{}, *epoch{}, *latitude{}, *altitude{}, *azimuth{}, *param{};
     QCheckBox *apOverlay{}, *normalize{}, *weighted{}, *rgb{}, *detail{}, *chroma{}, *whiteBalance{},
-        *autoKeep{}, *autoKernel{};
+        *gridSuppression{}, *autoKeep{}, *autoKernel{};
     QPushButton *extractButton{}, *alignButton{}, *drizzleButton{}, *exportButton{}, *restoreButton{},
         *keepButton{}, *kernelButton{}, *rotationButton{}, *play{}, *prev{}, *next{}, *toggle{}, *cancel{};
     QLabel *sourceLabel{}, *keepLabel{}, *status{}, *psf{}, *playLabel{}, *zoomLabel{}, *keepHint{},
@@ -97,9 +102,11 @@ class AstroWindow final : public QMainWindow {
     std::optional<std::array<double, 3>> frameBalance;
     std::optional<double> automaticRate;
     double manualRate = 0, formulaRate = 0, rotationMidpoint = 0;
-    bool kernelPending = false;
+    bool keepPending = false, kernelPending = false, manualKeep = false;
     int frameIndex = 0;
     std::atomic_bool stop{false};
     QThread *worker{};
+    JobKind activeJob = JobKind::Other;
+    std::optional<int> loadTarget;
     bool closing = false, applying = false;
 };

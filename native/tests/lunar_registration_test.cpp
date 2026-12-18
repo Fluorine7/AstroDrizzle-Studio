@@ -95,6 +95,37 @@ void testLocalFitAndRejectedFrames() {
     check(rejected, "an empty selection must fail");
 }
 
+void testBayerDiagonalBalance() {
+    astro::Sequence seq;
+    seq.sensor = {96, 96};
+    seq.rawMax = 4095;
+    auto &frame = seq.frames.emplace_back();
+    frame.raw.create(seq.sensor, CV_16U);
+    frame.centroid = {48, 48};
+    astro::Settings settings;
+    settings.correctColor = false;
+    settings.apSize = 32;
+    auto score = [&](int sign, int greenBias = 0) {
+        for (int y = 0; y < 96; ++y)
+            for (int x = 0; x < 96; ++x)
+                frame.raw.at<uint16_t>(y, x) = uint16_t(2048 + 2 * x - 95 + sign * (2 * y - 95) +
+                                                         (y % 2 ? greenBias : -greenBias));
+        auto result = astro::alignLunar(seq, settings, {});
+        for (const auto &ap : result.aps)
+            if (ap.center == astro::Point(48, 48))
+                return ap.scores.at(0);
+        throw std::runtime_error("Missing central AP");
+    };
+    for (const char *pattern : {"GRBG", "RGGB", "GBRG", "BGGR"}) {
+        settings.pattern = pattern;
+        const double rising = score(1), falling = score(-1);
+        check(rising > 0 && std::abs(rising - falling) < 1e-6 * rising,
+              "Bayer AP scores prefer one diagonal on equally bright ramps");
+        check(std::abs(score(1, 30) - rising) < 1e-6 * rising,
+              "An offset between green sites was mistaken for sharp detail");
+    }
+}
+
 void testFlatSurface() {
     auto seq = makeSequence();
     for (auto &f : seq.frames)
@@ -203,6 +234,7 @@ void testParallelTrackingJump() {
     }
     astro::Settings settings;
     settings.crop = 96;
+    const auto source = seq;
     auto serial = seq;
     const int initial = cv::getNumThreads();
     cv::setNumThreads(1);
@@ -218,6 +250,24 @@ void testParallelTrackingJump() {
                   a.lap == b.lap && a.flux == b.flux && a.peak == b.peak &&
                   cv::norm(a.raw, b.raw, cv::NORM_INF) == 0,
               "batched tracking changed the crop or statistics after a jump");
+    }
+    // Changing the interpretation of existing crops must agree with fresh scans
+    // while keeping the original storage and manual frame decisions.
+    seq.frames[1].included = false;
+    for (const char *pattern : {"GRBG", "", "GBRG", "BGGR"}) {
+        settings.pattern = pattern;
+        auto fresh = source;
+        astro::extract(fresh, settings);
+        const auto *pixels = seq.frames[2].raw.data;
+        check(astro::updateScanPattern(seq, settings) && seq.scanPattern == pattern &&
+                  seq.frames[2].raw.data == pixels && !seq.frames[1].included,
+              "Switching CFA replaced a crop or discarded an exclusion");
+        for (size_t i = 0; i < seq.frames.size(); ++i) {
+            const auto &a = seq.frames[i], &b = fresh.frames[i];
+            check(a.lap == b.lap && a.centroid == b.centroid && a.origin == b.origin &&
+                      a.flux == b.flux && a.peak == b.peak,
+                  "Cached lunar statistics disagree with a new scan");
+        }
     }
 }
 
@@ -253,6 +303,13 @@ void testParallelAlignment() {
         check(a.shifts == b.shifts && a.valid == b.valid && a.scores == b.scores,
               "thread count changed AP registration or quality");
     }
+    settings.pattern = "BGGR";
+    check(astro::updateScanPattern(seq, settings), "Red/blue swap failed");
+    const auto swapped = astro::alignLunar(seq, settings, {});
+    check(swapped.scores == serial.scores && swapped.shifts == serial.shifts &&
+              swapped.colorOffset[0] == serial.colorOffset[2] && swapped.colorOffset[2] == serial.colorOffset[0] &&
+              swapped.colorScale[0] == serial.colorScale[2] && swapped.colorScale[2] == serial.colorScale[0],
+          "Red/blue swap did not preserve lunar registration and exchange channel fits");
 }
 
 void testAutomaticAPArea() {
@@ -294,6 +351,76 @@ void testAutomaticAPArea() {
     check(astro::alignLunar(seq, s, {}).apSize == 96, "one-direction terrain needs a larger AP");
     s.apSize = 64;
     check(astro::alignLunar(seq, s, {}).apSize == 64, "manual AP size changed");
+}
+
+void testRotatingTerrain() {
+    // Move a textured, off-centre target far beyond the 3.9 pixel local fit
+    // radius. Check observed crop positions and projected coordinates separately.
+    astro::Sequence seq;
+    seq.sensor = {512, 384};
+    seq.rawMax = 4095;
+    cv::Mat texture(seq.sensor, CV_32F);
+    cv::RNG rng(194);
+    rng.fill(texture, cv::RNG::NORMAL, 1100., 360.);
+    cv::GaussianBlur(texture, texture, {7, 7}, 1.4);
+    cv::Mat disk(seq.sensor, CV_8U, cv::Scalar(0));
+    cv::circle(disk, {189, 192}, 169, cv::Scalar(255), -1);
+    texture.setTo(92, disk == 0);
+    cv::GaussianBlur(texture, texture, {5, 5}, 1.);
+    const astro::Point center(256, 192);
+    constexpr int ref = 4;
+    constexpr double rate = -2.4;
+    std::vector<astro::Point> shifts;
+    for (int k = 0; k < 18; ++k) {
+        auto &frame = seq.frames.emplace_back();
+        frame.seconds = 8. * k;
+        const double a = rate * (k - ref) * 8 / 60. * astro::pi / 180.;
+        const double c = std::cos(a), s = std::sin(a);
+        shifts.emplace_back((k - ref) * .63, 5. * std::sin((k - ref) * .8));
+        const cv::Matx23d matrix(c, -s, (1 - c) * center.x + s * center.y + shifts.back().x,
+                                 s, c, (1 - c) * center.y - s * center.x + shifts.back().y);
+        cv::Mat plane;
+        cv::warpAffine(texture, plane, matrix, seq.sensor, cv::INTER_LINEAR, cv::BORDER_CONSTANT, 92);
+        plane.convertTo(frame.raw, CV_16U);
+    }
+    astro::Settings cfg;
+    cfg.pattern = "GRBG";
+    cfg.apSize = 64;
+    cfg.scale = cfg.keep = 1.;
+    cfg.correctColor = false;
+    cfg.rotationMode = astro::RotationMode::Auto;
+    astro::extract(seq, cfg);
+    seq.frames[ref].lap = 1.e7;
+    seq.frames[8].included = false;
+    auto alignment = astro::align(seq, cfg);
+    check(alignment.reference == ref && alignment.automaticRotation && alignment.automaticRotation->usable &&
+              alignment.lunarRotation.size() == seq.frames.size(),
+          "Missing pre-fit automatic lunar rotation");
+    cfg.rotationRate = alignment.automaticRotation->rate;
+    check(std::abs(cfg.rotationRate - rate) < .2, "Incorrect rotation of drifting terrain");
+    auto plan = astro::select(seq, alignment, cfg);
+    std::vector<double> errors;
+    for (size_t i = 0; i < plan.patches.size(); ++i) {
+        const auto &ap = alignment.aps[i];
+        if (!ap.textured || cv::norm(ap.center - astro::Point(189, 192)) > 128)
+            continue;
+        const auto &patch = plan.patches[i];
+        for (const auto &w : patch.windows) {
+            check(w.frame != 8, "Excluded frame used for rotating terrain");
+            if (w.frame < 14)
+                continue;
+            const double a = rate * (w.frame - ref) * 8 / 60. * astro::pi / 180;
+            const auto offset = patch.offset;
+            const astro::Point rotated(std::cos(a) * offset.x - std::sin(a) * offset.y,
+                                       std::sin(a) * offset.x + std::cos(a) * offset.y);
+            const auto position = center + shifts[w.frame] + rotated;
+            check(cv::norm(astro::Point(w.origin) + astro::Point(32, 32) - position) < 3.,
+                  "Sampling window missed the rotating terrain");
+            errors.push_back(cv::norm(w.center - ap.center - shifts[w.frame]));
+        }
+    }
+    check(errors.size() >= 40 && astro::percentile(errors, .9) < 1.,
+          "Projection anchor still contains field rotation or uncorrected drift");
 }
 
 void testLunarDerotation() {
@@ -374,11 +501,13 @@ int main() {
         testNonfiniteLocalShift();
         testLocalFitAndRejectedFrames();
         testFlatSurface();
+        testBayerDiagonalBalance();
         testPhaseCorrelationOnOverlapSizes();
         testScanStatistics();
         testParallelTrackingJump();
         testParallelAlignment();
         testAutomaticAPArea();
+        testRotatingTerrain();
         testLunarDerotation();
         return 0;
     } catch (const std::exception &e) {

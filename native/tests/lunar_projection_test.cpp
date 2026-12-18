@@ -66,6 +66,7 @@ struct Baseline {
 void testReferenceResult(const Baseline &expected) {
     Fixture f;
     auto &s = f.settings;
+    s.suppressBayerGrid = false; // Original Python projection baseline.
     s.kernel = expected.kernel;
     s.scale = expected.scale;
     // The Python fixture uses a deliberately tiny canvas, below the automatic minimum.
@@ -104,7 +105,8 @@ void testMonoAndDecodedRGB() {
             frame.raw = cv::Mat(12, 16, type, cv::Scalar(13, 81, 215));
         }
         auto plan = selectLunar(f.seq, f.alignment, f.settings);
-        auto out = projectLunar(f.seq, f.alignment, plan, f.settings, {});
+        auto out = project(f.seq, f.alignment, plan, f.settings, {});
+        check(!out.gridSuppressed && !out.bayerRecentered, "Grid correction applied to non-Bayer data");
         check(int(out.planes.size()) == channels && out.planes[0].size() == cv::Size(29, 21),
               "Output frame shape");
         for (int c = 0; c < channels; c++) {
@@ -117,6 +119,150 @@ void testMonoAndDecodedRGB() {
                   "Constant flux through rotated square");
             check(cv::norm(out.planes[c], cv::NORM_INF, ~covered) == 0, "Nonzero uncovered pixel");
         }
+    }
+}
+
+// Every half-pixel phase bin is populated, but the centers of the samples
+// within those bins differ. A neutral ramp should not turn into colored stripes.
+void testBayerRamp(bool rotated) {
+    for (double scale : {1., 1.5, 2., 2.5, 3., 4.}) {
+        Settings s;
+        s.scale = scale;
+        s.pattern = "GRBG";
+        s.kernelWidth = .45;
+        s.normalize = false;
+        Sequence seq;
+        seq.rawMax = 1;
+        seq.sensor = {96, 96};
+        Sampling plan;
+        plan.side = 80;
+        plan.patches.push_back({{}, {}});
+        for (int k = 0; k < 16; ++k) {
+            const auto shift = [](int i) { return .5 * i - 1 + (i < 2 ? .17 : -.17); };
+            const Point center(48 + shift(k % 4), 48 + shift(k / 4));
+            plan.patches[0].windows.push_back({k, center, {8, 8}, 1});
+            plan.angles.push_back(rotated ? .08 * (k - 7.5) : 0.);
+            const double angle = plan.angles.back() * CV_PI / 180;
+            const double gx = .004 * std::cos(angle) + .003 * std::sin(angle);
+            const double gy = .003 * std::cos(angle) - .004 * std::sin(angle);
+            for (auto &offsets : plan.colorOffset)
+                offsets.emplace_back();
+            Frame frame;
+            frame.raw.create(seq.sensor, CV_32F);
+            for (int y = 0; y < frame.raw.rows; ++y)
+                for (int x = 0; x < frame.raw.cols; ++x)
+                    frame.raw.at<float>(y, x) = float(.5 + gx * (x - center.x) + gy * (y - center.y));
+            seq.frames.push_back(std::move(frame));
+        }
+        // Exercise the projection alone, before the color-ratio filter.
+        const auto im = projectLunar(seq, {}, plan, s, {});
+        s.suppressBayerGrid = false;
+        const auto before = projectLunar(seq, {}, plan, s, {});
+        check(im.bayerRecentered && !before.bayerRecentered, "Incorrect sampling correction flag");
+        check(cv::norm(im.planes[1], before.planes[1], cv::NORM_INF) == 0, "Green changed in projection");
+        for (int c = 0; c < 3; ++c) {
+            check(cv::norm(im.weights[c], before.weights[c], cv::NORM_INF) == 0, "Coverage changed");
+            check(cv::checkRange(im.planes[c]) &&
+                      cv::norm(im.planes[c], cv::NORM_INF, im.weights[c] <= 1e-12f) == 0,
+                  "Recentered an uncovered pixel");
+        }
+        const cv::Rect roi(int(32 * scale), int(32 * scale), int(32 * scale), int(32 * scale));
+        const double error = cv::norm(im.planes[0](roi), im.planes[2](roi), cv::NORM_INF);
+        const double original = cv::norm(before.planes[0](roi), before.planes[2](roi), cv::NORM_INF);
+        check(error < original * .02 && error < .00005, "Neutral ramp has a periodic Bayer projection error");
+    }
+}
+
+void testBayerGrid() {
+    // A sharp neutral texture with a smooth color gradient and orthogonal
+    // sampling artifacts. The ROI crosses internal strip boundaries.
+    const cv::Size size(193, 163);
+    const cv::Rect interior(8, 8, size.width - 16, size.height - 16);
+    for (double scale : {1., 1.5, 2., 2.5, 3., 4.}) {
+        Image im;
+        for (int c = 0; c < 3; ++c) {
+            im.planes.emplace_back(size, CV_32F);
+            im.weights.emplace_back(size, CV_32F, cv::Scalar(c + 1));
+        }
+        cv::Mat red(size, CV_32F), blue(size, CV_32F);
+        for (int y = 0; y < size.height; ++y)
+            for (int x = 0; x < size.width; ++x) {
+                const float g = (x + y) % 5 == 0 ? .1f : .5f;
+                red.at<float>(y, x) = g * (.8f + .001f * x);
+                blue.at<float>(y, x) = g * (.9f + .001f * y);
+                im.planes[1].at<float>(y, x) = g;
+                im.planes[0].at<float>(y, x) = red.at<float>(y, x) + g * .03 * std::cos(CV_PI * x / scale + .2);
+                im.planes[2].at<float>(y, x) = blue.at<float>(y, x) + g * .03 * std::cos(CV_PI * y / scale - .4);
+            }
+        const auto green = im.planes[1].clone();
+        suppressBayerGrid(im, scale);
+        check(cv::norm(im.planes[0](interior), red(interior), cv::NORM_INF) < 1e-6 &&
+                  cv::norm(im.planes[2](interior), blue(interior), cv::NORM_INF) < 1e-6,
+              "Periodic color remained or fine neutral detail changed");
+        check(cv::norm(im.planes[1], green, cv::NORM_INF) == 0, "Green channel changed");
+        for (int c = 0; c < 3; ++c)
+            check(cv::countNonZero(im.weights[c] != c + 1) == 0, "Bayer coverage changed");
+
+        im.weights[0].at<float>(30, 30) = 0;
+        im.planes[0].at<float>(30, 30) = 0;
+        im.planes[1].at<float>(60, 60) = 0;
+        const auto b = im.planes[2].at<float>(60, 60);
+        suppressBayerGrid(im, scale);
+        check(im.planes[0].at<float>(30, 30) == 0 && im.planes[2].at<float>(60, 60) == b &&
+                  cv::checkRange(im.planes[0]) && cv::checkRange(im.planes[2]),
+              "Invalid denominator or missing channel contaminated neighbors");
+
+        im.planes[1].setTo(.5f);
+        im.planes[0].setTo(.25f);
+        im.planes[0].colRange(96, size.width).setTo(.625f);
+        const auto edge = im.planes[0].clone();
+        suppressBayerGrid(im, scale);
+        check(cv::norm(im.planes[0], edge, cv::NORM_INF) == 0, "Color leaked across a sharp edge");
+    }
+    Fixture f;
+    auto plan = selectLunar(f.seq, f.alignment, f.settings);
+    f.settings.suppressBayerGrid = false;
+    const auto original = projectLunar(f.seq, f.alignment, plan, f.settings, {});
+    const auto off = project(f.seq, f.alignment, plan, f.settings, {});
+    check(!off.gridSuppressed && !off.bayerRecentered, "Grid suppression cannot be disabled");
+    for (int c = 0; c < 3; ++c)
+        check(cv::norm(off.planes[c], original.planes[c], cv::NORM_INF) == 0,
+              "Disabling suppression changed the original projection");
+}
+
+void testBayerChecker() {
+    // Both green sites share a diagonal lattice. A common brightness error
+    // survives a perfect R/G and B/G correction, even on a neutral target.
+    const cv::Size size(193, 333);
+    const cv::Rect roi(16, 16, size.width - 32, size.height - 32);
+    for (double scale : {1., 1.5, 2., 2.5, 3., 4.}) {
+        Image im;
+        cv::Mat1f signal(size), input(size);
+        for (int y = 0; y < size.height; ++y)
+            for (int x = 0; x < size.width; ++x) {
+                const double wx = CV_PI * x / scale, wy = CV_PI * y / scale;
+                // Fine horizontal and vertical structure must survive, even
+                // at the same frequency as either axis of the checkerboard.
+                signal(y, x) = float(.5 + .012 * std::sin(wx + .9) + .009 * std::cos(wy));
+                input(y, x) = signal(y, x) + float(.002 * std::cos(wx + .3) * std::cos(wy + .5));
+            }
+        const float ratios[] = {.8f, 1.f, 1.2f};
+        for (float gain : ratios) {
+            im.planes.emplace_back(input * gain);
+            im.weights.emplace_back(size, CV_32F, cv::Scalar(1));
+        }
+        suppressBayerGrid(im, scale);
+        for (int c = 0; c < 3; ++c)
+            check(cv::norm(im.planes[c](roi), signal(roi) * ratios[c], cv::NORM_INF) < 2e-6,
+                  "Achromatic Bayer checker remained or a genuine line was attenuated");
+
+        for (int c = 0; c < 3; ++c)
+            im.planes[c] = input * ratios[c];
+        im.weights[1].at<float>(130, 86) = 0;
+        im.planes[1].at<float>(130, 86) = 0;
+        suppressBayerGrid(im, scale);
+        check(im.planes[1].at<float>(130, 86) == 0 && im.planes[1].at<float>(130, 87) == input(130, 87),
+              "Uneven coverage leaked into brightness correction");
     }
 }
 
@@ -149,6 +295,32 @@ void testAbortAndDimensions() {
         refused = true;
     }
     check(refused, "Unrepresentable output reached allocation");
+}
+
+void testFitPriority() {
+    Fixture f;
+    auto &ap = f.alignment.aps.front();
+    ap.textured = true;
+    ap.fittedFrames = {0, 1, 2, 5, 6}; // Frame 5 has since been excluded.
+    ap.valid[2] = 0;
+    ap.scores = {5., 4., 6., 100., 90., 120., 3., 80., 70.};
+    auto selected = [&](double fraction) {
+        f.settings.keep = fraction;
+        auto plan = selectLunar(f.seq, f.alignment, f.settings);
+        std::vector<int> indices;
+        for (auto &window : plan.patches.front().windows)
+            indices.push_back(window.frame);
+        return indices;
+    };
+    for (const char *pattern : {"GRBG", ""}) {
+        f.settings.pattern = pattern;
+        check(selected(.29) == std::vector<int>{0, 1}, "A failed fit displaced a reliable fit");
+        check(selected(.43) == std::vector<int>{0, 1, 6}, "Phase coverage overrode fit priority");
+        // With Bayer, frame 4 supplies a missing phase within 10% of the cutoff.
+        check(selected(.57) == std::vector<int>{0, 1, *pattern ? 4 : 3, 6},
+              "Fallback lost a fit or ignored the phases of the retained frames");
+        check(selected(1.) == std::vector<int>{0, 1, 3, 4, 6, 7, 8}, "Full depth must keep all valid frames");
+    }
 }
 
 void testInteriorSkyBudget() {
@@ -359,15 +531,16 @@ void testParallelPasses() {
                 f.alignment.aps.push_back(std::move(ap));
             }
     const int defaultThreads = cv::getNumThreads();
-    for (double scale : {2.5, 3.}) {
+    for (double scale : {2., 2.5, 3.}) {
         f.settings.scale = scale;
-        f.settings.epochOffset = scale == 3 ? 19. : 0.;
+        f.settings.epochOffset = scale == 2.5 ? 0. : 19.;
         f.settings.kernel = scale == 3 ? "square" : "gaussian";
         const auto plan = selectLunar(f.seq, f.alignment, f.settings);
         cv::setNumThreads(1);
         const auto ordered = projectLunar(f.seq, f.alignment, plan, f.settings, {});
         cv::setNumThreads(4);
         const auto parallel = projectLunar(f.seq, f.alignment, plan, f.settings, {});
+        check(parallel.bayerRecentered == (f.settings.kernel == "gaussian"), "Unexpected kernel correction");
         check(parallel.used == ordered.used, "Parallel projection counted different frames");
         for (int c = 0; c < 3; ++c) {
             check(cv::norm(parallel.planes[c], ordered.planes[c], cv::NORM_INF) == 0, "Parallel RGB drift");
@@ -407,8 +580,13 @@ int main() {
                              {.529722571, .507557034, .544128597},
                              {.262032151, 1.087585568, .903742373}});
         testMonoAndDecodedRGB();
+        testBayerRamp(false);
+        testBayerRamp(true);
+        testBayerGrid();
+        testBayerChecker();
         testAbortAndDimensions();
         testInteriorSkyBudget();
+        testFitPriority();
         testTrackedRotation();
         testTapOrder();
         testRotatedGaussianOrder();

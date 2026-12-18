@@ -72,46 +72,96 @@ cv::Mat binMean(const cv::Mat &raw, int factor, bool highPrecision) {
     cv::resize(converted, result, {cropped.cols / factor, cropped.rows / factor}, 0, 0, cv::INTER_AREA);
     return result;
 }
-static double lapScore(const cv::Mat &raw, const std::string &pattern, double maxADU) {
-    const int w = raw.cols, h = raw.rows;
-    int bw = std::min({640, w, std::max(16, w * 7 / 10 / 2 * 2)}),
-        bh = std::min({640, h, std::max(16, h * 7 / 10 / 2 * 2)});
-    cv::Mat sample;
-    trackingPlane(raw(cv::Rect((w - bw) / 4 * 2, (h - bh) / 4 * 2, bw, bh))).convertTo(sample, CV_64F);
-    cv::max(sample, 0, sample);
-    double flux = 0, energy = 0;
-    if (pattern.empty() || raw.channels() == 3) {
-        flux = cv::sum(sample)[0];
-        for (int y = 1; y + 1 < bh; y++)
-            for (int x = 1; x + 1 < bw; x++) {
-                double lap = 4 * sample.at<double>(y, x) - sample.at<double>(y - 1, x) -
-                             sample.at<double>(y + 1, x) - sample.at<double>(y, x - 1) -
-                             sample.at<double>(y, x + 1);
+// Compute the small quality sample once while its pixels are hot. No image
+// planes, source reads or tracking work are needed for later CFA changes.
+void measureSharpness(Frame &frame, const cv::Mat &sample, const std::string &pattern, double rawMax,
+                      bool lunar) {
+    const int w = sample.cols, h = sample.rows;
+    const auto score = [rawMax](double energy, double flux) {
+        return 1000 * std::sqrt(energy) / std::max(flux, 1.e-6 * rawMax);
+    };
+    if (lunar || pattern.empty()) {
+        double energy = 0;
+        for (int y = 1; y + 1 < h; ++y) {
+            const auto *a = sample.ptr<double>(y - 1), *b = sample.ptr<double>(y),
+                       *c = sample.ptr<double>(y + 1);
+            for (int x = 1; x + 1 < w; ++x) {
+                const double lap = 4 * b[x] - a[x] - c[x] - b[x - 1] - b[x + 1];
                 energy += lap * lap;
             }
-    } else {
-        auto grid = sites(pattern);
-        for (int y = 0; y + 1 < bh; y += 2)
-            for (int x = 0; x + 1 < bw; x += 2) {
-                for (int g : {1, 2})
-                    flux += sample.at<double>(y + grid[g].y, x + grid[g].x);
-                if (y + 3 >= bh || x + 3 >= bw)
-                    continue;
-                auto g1 = [&](int dy, int dx) {
-                    return sample.at<double>(y + grid[1].y + dy, x + grid[1].x + dx);
-                };
-                double g2 = sample.at<double>(y + grid[2].y, x + grid[2].x + 2 * grid[1].x);
-                double lap = 4 * g2 - (g1(0, 0) + g1(0, 2) + g1(2, 0) + g1(2, 2));
-                energy += lap * lap;
-            }
+        }
+        frame.monoLap = score(energy, cv::sum(sample)[0]);
     }
-    return 1000 * std::sqrt(energy) / std::max(flux, 1.e-6 * maxADU);
+    if (frame.raw.channels() == 1 && (lunar || !pattern.empty())) {
+        for (int gx : {0, 1}) {
+            double energy = 0, flux = 0;
+            for (int y = 0; y + 1 < h; y += 2) {
+                const auto *top = sample.ptr<double>(y), *mid = sample.ptr<double>(y + 1);
+                for (int x = 0; x + 1 < w; x += 2) {
+                    flux += top[x + gx];
+                    flux += mid[x + 1 - gx];
+                }
+                if (y + 3 >= h)
+                    continue;
+                const auto *bot = sample.ptr<double>(y + 2);
+                for (int x = 0; x + 3 < w; x += 2) {
+                    const int i = x + gx;
+                    const double lap = 4 * mid[i + 1] - (top[i] + top[i + 2] + bot[i] + bot[i + 2]);
+                    energy += lap * lap;
+                }
+            }
+            frame.bayerLap[gx] = score(energy, flux);
+        }
+    }
+    frame.lap = pattern.empty() ? frame.monoLap : frame.bayerLap[sites(pattern)[1].x];
+}
+
+bool updateScanPattern(Sequence &data, const Settings &settings) {
+    if (data.frames.empty())
+        return false;
+    const auto &before = data.scanPattern;
+    const auto &after = settings.pattern;
+    if (before == after)
+        return true;
+    const bool compact = settings.mode != Mode::Lunar;
+    if (data.frames.front().raw.channels() != 1 || (compact && before.empty() != after.empty()))
+        return false;
+    const auto next = after.empty() ? std::array<cv::Point, 4>{} : sites(after);
+    std::array<int, 4> oldIndex{};
+    if (compact) {
+        // Background samples belong to physical sensor sites, not to colors.
+        const auto previous = sites(before);
+        for (int i = 0; i < 4; ++i)
+            oldIndex[i] = int(std::find(previous.begin(), previous.end(), next[i]) - previous.begin());
+    }
+    for (auto &frame : data.frames) {
+        frame.lap = after.empty() ? frame.monoLap : frame.bayerLap[next[1].x];
+        if (compact) {
+            const auto levels = frame.background;
+            for (int i = 0; i < 4; ++i)
+                frame.background[i] = levels[oldIndex[i]];
+        }
+    }
+    data.scanPattern = after;
+    return true;
+}
+
+static void measureLunar(Frame &frame, const std::string &pattern, double rawMax) {
+    const int w = frame.raw.cols, h = frame.raw.rows;
+    const int bw = std::min({640, w, std::max(16, w * 7 / 10 / 2 * 2)}),
+              bh = std::min({640, h, std::max(16, h * 7 / 10 / 2 * 2)});
+    cv::Mat sample;
+    trackingPlane(frame.raw(cv::Rect((w - bw) / 4 * 2, (h - bh) / 4 * 2, bw, bh))).convertTo(sample, CV_64F);
+    cv::max(sample, 0, sample);
+    measureSharpness(frame, sample, pattern, rawMax, true);
 }
 void extract(Sequence &data, const Settings &s, const Progress &observer) {
     if (data.frames.empty())
         throw std::invalid_argument("No input frames");
+    report(observer, 0, QStringLiteral("准备扫描目标帧"));
     if (s.mode != Mode::Lunar)
         return extractCompact(data, s, observer);
+    data.scanPattern = data.frames.front().raw.channels() == 1 ? s.pattern : "";
     const cv::Size sensor = data.sensor;
     const int w = sensor.width / 2 * 2, h = sensor.height / 2 * 2;
     int side = s.crop == -1 ? std::min(w, h) : s.crop / 2 * 2;
@@ -133,7 +183,7 @@ void extract(Sequence &data, const Settings &s, const Progress &observer) {
         auto crop = frame.raw(cv::Rect(o, roi));
         const bool wholeFrame = crop.size() == frame.raw.size();
         frame.raw = s.crop == -2 || wholeFrame ? crop : crop.clone();
-        frame.lap = lapScore(frame.raw, s.pattern, data.rawMax);
+        measureLunar(frame, data.scanPattern, data.rawMax);
         auto plane = trackingPlane(frame.raw);
         // A 2x2 or 4x4 integer block mean is exact in binary. Reuse it only when
         // the blocks cover every pixel of this ROI, including the right/bottom edges.
@@ -172,6 +222,7 @@ void extract(Sequence &data, const Settings &s, const Progress &observer) {
             bins[i] = binMean(data.frames[start + i].raw, bin, true);
             shifts[i] = anchor->measure(bins[i], count == 1);
         });
+        progress(start);
         // Commit tracking decisions in capture order. A large jump invalidates only
         // the speculative measurements after it, not the already binned pixels.
         bool changed = false;

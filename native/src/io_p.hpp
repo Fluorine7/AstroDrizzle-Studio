@@ -6,6 +6,18 @@
 #include <stdexcept>
 
 namespace astro::io {
+// A cancellation must bypass the per-file runtime_error handler for bad FITS.
+struct LoadCancelled : std::exception {
+    const char *what() const noexcept override { return "Import cancelled"; }
+};
+struct StopToken {
+    const std::atomic_bool *flag = nullptr;
+    bool requested() const noexcept { return flag && flag->load(std::memory_order_relaxed); }
+    void check() const {
+        if (requested())
+            throw LoadCancelled{};
+    }
+};
 [[noreturn]] inline void fail(const QString &message) { throw std::runtime_error(message.toStdString()); }
 inline QString videoFrameName(qsizetype index) {
     return QString("f%1").arg(index + 1, 5, 10, QLatin1Char('0'));
@@ -23,8 +35,9 @@ inline void writeAll(QIODevice &file, const char *data, qint64 length) {
 // runs in typed Mats, then spill to a private mapping with the same layout.
 class FrameSink {
   public:
-    explicit FrameSink(Sequence &sequence, qint64 estimatedFrames = 0, qint64 memoryLimit = 1200000000)
-        : sequence(sequence), estimatedFrames(estimatedFrames), memoryLimit(memoryLimit) {}
+    explicit FrameSink(Sequence &sequence, qint64 estimatedFrames = 0, StopToken stop = {},
+                       qint64 memoryLimit = 1200000000)
+        : sequence(sequence), stop(stop), estimatedFrames(estimatedFrames), memoryLimit(memoryLimit) {}
     void append(Frame frame);
     void finish();
 
@@ -32,11 +45,12 @@ class FrameSink {
     void checkSpace(qint64 frameBytes);
     void spill(Frame &frame);
     Sequence &sequence;
+    StopToken stop;
     qint64 estimatedFrames, memoryLimit;
     qint64 stored = 0;
     qint64 expectedBytes = 0, bytesUntilCheck = 0;
     std::shared_ptr<QTemporaryFile> file;
     std::vector<std::pair<qint64, int>> layout;
 };
-Sequence readAvi(const QString &, const Progress &);
+Sequence readAvi(const QString &, const Progress &, StopToken);
 } // namespace astro::io

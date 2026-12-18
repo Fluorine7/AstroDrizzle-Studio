@@ -80,6 +80,9 @@ Image project(const Sequence &data, const Alignment &alignment, const Sampling &
     Image result = settings.mode == Mode::Lunar
                        ? projectLunar(data, alignment, sampling, settings, progress)
                        : projectCompact(data, alignment, settings, progress);
+    if (settings.mode == Mode::Lunar && settings.suppressBayerGrid && !settings.pattern.empty() &&
+        data.frames.front().raw.channels() == 1)
+        suppressBayerGrid(result, settings.scale, progress);
     result.coverageStats = weightStats(result);
     measurePsf(result, settings);
     return result;

@@ -108,6 +108,7 @@ void testTransitBayerBackground() {
             alignment.alphas.push_back(1);
             alignment.scores.push_back(1);
         }
+        auto fresh = data;
         astro::extractCompact(data, settings, {});
         for (const auto &frame : data.frames) {
             check(frame.included && frame.background[0] == 2, "red site black level");
@@ -122,6 +123,17 @@ void testTransitBayerBackground() {
             cv::minMaxLoc(image.planes[c], nullptr, &peak);
             check(std::abs(peak - 100. / 255.) < 1.e-5, "all channels retain the moving target");
         }
+        settings.pattern = pattern[0] == 'G' ? "BGGR" : "GRBG";
+        astro::extractCompact(fresh, settings, {});
+        check(astro::updateScanPattern(data, settings), "Changing Bayer pattern discarded transit crops");
+        for (size_t k = 0; k < data.frames.size(); ++k) {
+            const auto &a = data.frames[k], &b = fresh.frames[k];
+            check(a.background == b.background && a.lap == b.lap && a.flux == b.flux &&
+                      a.centroid == b.centroid && a.included == b.included,
+                  "Transit CFA remapping differs from fresh extraction");
+        }
+        settings.pattern.clear();
+        check(!astro::updateScanPattern(data, settings), "Reused a Bayer detection mask for mono");
     }
 }
 void testMissingChannel() {

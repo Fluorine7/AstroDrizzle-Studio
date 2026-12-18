@@ -54,15 +54,22 @@ struct Template {
             power += weights.ptr<float>()[i] * d * d;
         }
 
-        cv::Mat h, h64, weighted64, solution;
+        cv::Mat h, h64, hInv;
         cv::gemm(weighted, jac, 1, cv::noArray(), 0, h, cv::GEMM_2_T);
         h.convertTo(h64, CV_64F);
         for (int i = 0; i < 3; ++i)
             h64.at<double>(i, i) += 1e-6;
-        weighted.convertTo(weighted64, CV_64F);
-        if (!cv::solve(h64, weighted64, solution, cv::DECOMP_LU))
+        // Only the 3x3 normal matrix needs to be inverted. Apply it directly to
+        // the three weight rows without two image-sized double work buffers.
+        if (!cv::invert(h64, hInv, cv::DECOMP_LU))
             throw std::runtime_error("月面局部配准的法方程不可解");
-        solution.convertTo(inverse, CV_32F);
+        const auto *a = weighted.ptr<float>(0), *b = weighted.ptr<float>(1), *c = weighted.ptr<float>(2);
+        for (int j = 0; j < 3; ++j) {
+            const auto *v = hInv.ptr<double>(j);
+            auto *out = inverse.ptr<float>(j);
+            for (int i = 0; i < width * width; ++i)
+                out[i] = float(v[0] * a[i] + v[1] * b[i] + v[2] * c[i]);
+        }
     }
 };
 
@@ -100,27 +107,24 @@ void refine(const Template &model, std::vector<Observation> &batch, bool coarse)
     const float stepLimit = coarse ? .8f : .9f;
     const float shiftLimit = coarse ? 2.f : 4.f;
     const float seedScale = coarse ? .5f : 1.f;
-    const int count = int(batch.size());
-    cv::Mat residual(count, model.width * model.width, CV_32F);
+    // Consume one residual while it is still in cache. Only three dot
+    // products are needed per observation, independently of the batch size.
+    cv::Mat residual(model.width, model.width, CV_32F);
+    const auto flat = residual.reshape(1, 1);
+    const auto dx = model.inverse.row(0), dy = model.inverse.row(1), bias = model.inverse.row(2);
     for (int pass = 0; pass < (coarse ? 3 : 4); ++pass) {
-        for (int j = 0; j < count; ++j) {
-            const auto &obs = batch[j];
-            cv::Point2f shift(obs.correction[0], obs.correction[1]);
-            auto row = residual.row(j).reshape(1, model.width);
-            warp(coarse ? obs.coarse : obs.patch, row, model.pad, obs.seed * seedScale + shift,
-                 model.signal, obs.correction[2]);
-        }
-        cv::Mat updates;
-        cv::gemm(residual, model.inverse, 1, cv::noArray(), 0, updates, cv::GEMM_2_T);
         float maxStep = 0;
-        for (int j = 0; j < count; ++j) {
-            auto &p = batch[j].correction;
+        for (auto &obs : batch) {
+            auto &p = obs.correction;
+            warp(coarse ? obs.coarse : obs.patch, residual, model.pad,
+                 obs.seed * seedScale + cv::Point2f(p[0], p[1]), model.signal, p[2]);
+            const cv::Vec3f update(float(flat.dot(dx)), float(flat.dot(dy)), float(flat.dot(bias)));
             for (int axis = 0; axis < 2; ++axis) {
-                float step = std::clamp(updates.at<float>(j, axis), -stepLimit, stepLimit);
+                float step = std::clamp(update[axis], -stepLimit, stepLimit);
                 p[axis] = std::clamp(p[axis] + step, -shiftLimit, shiftLimit);
                 maxStep = std::max(maxStep, std::abs(step));
             }
-            p[2] += updates.at<float>(j, 2);
+            p[2] += update[2];
         }
         if (maxStep < (coarse ? .005f : .002f))
             break;
@@ -152,13 +156,17 @@ bool accept(const Template &model, const Observation &observation, cv::Mat &warp
 
 void fitLocal(AP &ap, const Sequence &sequence, const cv::Mat &reference, const std::string &pattern,
               int side, const std::vector<int> &included, const std::vector<Point> &drift,
-              const std::vector<double> &alphas) {
+              const std::vector<double> &alphas, const std::vector<Point> &rotation) {
     auto &accepted = ap.fittedFrames;
     accepted.clear();
     const int half = side / 2;
+    const Point offset = ap.center - Point(reference.cols * .5, reference.rows * .5);
+    auto position = [&](int k) {
+        return ap.center + drift[k] + (rotation.empty() ? Point{} : displacement(rotation[k], offset));
+    };
     std::vector<int> visible;
     for (int k : included) {
-        Point center = ap.center + drift[k];
+        Point center = position(k);
         if (center.x >= half + 4 && center.y >= half + 4 && center.x <= reference.cols - half - 4 &&
             center.y <= reference.rows - half - 4)
             visible.push_back(k);
@@ -177,9 +185,10 @@ void fitLocal(AP &ap, const Sequence &sequence, const cv::Mat &reference, const 
     Point sum;
     for (int first = 0; first < count; first += chunk) {
         std::vector<Observation> batch;
+        batch.reserve(std::min(chunk, count - first));
         for (int j = first; j < std::min(first + chunk, count); ++j) {
             int k = visible[j];
-            Point start = ap.center + drift[k] - Point(half, half);
+            Point start = position(k) - Point(half, half);
             rect.x = std::clamp(int(std::nearbyint(start.x)) / 2 * 2, 0, reference.cols - side);
             rect.y = std::clamp(int(std::nearbyint(start.y)) / 2 * 2, 0, reference.rows - side);
             Observation obs{k, cv::Point2f(float(start.x - rect.x), float(start.y - rect.y)), {}, {}, {}};

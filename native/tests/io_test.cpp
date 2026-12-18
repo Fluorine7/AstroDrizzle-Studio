@@ -34,6 +34,20 @@ QByteArray chunk(QByteArray id, const QByteArray &body) {
     return id + little<quint32>(quint32(body.size())) + body + QByteArray(body.size() % 2, 0);
 }
 
+void cancelAt(const QString &path, const QString &stage) {
+    std::atomic_bool stop{false};
+    try {
+        astro::load(path, [&](int, const QString &message) {
+            expect(!stop.load(), "Import continued after cancellation");
+            if (message == stage)
+                stop = true;
+        }, &stop);
+        throw std::logic_error("Import cancellation was ignored");
+    } catch (const astro::io::LoadCancelled &) {
+        expect(stop.load(), "Unexpected import cancellation");
+    }
+}
+
 void testPalettedAvi(const QDir &root, int width, bool topDown) {
     // Two 4-byte-stride pal8 DIB frames. The gray palette is intentionally inverted:
     // Bayer ADUs must retain the indices even when the displayed gray values differ.
@@ -54,6 +68,7 @@ void testPalettedAvi(const QDir &root, int width, bool topDown) {
                                     chunk("00db", QByteArray::fromHex("0d0e0f10090a0b0c")));
     auto path = root.filePath(QStringLiteral("月亮.avi"));
     writeFile(path, chunk("RIFF", "AVI " + headers + frames));
+    cancelAt(path, "解码 AVI");
     auto seq = astro::load(path);
     expect(seq.frames.size() == 2 && seq.frames[0].raw.type() == CV_8UC1, "PAL8 channel/depth");
     for (int k = 0; k < 2; k++) {
@@ -81,6 +96,7 @@ void testSer(const QDir &root) {
             qToLittleEndian<quint16>(pixels, 8, payload.data());
         writeFile(path, header + payload + little<quint64>(638151122333234123ULL) +
                             little<quint64>(638151122333324125ULL));
+        cancelAt(path, "读取 SER");
         auto seq = astro::load(path);
         expect(seq.frames.size() == 2 && seq.detectedPattern == "GRBG" && seq.rawMax == 65535,
                "SER metadata");
@@ -116,6 +132,8 @@ void testFits(const QDir &root) {
         writeFile(dir.filePath(QString::number(k) + ".fit"), (meta + "END").leftJustified(2880) + payload);
     }
     writeFile(dir.filePath("truncated.fts"), "bad");
+    cancelAt(dir.path(), "检查 FITS 序列");
+    cancelAt(dir.path(), "读取 FITS");
     auto sequence = astro::load(dir.path());
     expect(sequence.frames.size() == 3 && sequence.rawMax == 4095 && sequence.skippedFiles.size() == 1,
            "FITS sequence selection");
@@ -373,7 +391,7 @@ void testSpill(const QDir &dir) {
     cv::Mat detached;
     QString cache;
     {
-        astro::io::FrameSink sink(seq, 2, 20);
+        astro::io::FrameSink sink(seq, 2, {}, 20);
         append(sink, 11);
         append(sink, 13);
         sink.finish();
@@ -395,7 +413,7 @@ void testSpill(const QDir &dir) {
     try {
         astro::Sequence large;
         large.sensor = seq.sensor;
-        astro::io::FrameSink sink(large, std::numeric_limits<qint64>::max() / 16, 20);
+        astro::io::FrameSink sink(large, std::numeric_limits<qint64>::max() / 16, {}, 20);
         append(sink, 19);
         throw std::logic_error("unavailable cache space was not detected");
     } catch (const std::runtime_error &e) {
@@ -403,12 +421,15 @@ void testSpill(const QDir &dir) {
     }
     expect(cacheNames() == before, "preflight failure left a cache file");
     try {
-        astro::io::FrameSink sink(seq, 100, 20);
+        std::atomic_bool stop{false};
+        astro::io::FrameSink sink(seq, 100, {&stop}, 20);
         append(sink, 21);
         expect(seq.frames[0].raw.empty(), "Large sequence was first buffered in RAM");
-        throw std::runtime_error("cancel");
-    } catch (const std::runtime_error &e) {
-        expect(std::strcmp(e.what(), "cancel") == 0, e.what());
+        stop = true;
+        append(sink, 22);
+        throw std::logic_error("Cancelled import still wrote to the spool");
+    } catch (const astro::io::LoadCancelled &) {
+        expect(seq.frames.size() == 1, "Cancelled frame appended");
     }
     expect(cacheNames() == before, "Cancelled import left staging data");
 }

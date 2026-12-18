@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.23)
-project(AstroDrizzleStudio VERSION 1.3.26 LANGUAGES CXX)
+project(AstroDrizzleStudio VERSION 1.4.1 LANGUAGES CXX)
+set(ASTRODRIZZLE_COPYRIGHT "©️Fluorine Zhu（正七价的氟离子）")
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -19,10 +20,11 @@ endif()
 set(src native/src)
 add_library(astro_processing STATIC
     ${src}/io.cpp ${src}/avi.cpp ${src}/export.cpp
-    ${src}/extract.cpp ${src}/phase.cpp ${src}/registration.cpp ${src}/lunar_fit.cpp ${src}/chromatic.cpp
+    ${src}/extract.cpp ${src}/phase.cpp ${src}/registration.cpp ${src}/lunar_fit.cpp
+    ${src}/lunar_motion.cpp ${src}/chromatic.cpp
     ${src}/compact_extract.cpp ${src}/compact_align.cpp ${src}/compact_transit.cpp
     ${src}/compact_project.cpp ${src}/compact_detail.cpp
-    ${src}/sampling.cpp ${src}/projection.cpp ${src}/pipeline.cpp
+    ${src}/sampling.cpp ${src}/projection.cpp ${src}/lunar_chroma.cpp ${src}/pipeline.cpp
     ${src}/analysis_advice.cpp ${src}/analysis_rotation.cpp ${src}/analysis_psf.cpp)
 target_include_directories(astro_processing PUBLIC ${src} ${OpenCV_INCLUDE_DIRS})
 target_include_directories(astro_processing SYSTEM PRIVATE native/third_party/pocketfft)
@@ -44,6 +46,8 @@ endif()
 
 set(window_sources ${src}/export_dialog.cpp ${src}/export_dialog.hpp
                    ${src}/window.cpp ${src}/window.hpp ${src}/window_view.cpp ${src}/window_view.hpp)
+configure_file(${src}/app_info.hpp.in app_info.hpp @ONLY)
+set_source_files_properties(${src}/window.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")
 if(APPLE)
     enable_language(OBJCXX)
     set_source_files_properties(${src}/main.cpp PROPERTIES LANGUAGE OBJCXX)
@@ -60,6 +64,7 @@ if(WIN32)
     target_link_libraries(AstroDrizzle PRIVATE dwmapi)
 endif()
 set_target_properties(AstroDrizzle PROPERTIES MACOSX_BUNDLE_GUI_IDENTIFIER org.astrodrizzle.studio
+    MACOSX_BUNDLE_COPYRIGHT "${ASTRODRIZZLE_COPYRIGHT}"
     MACOSX_BUNDLE_BUNDLE_NAME "AstroDrizzle Studio" MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION} MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION})
 include(GNUInstallDirs)
 set(pocketfft_notice native/third_party/pocketfft/LICENSE-pocketfft.txt)

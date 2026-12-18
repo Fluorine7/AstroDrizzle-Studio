@@ -35,12 +35,18 @@ struct Pixel {
 struct ScanRun {
     int begin, end;
 };
+// First moments in output pixel units, with exactly the same support,
+// AP taper and per-frame weights as the channel being projected.
+struct Moments {
+    cv::Mat &x, &y;
+};
+using ChannelMoments = std::array<Moments *, 3>;
 
 // Local to a worker range. Reuse allocations across frames and Bayer sites, never
 // across concurrent jobs or reconstructions.
 struct SplatScratch {
     Axis x, y;
-    std::vector<float> tmpNum, tmpDen, weighted;
+    std::vector<float> tmpNum, tmpDen, tmpMoment, weighted;
     std::vector<Pixel> pixels;
     std::vector<ScanRun> runs;
     std::vector<double> horizontal;
@@ -115,7 +121,7 @@ void footprints(Axis &axis, const std::vector<double> &coords, int dimension, do
 
 bool separable(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat &weights,
                const std::vector<double> &xs, const std::vector<double> &ys, bool gaussian, double width,
-               double fw, SplatScratch &scratch) {
+               double fw, SplatScratch &scratch, Moments *moments) {
     bool lattice = regular(xs) && regular(ys);
     auto &x = scratch.x, &y = scratch.y;
     auto &tmpNum = scratch.tmpNum, &tmpDen = scratch.tmpDen, &weighted = scratch.weighted;
@@ -126,6 +132,8 @@ bool separable(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat 
     const int span = x.last - x.first + 1;
     tmpNum.resize(span);
     tmpDen.resize(span);
+    if (moments)
+        scratch.tmpMoment.resize(span);
     weighted.resize(weights.empty() ? 0 : values.cols);
     for (auto &tap : x.taps)
         tap.target -= x.first;
@@ -143,10 +151,15 @@ bool separable(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat 
         float *tn = tmpNum.data(), *td = tmpDen.data();
         std::fill_n(tn, span, 0.f);
         std::fill_n(td, span, 0.f);
+        auto *tm = scratch.tmpMoment.data();
+        if (moments)
+            std::fill_n(tm, span, 0.f);
         for (auto tap : x.taps) {
             const float ap = win ? win[tap.source] : 1.f;
             tn[tap.target] += val[tap.source] * tap.weight;
             td[tap.target] += ap * tap.weight;
+            if (moments)
+                tm[tap.target] += ap * tap.weight * float(xs[tap.source] - (x.first + tap.target));
         }
         do {
             const auto tap = y.taps[j++];
@@ -154,6 +167,15 @@ bool separable(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat 
             for (int i = 0; i < span; ++i) {
                 n[i] += tn[i] * tap.weight;
                 d[i] += td[i] * tap.weight;
+            }
+            if (moments) {
+                auto *mx = moments->x.ptr<float>(tap.target) + x.first;
+                auto *my = moments->y.ptr<float>(tap.target) + x.first;
+                const float dy = float(ys[row] - tap.target);
+                for (int i = 0; i < span; ++i) {
+                    mx[i] += tm[i] * tap.weight;
+                    my[i] += td[i] * tap.weight * dy;
+                }
             }
         } while (j < y.taps.size() && y.taps[j].source == row);
     }
@@ -236,7 +258,8 @@ template <typename Visit> void visitGaussianBatch(SplatScratch &scratch, Visit v
             visit(pixels[--j]);
 }
 
-bool gaussianBatch(cv::Mat &num, cv::Mat &den, double width, int radius, SplatScratch &scratch) {
+bool gaussianBatch(cv::Mat &num, cv::Mat &den, double width, int radius, SplatScratch &scratch,
+                   Moments *moments) {
     auto &wx = scratch.horizontal;
     wx.resize(std::min(num.cols, 2 * radius + 1));
     const double extent = 2.5 * width;
@@ -258,10 +281,17 @@ bool gaussianBatch(cv::Mat &num, cv::Mat &den, double width, int radius, SplatSc
                 continue;
             auto *n = num.ptr<float>(y);
             auto *d = den.ptr<float>(y);
+            auto *mx = moments ? moments->x.ptr<float>(y) : nullptr;
+            auto *my = moments ? moments->y.ptr<float>(y) : nullptr;
             for (int x = left; x <= right; ++x) {
                 const double weight = wx[x - left] * wy;
                 n[x] = float(n[x] + weight * p.weightedValue);
                 d[x] = float(d[x] + weight * p.weight);
+                if (moments) {
+                    const double w = weight * p.weight;
+                    mx[x] += float(w * (p.x - x));
+                    my[x] += float(w * (p.y - y));
+                }
             }
             used = true;
         }
@@ -271,7 +301,7 @@ bool gaussianBatch(cv::Mat &num, cv::Mat &den, double width, int radius, SplatSc
 
 bool rotatedSplat(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat &weights,
                   const std::vector<double> &xs, const std::vector<double> &ys, double c, double s,
-                  bool gaussian, double width, double fw, SplatScratch &scratch) {
+                  bool gaussian, double width, double fw, SplatScratch &scratch, Moments *moments) {
     const double extent = gaussian ? 2.5 * width : .5 * width * (std::abs(c) + std::abs(s)) + .5;
     const int radius = int(std::ceil(extent));
     const int batchRows = std::max(1, 65536 / values.cols);
@@ -295,7 +325,7 @@ bool rotatedSplat(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::M
             }
         }
         if (gaussian) {
-            used |= gaussianBatch(num, den, width, radius, scratch);
+            used |= gaussianBatch(num, den, width, radius, scratch, moments);
             continue;
         }
         for (int dy = -radius; dy <= radius; ++dy) {
@@ -323,7 +353,7 @@ bool rotatedSplat(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::M
 bool splatImpl(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat &weights,
                const std::vector<double> &xs, const std::vector<double> &ys, bool rotated, double cosine,
                double sine, const std::string &kernel, double param, double step, double frameWeight,
-               SplatScratch &scratch) {
+               SplatScratch &scratch, Moments *moments = nullptr) {
     if (values.empty())
         return false;
     if (kernel != "gaussian" && kernel != "square")
@@ -337,8 +367,8 @@ bool splatImpl(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat 
         throw std::invalid_argument("Invalid splat plane");
     bool gauss = kernel == "gaussian";
     return rotated ? rotatedSplat(num, den, values, weights, xs, ys, cosine, sine, gauss, width,
-                                  frameWeight, scratch)
-                   : separable(num, den, values, weights, xs, ys, gauss, width, frameWeight, scratch);
+                                  frameWeight, scratch, moments)
+                   : separable(num, den, values, weights, xs, ys, gauss, width, frameWeight, scratch, moments);
 }
 
 struct PlaneSite {
@@ -434,7 +464,8 @@ struct WindowScratch {
 
 bool projectWindow(Image &out, const Frame &frame, const Patch &patch, const Window &window,
                    const Sampling &plan, const Settings &settings, const std::vector<PlaneSite> &sites,
-                   bool rotated, int stride, double alpha, int channel, WindowScratch &scratch) {
+                   bool rotated, int stride, double alpha, int channel, WindowScratch &scratch,
+                   const ChannelMoments &moments) {
     const int k = window.frame;
     const cv::Rect sensorRect(0, 0, frame.raw.cols, frame.raw.rows);
     const cv::Rect observed = cv::Rect(window.origin, cv::Size(plan.side, plan.side)) & sensorRect;
@@ -467,9 +498,70 @@ bool projectWindow(Image &out, const Frame &frame, const Patch &patch, const Win
                 shift.y, step, rotated ? 0 : .5 * out.planes[c].rows);
         hit |=
             splatImpl(out.planes[c], out.weights[c], values, weights, xs, ys, rotated, std::cos(angle),
-                      std::sin(angle), settings.kernel, settings.kernelWidth, step, window.weight, buffers);
+                      std::sin(angle), settings.kernel, settings.kernelWidth, step, window.weight, buffers,
+                      moments[c]);
     }
     return hit;
+}
+
+// Dividing by the coverage recovers a constant field, but a ramp is evaluated
+// at the weighted sample centroid. Transport it back to the output pixel center
+// using the slope of this channel only. Opposite taps are one CFA period apart.
+// For half-integer scales average the two stencils centered at +/- 0.5 pixels.
+void recenter(cv::Mat &num, const cv::Mat &den, Moments &moments, double scale,
+              int percent, const Progress &progress) {
+    const int period = int(std::round(2 * scale));
+    const int h = (period + 1) / 2;
+    const bool half = period % 2 != 0;
+    const float slope = (half ? .5f : 1.f) / period;
+    for (int start = 0; start < num.rows; start += 256) {
+        report(progress, percent, QStringLiteral("校正 Bayer 采样中心"));
+        cv::parallel_for_(cv::Range(start, std::min(start + 256, num.rows)), [&](const cv::Range &rows) {
+            for (int y = rows.start; y < rows.end; ++y) {
+                const float *n = num.ptr<float>(y), *d = den.ptr<float>(y);
+                float *dst = moments.x.ptr<float>(y);
+                const float *my = moments.y.ptr<float>(y);
+                if (y < h || y >= num.rows - h) {
+                    std::copy_n(n, num.cols, dst);
+                    continue;
+                }
+                const float *up = num.ptr<float>(y - h), *down = num.ptr<float>(y + h);
+                const float *du = den.ptr<float>(y - h), *dd = den.ptr<float>(y + h);
+                const float *up2 = num.ptr<float>(y - h + 1), *down2 = num.ptr<float>(y + h - 1);
+                const float *du2 = den.ptr<float>(y - h + 1), *dd2 = den.ptr<float>(y + h - 1);
+                for (int x = 0; x < num.cols; ++x) {
+                    const float mx = dst[x], w = d[x];
+                    dst[x] = n[x];
+                    if (x < h || x >= num.cols - h || w <= 1e-12f)
+                        continue;
+                    const float minWeight = std::max(1e-12f, .05f * w);
+                    if (d[x - h] <= minWeight || d[x + h] <= minWeight ||
+                        du[x] <= minWeight || dd[x] <= minWeight)
+                        continue;
+                    const float left = n[x - h] / d[x - h], right = n[x + h] / d[x + h];
+                    const float top = up[x] / du[x], bottom = down[x] / dd[x];
+                    float dx = right - left, dy = bottom - top;
+                    if (half) {
+                        if (d[x - h + 1] <= minWeight || d[x + h - 1] <= minWeight ||
+                            du2[x] <= minWeight || dd2[x] <= minWeight)
+                            continue;
+                        dx += n[x + h - 1] / d[x + h - 1] - n[x - h + 1] / d[x - h + 1];
+                        dy += down2[x] / dd2[x] - up2[x] / du2[x];
+                    }
+                    // Limit extrapolation with sparse coverage, and avoid creating
+                    // extrema at the limb. Keep the original denominator intact.
+                    const float limit = .25f * period * w;
+                    const float shift = std::clamp(mx, -limit, limit) * dx +
+                                        std::clamp(my[x], -limit, limit) * dy;
+                    const float lo = std::min(std::min(left, right), std::min(top, bottom));
+                    const float hi = std::max(std::max(left, right), std::max(top, bottom));
+                    dst[x] = std::clamp(n[x] - slope * shift, std::min(n[x], w * lo),
+                                       std::max(n[x], w * hi));
+                }
+            }
+        });
+    }
+    std::swap(num, moments.x);
 }
 
 // The transformed input square and kernel support bound every pixel a patch can write,
@@ -550,6 +642,8 @@ Image projectLunar(const Sequence &seq, const Alignment &alignment, const Sampli
     if (seq.frames.empty() || plan.patches.empty() || plan.side <= 0 ||
         plan.angles.size() != seq.frames.size())
         throw std::invalid_argument("无有效月面采样方案");
+    if (!(settings.scale >= 1. && settings.scale <= 4.))
+        throw std::invalid_argument("无效的月面重建倍率");
     const cv::Mat &raw = seq.frames.front().raw;
     const bool bayer = !settings.pattern.empty() && raw.channels() == 1;
     const int channels = bayer ? 3 : raw.channels();
@@ -585,53 +679,84 @@ Image projectLunar(const Sequence &seq, const Alignment &alignment, const Sampli
     const auto pixels = size_t(plan.side) * plan.side;
     const int workers = int(std::clamp<size_t>((128u << 20) / std::max<size_t>(1, 96 * pixels), 1, 12));
     const size_t chunk = std::clamp<size_t>(1000000 / pixels, 1, 128);
-    for (const auto &pass : passes) {
-        // A narrow pass may have fewer independent patches than cores. Split by
-        // output plane, keeping both green sites and all frames in their original order.
-        const int planes = int(pass.size()) < std::min(workers, cv::getNumThreads()) ? channels : 1;
-        const int jobs = int(pass.size()) * planes;
-        std::vector<std::vector<int>> hits(jobs);
-        size_t longest = 0;
-        for (int m : pass)
-            longest = std::max(longest, plan.patches[m].windows.size());
-        for (size_t start = 0; start < longest; start += chunk) {
-            cv::parallel_for_(
-                cv::Range(0, jobs),
-                [&](const cv::Range &range) {
-                    WindowScratch scratch;
-                    for (int i = range.start; i < range.end; ++i) {
-                        const auto &patch = plan.patches[pass[i / planes]];
-                        const int channel = planes == 1 ? -1 : i % planes;
-                        for (size_t j = start; j < std::min(start + chunk, patch.windows.size()); ++j) {
-                            const auto &window = patch.windows[j];
-                            const int k = window.frame;
-                            const double alpha =
-                                settings.normalize ? std::max(1e-3, alignment.alphas.at(k)) : 1.;
-                            if (projectWindow(out, seq.frames.at(k), patch, window, plan, settings,
-                                              siteWindows, rotated, bayer ? 2 : 1, alpha, channel, scratch))
-                                hits[i].push_back(k);
+    auto accumulate = [&](int onlyChannel, const ChannelMoments &moments, size_t cost) {
+        for (const auto &pass : passes) {
+            // A narrow pass may have fewer independent patches than cores. Split by
+            // output plane, keeping both green sites and all frames in their original order.
+            const bool split = onlyChannel < 0 && int(pass.size()) < std::min(workers, cv::getNumThreads());
+            const int planes = split ? channels : 1;
+            const int jobs = int(pass.size()) * planes;
+            std::vector<std::vector<int>> hits(jobs);
+            size_t longest = 0;
+            for (int m : pass)
+                longest = std::max(longest, plan.patches[m].windows.size());
+            for (size_t start = 0; start < longest; start += chunk) {
+                cv::parallel_for_(
+                    cv::Range(0, jobs),
+                    [&](const cv::Range &range) {
+                        WindowScratch scratch;
+                        for (int i = range.start; i < range.end; ++i) {
+                            const auto &patch = plan.patches[pass[i / planes]];
+                            const int channel = split ? i % planes : onlyChannel;
+                            for (size_t j = start; j < std::min(start + chunk, patch.windows.size()); ++j) {
+                                const auto &window = patch.windows[j];
+                                const int k = window.frame;
+                                const double alpha =
+                                    settings.normalize ? std::max(1e-3, alignment.alphas.at(k)) : 1.;
+                                if (projectWindow(out, seq.frames.at(k), patch, window, plan, settings,
+                                                  siteWindows, rotated, bayer ? 2 : 1, alpha, channel, scratch,
+                                                  moments))
+                                    hits[i].push_back(k);
+                            }
                         }
-                    }
-                },
-                std::min(workers, jobs));
-            for (auto &frames : hits) {
-                for (int k : frames)
-                    used[k] = true;
-                frames.clear();
-            }
-            for (int m : pass) {
-                const size_t n = plan.patches[m].windows.size();
-                if (n > start)
-                    done += std::min(chunk, n - start);
-            }
-            const int percent = int(96. * done / total);
-            const auto now = std::chrono::steady_clock::now();
-            if (progress && (percent != lastPercent || now - lastReport > std::chrono::milliseconds(200))) {
-                report(progress, percent, QStringLiteral("月面 AP 重建 %1%").arg(percent));
-                lastPercent = percent;
-                lastReport = now;
+                    },
+                    std::min(workers, jobs));
+                for (auto &frames : hits) {
+                    for (int k : frames)
+                        used[k] = true;
+                    frames.clear();
+                }
+                for (int m : pass) {
+                    const size_t n = plan.patches[m].windows.size();
+                    if (n > start)
+                        done += cost * std::min(chunk, n - start);
+                }
+                const int percent = int(96. * done / total);
+                const auto now = std::chrono::steady_clock::now();
+                if (progress && (percent != lastPercent || now - lastReport > std::chrono::milliseconds(200))) {
+                    report(progress, percent, QStringLiteral("月面 AP 重建 %1%").arg(percent));
+                    lastPercent = percent;
+                    lastReport = now;
+                }
             }
         }
+    };
+    if (bayer && settings.suppressBayerGrid && settings.kernel == "gaussian") {
+        // Small crops often have only one independent AP per pass. Keep
+        // plane parallelism when four extra float arrays fit within 32 MiB.
+        if (out.planes.front().total() <= (2u << 20) && cv::getNumThreads() > 1) {
+            cv::Mat1f rx(size, 0.f), ry(size, 0.f), bx(size, 0.f), by(size, 0.f);
+            Moments red{rx, ry}, blue{bx, by};
+            accumulate(-1, {&red, nullptr, &blue}, 1);
+            recenter(out.planes[0], out.weights[0], red, settings.scale, 96, progress);
+            recenter(out.planes[2], out.weights[2], blue, settings.scale, 96, progress);
+        } else {
+            // On large frames reuse the not-yet-projected green planes.
+            total *= 4;
+            Moments pair{out.planes[1], out.weights[1]};
+            for (int c : {0, 2}) {
+                ChannelMoments moments{};
+                moments[c] = &pair;
+                accumulate(c, moments, 1);
+                recenter(out.planes[c], out.weights[c], pair, settings.scale, c == 0 ? 24 : 48, progress);
+                pair.x.setTo(0);
+                pair.y.setTo(0);
+            }
+            accumulate(1, {}, 2);
+        }
+        out.bayerRecentered = true;
+    } else {
+        accumulate(-1, {}, 1);
     }
     const float adu = float(std::max(seq.rawMax, 1e-6));
     std::atomic<bool> covered{false};

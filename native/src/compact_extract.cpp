@@ -173,8 +173,10 @@ std::optional<Guide> guideFor(const Sequence &data, const Rects &blocked, int cr
         return {};
     cv::Rect area({}, data.sensor);
     std::vector<cv::Mat> samples;
-    for (int k : uniform(data.frames.size(), 15))
+    for (int k : uniform(data.frames.size(), 15)) {
+        report(progress, int(samples.size() / 3), QStringLiteral("采样行星轮廓"));
         samples.push_back(binned(doubles(trackingPlane(data.frames[k].raw)), area, 4, blocked, true));
+    }
     auto persistent = statistic(samples, true, progress);
     cv::Mat smooth;
     cv::blur(persistent, smooth, {3, 3}, {-1, -1}, cv::BORDER_REPLICATE);
@@ -251,8 +253,10 @@ void measure(Frame &f, const cv::Mat &crop, const cv::Mat &detection, cv::Point 
                         samples[i].push_back(crop.at<double>(y, x));
         }
         f.background[i] = percentile(std::move(samples[i]), .5);
-        bg += f.background[i] / n;
     }
+    // Sum in sensor order so a permutation of the colors cannot change photometry.
+    for (int i = 0; i < n; ++i)
+        bg += f.background[ids[i]] / n;
     if (f.raw.channels() == 3) {
         for (int c = 0; c < 3; c++) {
             cv::Mat plane;
@@ -268,31 +272,7 @@ void measure(Frame &f, const cv::Mat &crop, const cv::Mat &detection, cv::Point 
     cv::Mat signal = cv::max(crop(sharp) - bg, 0.);
     if (!f.mask.empty())
         signal.setTo(0, f.mask(sharp) == 0);
-    double energy = 0, flux = 0;
-    if (pattern.empty()) {
-        flux = cv::sum(signal)[0];
-        for (int y = 1; y + 1 < signal.rows; y++)
-            for (int x = 1; x + 1 < signal.cols; x++) {
-                auto at = [&](int dy, int dx) { return signal.at<double>(y + dy, x + dx); };
-                double lap = 4 * at(0, 0) - at(-1, 0) - at(1, 0) - at(0, -1) - at(0, 1);
-                energy += lap * lap;
-            }
-    } else {
-        auto s = sites(pattern);
-        for (int y = 0; y + 1 < signal.rows; y += 2)
-            for (int x = 0; x + 1 < signal.cols; x += 2) {
-                auto g1 = [&](int dy, int dx) {
-                    return signal.at<double>(y + s[1].y + dy, x + s[1].x + dx);
-                };
-                flux += g1(0, 0) + signal.at<double>(y + s[2].y, x + s[2].x);
-                if (y + 3 >= signal.rows || x + 3 >= signal.cols)
-                    continue;
-                double lap = 4 * signal.at<double>(y + s[2].y, x + s[2].x + 2 * s[1].x) - g1(0, 0) -
-                             g1(0, 2) - g1(2, 0) - g1(2, 2);
-                energy += lap * lap;
-            }
-    }
-    f.lap = 1000 * std::sqrt(energy) / std::max(flux, 1.e-6 * rawMax);
+    measureSharpness(f, signal, pattern, rawMax, false);
     cv::Rect r = cv::Rect(local.x - 32, local.y - 32, 64, 64) & cv::Rect({}, crop.size());
     cv::Mat subject;
     if (transit)
@@ -333,7 +313,8 @@ void extractCompact(Sequence &data, const Settings &s, const Progress &progress)
     int side = s.crop <= 0 ? maxSide : std::min(maxSide, std::max(32, s.crop / 2 * 2));
     cv::Size shape = s.crop == -2 ? cv::Size(w, h) : cv::Size(side, side);
     const bool transit = s.mode == Mode::Transit;
-    auto pattern = data.frames[0].raw.channels() == 3 ? "" : s.pattern;
+    data.scanPattern = data.frames[0].raw.channels() == 3 ? "" : s.pattern;
+    const auto &pattern = data.scanPattern;
     Rects overlay;
     cv::Mat bg, blocked;
     std::optional<Guide> guide;

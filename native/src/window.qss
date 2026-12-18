@@ -6,6 +6,32 @@ QMainWindow, QWidget {
     font-size: 12px;
 }
 
+QMenuBar::item, QMenu::item {
+    padding: 5px 12px;
+    background: transparent;
+}
+
+QMenu {
+    background-color: #191D25;
+    border: 1px solid #343B4B;
+    padding: 4px;
+}
+
+QMenu::item:selected, QMenuBar::item:selected, QMenuBar::item:pressed {
+    background-color: #2B4C7E;
+    color: #FFFFFF;
+}
+
+QLabel#aboutName {
+    font-size: 19px;
+    font-weight: 600;
+}
+
+QLabel#aboutVersion {
+    color: #E1C193;
+    font-size: 13px;
+}
+
 QFrame[role="section"], QWidget#playbackBar {
     background-color: #191D25;
     border: 1px solid #2B313E;

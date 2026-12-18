@@ -88,6 +88,9 @@ jobs:
           if ($info.ProductVersion -ne $version -or $info.FileVersion -ne $version) {
             throw "Packaged EXE version differs from $version"
           }
+          if ($info.LegalCopyright -cne '©️Fluorine Zhu（正七价的氟离子）') {
+            throw "Incorrect copyright in packaged EXE"
+          }
           $env:PATH = "$env:SystemRoot/System32;$env:SystemRoot"
           Remove-Item Env:QT_PLUGIN_PATH,Env:QT_QPA_PLATFORM_PLUGIN_PATH,Env:QTDIR -ErrorAction SilentlyContinue
           $env:QT_QPA_PLATFORM = 'windows'

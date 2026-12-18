@@ -1,4 +1,5 @@
 #include "math.hpp"
+#include "lunar_registration.hpp"
 #include "splat.hpp"
 #include <chrono>
 #include <limits>
@@ -53,15 +54,24 @@ int phaseCell(Point site, Point apOffset, Point center, Point translation, doubl
 
 // Preserve sharpness order for ties; a frame contributes at most two new phase cells.
 std::vector<int> diverse(const std::vector<Candidate> &candidates, const std::vector<int> &ranked,
-                         int count) {
+                         int count, int required) {
     const double cutoff = candidates[ranked[count - 1]].score;
     const double minimum = std::isfinite(cutoff) ? cutoff - .10 * std::abs(cutoff) : cutoff;
     std::array<bool, 64> seenRed{}, seenBlue{};
     std::vector<bool> used(candidates.size());
     std::vector<int> chosen;
+    auto add = [&](int i) {
+        chosen.push_back(i);
+        seenRed[candidates[i].cells[0]] = seenBlue[candidates[i].cells[1]] = true;
+        used[i] = true;
+    };
+    // When filling a shortfall, count the phases already supplied by good local fits.
+    for (int i = 0; i < required; ++i)
+        add(ranked[i]);
     while (int(chosen.size()) < count) {
         int bestGain = 0, best = -1;
-        for (int i : ranked) {
+        for (auto it = ranked.begin() + required; it != ranked.end(); ++it) {
+            int i = *it;
             const auto &item = candidates[i];
             if (item.score < minimum)
                 break;
@@ -75,9 +85,7 @@ std::vector<int> diverse(const std::vector<Candidate> &candidates, const std::ve
         }
         if (best < 0)
             break;
-        chosen.push_back(best);
-        seenRed[candidates[best].cells[0]] = seenBlue[candidates[best].cells[1]] = true;
-        used[best] = true;
+        add(best);
     }
     for (int i : ranked) {
         if (int(chosen.size()) == count)
@@ -89,27 +97,39 @@ std::vector<int> diverse(const std::vector<Candidate> &candidates, const std::ve
 }
 
 std::vector<int> choose(const std::vector<Candidate> &candidates, bool bayer,
-                        double fraction) {
+                        double fraction, const std::vector<unsigned char> &fitted) {
     int n = int(candidates.size());
     if (n == 0)
         return {};
     const int keep = retainedFrameCount(n, fraction);
     std::vector<int> order(n);
     std::iota(order.begin(), order.end(), 0);
-    std::vector<int> chosen;
     // Every AP needs the requested integration depth, including featureless sky.
-    if (keep < n) {
-        std::stable_sort(order.begin(), order.end(),
-                         [&](int i, int j) { return candidates[i].score > candidates[j].score; });
-        if (bayer && keep > 1)
-            chosen = diverse(candidates, order, keep);
-        else
-            chosen.assign(order.begin(), order.begin() + keep);
-    } else {
+    if (keep == n)
         return order;
+    // Visibility alone does not imply a usable local registration. Only use
+    // global-only shifts if there are too few accepted fits for this AP.
+    int required = 0;
+    if (!fitted.empty()) {
+        const auto end = std::stable_partition(order.begin(), order.end(), [&](int i) {
+            return fitted[candidates[i].window.frame] != 0;
+        });
+        const int good = int(end - order.begin());
+        if (good >= keep)
+            order.resize(good);
+        else
+            required = good;
     }
-    std::sort(chosen.begin(), chosen.end());
-    return chosen;
+    if (int(order.size()) == keep)
+        return order; // Stable partition preserved the original frame order.
+    std::stable_sort(order.begin() + required, order.end(),
+                     [&](int i, int j) { return candidates[i].score > candidates[j].score; });
+    if (bayer && keep > 1)
+        order = diverse(candidates, order, keep, required);
+    else
+        order.resize(keep);
+    std::sort(order.begin(), order.end());
+    return order;
 }
 
 } // namespace
@@ -148,7 +168,7 @@ Sampling selectLunar(const Sequence &seq, const Alignment &alignment, const Sett
         std::fill(result.angles.begin(), result.angles.end(), 0.);
     std::vector<double> cosine(n), sine(n);
     std::vector<Point> relative, motion;
-    if (rotated && settings.rotationRate != 0)
+    if (rotated && settings.rotationRate != 0 && alignment.lunarRotation.empty())
         relative.resize(n);
     for (int k = 0; k < n; k++) {
         cosine[k] = std::cos(result.angles[k] * (pi / 180));
@@ -159,6 +179,7 @@ Sampling selectLunar(const Sequence &seq, const Alignment &alignment, const Sett
         }
     }
     result.patches.reserve(alignment.aps.size());
+    std::vector<unsigned char> fitted;
     auto lastReport = std::chrono::steady_clock::now();
     for (const auto &ap : alignment.aps) {
         if (progress && std::chrono::steady_clock::now() - lastReport > std::chrono::milliseconds(200)) {
@@ -175,7 +196,12 @@ Sampling selectLunar(const Sequence &seq, const Alignment &alignment, const Sett
                 continue;
             Point global = alignment.shifts.at(k) - seq.frames[k].origin - cropCenter;
             const Point measured = ap.center + global + ap.shifts.at(k);
-            cv::Point origin(evenRound(measured.x - result.side / 2), evenRound(measured.y - result.side / 2));
+            // Follow the observed terrain for the raw crop. The splat rotates
+            // the samples itself, so its anchor must contain only residual motion.
+            Point observed = measured;
+            if (!alignment.lunarRotation.empty())
+                observed += lunar::displacement(alignment.lunarRotation.at(k), patch.offset);
+            cv::Point origin(evenRound(observed.x - result.side / 2), evenRound(observed.y - result.side / 2));
             if (origin.x >= size.width || origin.y >= size.height || origin.x + result.side <= 0 ||
                 origin.y + result.side <= 0)
                 continue;
@@ -184,7 +210,7 @@ Sampling selectLunar(const Sequence &seq, const Alignment &alignment, const Sett
             Candidate item{{k, center, origin, 1},
                            std::isfinite(score) ? score : -std::numeric_limits<double>::infinity(),
                            {}};
-            if (bayer)
+            if (bayer && fraction < 1.)
                 for (int i = 0; i < 2; ++i) {
                     int c = 2 * i;
                     item.cells[i] = phaseCell(cfa[3 * i], patch.offset, center, result.colorOffset[c][k],
@@ -192,7 +218,13 @@ Sampling selectLunar(const Sequence &seq, const Alignment &alignment, const Sett
                 }
             candidates.push_back(item);
         }
-        auto selected = choose(candidates, bayer, fraction);
+        fitted.clear();
+        if (fraction < 1. && ap.textured && !ap.fittedFrames.empty() && ap.fittedFrames.size() < seq.frames.size()) {
+            fitted.assign(n, 0);
+            for (int k : ap.fittedFrames)
+                fitted.at(k) = 1;
+        }
+        auto selected = choose(candidates, bayer, fraction, fitted);
         std::vector<double> scores;
         for (int i : selected) {
             patch.windows.push_back(candidates[i].window);

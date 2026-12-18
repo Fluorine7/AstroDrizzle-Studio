@@ -1,4 +1,5 @@
 #include <windows.h>
+#pragma code_page(65001)
 
 1 ICON "AstroDrizzle.ico"
 
@@ -14,6 +15,7 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "AstroDrizzle Studio\0"
             VALUE "FileVersion", "@PROJECT_VERSION@\0"
+            VALUE "LegalCopyright", L"@ASTRODRIZZLE_COPYRIGHT@\0"
             VALUE "OriginalFilename", "AstroDrizzle.exe\0"
             VALUE "ProductName", "AstroDrizzle Studio\0"
             VALUE "ProductVersion", "@PROJECT_VERSION@\0"

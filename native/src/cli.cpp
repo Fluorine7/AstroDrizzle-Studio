@@ -104,6 +104,7 @@ int main(int argc, char **argv) {
                        {"threads", "Set the processing thread limit for this benchmark", "count"},
                        {"timing-only", "Skip writing image, weights and alignment"},
                        {"measure-fits", "Measure a temporary linear FITS export on the output drive"},
+                       {"no-grid-suppression", "Disable lunar Bayer recentering, color and brightness grid suppression"},
                        {"no-color-correction", "Disable sensor chromatic correction"}});
     parser.process(app);
     auto args = parser.positionalArguments();
@@ -124,6 +125,7 @@ int main(int argc, char **argv) {
         s.keep = parser.value("keep").toDouble();
         s.kernelWidth = parser.value("sigma").toDouble();
         s.correctColor = !parser.isSet("no-color-correction");
+        s.suppressBayerGrid = !parser.isSet("no-grid-suppression");
         QString mode = parser.value("mode");
         if (mode == "planet")
             s.mode = astro::Mode::Planet;
@@ -160,6 +162,8 @@ int main(int argc, char **argv) {
                             {"width", data.frames.front().raw.cols},
                             {"height", data.frames.front().raw.rows},
                             {"channels", int(image.planes.size())},
+                            {"grid_suppressed", image.gridSuppressed},
+                            {"bayer_recentered", image.bayerRecentered},
                             {"output_width", image.planes.front().cols},
                             {"output_height", image.planes.front().rows},
                             {"fwhm", image.fwhm},

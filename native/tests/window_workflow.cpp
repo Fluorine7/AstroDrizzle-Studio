@@ -177,6 +177,43 @@ void checkExpandedSidebar(AstroWindow &window, QPushButton *stack, QPushButton *
                 "Fixed reconstruction or export button is clipped");
 }
 
+void checkAbout(AstroWindow &window) {
+    const QString credit = QStringLiteral("©️Fluorine Zhu（正七价的氟离子）");
+    const QString version = QStringLiteral(ASTRODRIZZLE_VERSION);
+    require(window.windowTitle().startsWith("AstroDrizzle Studio v" + version) &&
+                window.windowTitle().endsWith(credit),
+            "Missing version or copyright in the title bar");
+    for (auto *label : window.findChildren<QLabel *>())
+        require(label->text() != credit, "Duplicate copyright in the main window");
+
+    QAction *about = nullptr;
+    for (auto *top : window.menuBar()->actions()) {
+        if (!top->menu() || !top->text().startsWith("帮助"))
+            continue;
+        for (auto *action : top->menu()->actions())
+            if (action->menuRole() == QAction::AboutRole)
+                about = action;
+    }
+    require(about && about->isEnabled(), "Missing About action in Help or macOS application menu");
+#ifdef Q_OS_WIN
+    require(about->shortcut() == QKeySequence(Qt::Key_F1), "Missing Windows About shortcut");
+#endif
+    about->trigger();
+    QApplication::processEvents();
+    auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+    require(dialog && dialog->isVisible() && dialog->windowTitle() == "关于 AstroDrizzle Studio",
+            "About action did not open the dialog");
+    for (const auto &text : {QStringLiteral("AstroDrizzle Studio"), "版本 " + version, credit}) {
+        auto *label = labeled<QLabel>(*dialog, text);
+        require(label->isVisible() && label->width() >= label->sizeHint().width(), "Clipped About text");
+    }
+    const QString screenshot = qEnvironmentVariable("ASTRO_ABOUT_SCREENSHOT");
+    if (!screenshot.isEmpty())
+        require(dialog->grab().save(screenshot), "Could not capture About dialog");
+    labeled<QPushButton>(*dialog, "关闭")->click();
+    require(!QApplication::activeModalWidget(), "About dialog did not close");
+}
+
 void checkPreviewToolbar(AstroWindow &window, const QLabel *psf) {
     auto *selector = choice(window, "Arcsinh 保色");
     auto *balance = labeled<QCheckBox>(window, "中性白平衡预览");
@@ -243,6 +280,7 @@ void checkWheelInput(AstroWindow &window) {
     check(window.findChildren<QDoubleSpinBox *>(), &QDoubleSpinBox::value);
     check(window.findChildren<QSlider *>(), &QSlider::value);
     check(window.findChildren<QComboBox *>(), &QComboBox::currentIndex);
+    check(window.findChildren<QCheckBox *>(), &QCheckBox::isChecked);
 }
 
 void checkPlayback(AstroWindow &window) {
@@ -601,6 +639,8 @@ void checkRotatingPlayback(AstroWindow &window, const QTemporaryDir &dir) {
     balance->setChecked(false);
     require(mono == canvas->grab().toImage(), "New mono source inherited the previous Bayer balance");
     balance->setChecked(true);
+    require(rotation->currentIndex() == 1, "Lunar mode must enable automatic derotation by default");
+    rotation->setCurrentIndex(0);
     scan->click();
     until([&] { return align->isEnabled(); });
     align->click();
@@ -647,6 +687,174 @@ void checkRotatingPlayback(AstroWindow &window, const QTemporaryDir &dir) {
     require(std::abs(sweep() - raw) < .03, "Disabled derotation still applied a correction");
 }
 
+void checkImportCancellation(const QTemporaryDir &dir) {
+    // The folder name has no target information. Its first science file does.
+    const auto folder = dir.filePath("lights");
+    require(QDir().mkpath(folder), "Cannot create lights directory");
+    QFile fits(QDir(folder).filePath("Moon_001.fits"));
+    QByteArray header;
+    for (auto card : {"SIMPLE  = T", "BITPIX  = 8", "NAXIS   = 2", "NAXIS1  = 64", "NAXIS2  = 64", "END"})
+        header += QByteArray(card).leftJustified(80);
+    require(fits.open(QIODevice::WriteOnly) &&
+                fits.write(header.leftJustified(2880) + QByteArray(4096, 42)) == 6976,
+            "Cannot create lunar FITS");
+    fits.close();
+    const auto video = dir.filePath("planet.ser");
+    makeLunarSer(video);
+    AstroWindow window;
+    window.show();
+    auto *mode = choice(window, "月面 / 太阳表面 (多点地貌对齐 AP)");
+    auto *scan = labeled<QPushButton>(window, "1. 扫描并提取帧");
+    auto *align = labeled<QPushButton>(window, "2. 亚像素配准与质量评分");
+    auto *cancel = labeled<QPushButton>(window, "取消");
+    auto *open = labeled<QPushButton>(window, "打开 FITS 文件夹");
+    window.openSource(folder);
+    require(cancel->isEnabled() && mode->isEnabled() && !open->isEnabled() && !scan->isEnabled(),
+            "Cannot cancel or correct the target during load");
+    until([&] { return scan->isEnabled(); });
+    require(mode->currentIndex() == 1, "Did not use lunar FITS filenames to infer target");
+    window.openSource(video);
+    mode->setFocus();
+    sendWheel(mode, -120);
+    require(mode->currentIndex() == 1, "Wheel changed target while loading");
+    mode->setCurrentIndex(0);
+    QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+    QApplication::sendEvent(mode, &esc);
+    require(!cancel->isEnabled(), "Escape did not cancel loading");
+    until([&] { return open->isEnabled(); });
+    require(mode->currentIndex() == 1 && scan->isEnabled(), "Aborted import changed the old session");
+    labeled<QLabel>(window, "已取消");
+    window.openSource(folder);
+    mode->setCurrentIndex(0);
+    until([&] { return scan->isEnabled(); });
+    require(mode->currentIndex() == 0, "Auto detection overrode an explicit choice during load");
+    scan->click();
+    require(mode->isEnabled() && cancel->isEnabled(), "Target was locked during a scan");
+    mode->setCurrentIndex(1);
+    require(!cancel->isEnabled(), "Mode change failed to stop the old scan");
+    until([&] { return scan->isEnabled(); });
+    require(mode->currentIndex() == 1 && align->isEnabled(), "Corrected mode required a second scan click");
+    window.openSource(video);
+    cancel->click();
+    until([&] { return align->isEnabled(); });
+    require(mode->currentIndex() == 1, "Cancelling replacement discarded the previous scan");
+
+    // Long recordings are not necessarily planets. Exercise the previous
+    // frame-count fallback with just 140 KiB of synthetic sensor data.
+    QFile generic(dir.filePath("lights.ser"));
+    QByteArray ser(178, 0);
+    ser.replace(0, 14, "LUCAM-RECORDER");
+    for (auto [offset, value] : {std::pair{26, 16}, {30, 16}, {34, 8}, {38, 558}})
+        qToLittleEndian<quint32>(value, ser.data() + offset);
+    require(generic.open(QIODevice::WriteOnly) && generic.write(ser) == 178 &&
+                generic.resize(178 + 16 * 16 * 558),
+            "Cannot create long SER fixture");
+    generic.close();
+    window.openSource(generic.fileName());
+    until([&] { return scan->isEnabled(); });
+    require(mode->currentIndex() == 1 && !align->isEnabled(), "Frame count overrode the current target");
+}
+
+void checkPatternChange(const QTemporaryDir &dir) {
+    const auto path = dir.filePath("moon-bayer.ser");
+    makeLunarSer(path, 8, false, 10);
+    AstroWindow window;
+    window.show();
+    auto *scan = labeled<QPushButton>(window, "1. 扫描并提取帧");
+    auto *align = labeled<QPushButton>(window, "2. 亚像素配准与质量评分");
+    auto *stack = labeled<QPushButton>(window, "3. 执行 Drizzle 重建");
+    auto *bayer = choice(window, "GRBG (PixInsight/Siril 显示序)");
+    auto *sensor = choice(window, "彩色 Bayer (OSC)");
+    auto *table = window.findChild<QTableView *>("frameList");
+    auto *scrub = window.findChild<QSlider *>("playbackSlider");
+    window.openSource(path);
+    until([&] { return scan->isEnabled(); });
+    scan->click();
+    require(bayer->isEnabled() && sensor->isEnabled(), "Lunar Bayer controls locked during scan");
+    bayer->setFocus();
+    sendWheel(bayer, -120);
+    require(bayer->currentData() == "GBRG", "Wheel changed the CFA during extraction");
+    bayer->setCurrentIndex(bayer->findData("RGGB"));
+    until([&] { return align->isEnabled(); });
+    const auto sharpness = [table] { return table->model()->index(0, 3).data().toString(); };
+    const auto redFirst = sharpness();
+    bayer->setCurrentIndex(bayer->findData("GRBG"));
+    auto *label = window.findChild<QLabel *>("sourceLabel");
+    require(label && label->text().contains("GRBG") && label->toolTip().contains("GBRG"),
+            "Source label must distinguish the current CFA from the file tag");
+    require(align->isEnabled() && table->model()->rowCount() == 8 && sharpness() != redFirst,
+            "Pattern edit lost the scan or used stale green scores");
+    labeled<QPushButton>(window, "剔除当前帧")->click();
+    require(scrub->maximum() == 6, "Expected one manual exclusion");
+    align->click();
+    until([&] { return stack->isEnabled(); });
+    bayer->setCurrentIndex(bayer->findData("GRBG"));
+    require(stack->isEnabled(), "Reselecting the same pattern invalidated registration");
+    bayer->setCurrentIndex(bayer->findData("GBRG"));
+    require(stack->isEnabled() && scrub->maximum() == 6, "Swapping R/B lost lunar registration");
+    bayer->setCurrentIndex(bayer->findData("BGGR"));
+    require(!stack->isEnabled() && align->isEnabled() && scrub->maximum() == 6,
+            "Green lattice change must invalidate only alignment and reconstruction");
+    sensor->setCurrentIndex(1);
+    require(align->isEnabled() && !bayer->isEnabled(), "Switch to mono lost lunar extraction");
+    sensor->setCurrentIndex(0);
+    require(align->isEnabled() && scrub->maximum() == 6, "Switch to Bayer lost manual exclusions");
+}
+
+void checkRepeatedAdvice(const QTemporaryDir &dir) {
+    const auto path = dir.filePath("moon-keep.ser");
+    // At 64 frames the 1x and 2x sampling plans need different keep fractions.
+    makeLunarSer(path, 64);
+    AstroWindow window;
+    window.show();
+    auto *scan = labeled<QPushButton>(window, "1. 扫描并提取帧");
+    auto *align = labeled<QPushButton>(window, "2. 亚像素配准与质量评分");
+    auto *stack = labeled<QPushButton>(window, "3. 执行 Drizzle 重建");
+    auto *save = labeled<QPushButton>(window, "导出结果文件…");
+    auto *recommend = labeled<QPushButton>(window, "推荐比例");
+    auto *keep = window.findChild<QSlider *>("keepSlider");
+    auto *width = window.findChild<QDoubleSpinBox *>("kernelWidth");
+    auto *scale = choice(window, "1.0 ×");
+    auto *rotation = choice(window, "手动输入速率");
+    window.openSource(path);
+    until([&] { return scan->isEnabled(); });
+    choice(window, "月面 / 太阳表面 (多点地貌对齐 AP)")->setCurrentIndex(1);
+    scale->setCurrentText("2.0 ×");
+    scan->click();
+    until([&] { return align->isEnabled(); });
+    align->click();
+    until([&] { return stack->isEnabled(); });
+    const int first = keep->value();
+    scale->setCurrentText("1.0 ×");
+    rotation->setCurrentText("手动输入速率");
+    window.findChild<QDoubleSpinBox *>("rotationRate")->setValue(-.317);
+    stack->click();
+    until([&] { return save->isEnabled(); });
+    const int rebuilt = keep->value();
+    const double applied = width->value();
+    recommend->click();
+    until([&] { return recommend->isEnabled(); });
+    require(first != keep->value(), "Fixture did not exercise a change of recommendation");
+    require(keep->value() == rebuilt && width->value() == applied,
+            "Automatic and explicit recommendations disagree after Drizzle");
+    require(save->isEnabled(), "Identical advice discarded the Drizzle result");
+    keep->setValue(37);
+    scale->setCurrentText("2.0 ×");
+    stack->click();
+    until([&] { return save->isEnabled(); });
+    require(keep->value() == 37, "Automatic advice overwrote a manual keep fraction");
+    labeled<QCheckBox>(window, "配准/调参后自动推荐核参数")->setChecked(false);
+    recommend->click();
+    until([&] { return recommend->isEnabled(); });
+    require(keep->value() != 37 && !save->isEnabled(), "Explicit recommendation did not replace manual keep");
+    rotation->setCurrentIndex(0);
+    require(window.findChild<QTimer *>("kernelAdviceTimer")->isActive(),
+            "Auto keep refresh depends on automatic kernel selection");
+    stack->click();
+    until([&] { return save->isEnabled(); });
+    require(keep->value() == first, "Rebuild used an obsolete recommendation");
+}
+
 void checkLunarSettings(AstroWindow &window, const QTemporaryDir &dir) {
     // Identical frames make the selected set the same for every AP. The union in
     // NFRAMES can then be compared with the global playback count.
@@ -659,6 +867,10 @@ void checkLunarSettings(AstroWindow &window, const QTemporaryDir &dir) {
     window.openSource(path);
     until([&] { return scan->isEnabled(); });
     choice(window, "月面 / 太阳表面 (多点地貌对齐 AP)")->setCurrentIndex(1);
+    auto *grid = labeled<QCheckBox>(window, "抑制 Bayer 格纹");
+    require(grid->isVisible() && grid->isChecked(), "Lunar Bayer grid suppression not enabled");
+    grid->setFocus();
+    require(!sendWheel(grid, -120) && grid->isChecked(), "Wheel changed Bayer grid suppression");
     scan->click();
     until([&] { return align->isEnabled(); });
 
@@ -726,6 +938,12 @@ void checkLunarSettings(AstroWindow &window, const QTemporaryDir &dir) {
             "FITS parameters or selected count differ from the displayed settings");
     require(header.contains("ROTMODE = 'OFF") && value("APSIZE") > 0 && header.contains(ASTRODRIZZLE_VERSION),
             "Missing rotation, resolved AP size or build version");
+    require(header.contains("DRZGRID = 'ON'") && header.contains("DRZCENTR= 'ON'"),
+            "Missing Bayer grid suppression or sampling correction in FITS");
+    grid->click();
+    require(!save->isEnabled() && stack->isEnabled() && !timer->isActive(),
+            "Toggling grid suppression should invalidate only the result");
+    grid->click();
     auto *recommend = labeled<QPushButton>(window, "自动推荐");
     recommend->click();
     until([&] { return recommend->isEnabled(); });
@@ -754,6 +972,8 @@ void checkLunarSettings(AstroWindow &window, const QTemporaryDir &dir) {
 int main(int argc, char **argv) {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
+    app.setApplicationName("AstroDrizzle Studio");
+    app.setApplicationVersion(QStringLiteral(ASTRODRIZZLE_VERSION));
 #ifdef Q_OS_WIN
     app.setStyle("Fusion");
 #endif
@@ -775,6 +995,7 @@ int main(int argc, char **argv) {
         AstroWindow window;
         window.resize(1512, 860);
         window.show();
+        checkAbout(window);
         if (argc != 2)
             checkExportFallback(window, dir);
         auto *psf = labeled<QLabel>(window, "BXT PSF 推荐 –");
@@ -836,7 +1057,7 @@ int main(int argc, char **argv) {
             choice(window, "彩色 Bayer (OSC)")->setCurrentIndex(0);
             choice(window, "GRBG (PixInsight/Siril 显示序)")->setCurrentIndex(2);
         }
-        labeled<QCheckBox>(window, "配准后自动推荐保留比例")->setChecked(false);
+        labeled<QCheckBox>(window, "自动推荐保留比例")->setChecked(false);
         labeled<QCheckBox>(window, "配准/调参后自动推荐核参数")->setChecked(false);
         auto *counter = labeled<QLabel>(window, "未提取帧");
         const int reservedWidth = counter->minimumWidth();
@@ -923,6 +1144,9 @@ int main(int argc, char **argv) {
             checkPreviewBalance(window, dir);
             checkRotatingPlayback(window, dir);
             checkLunarSettings(window, dir);
+            checkRepeatedAdvice(dir);
+            checkImportCancellation(dir);
+            checkPatternChange(dir);
         }
         checkExpandedSidebar(window, stack, save);
         std::puts("Qt workflow passed: source, cancel/retry, frame exclusion/restore, alignment, "

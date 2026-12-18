@@ -2,11 +2,6 @@
 #include "astro.hpp"
 
 namespace astro {
-struct RotationEstimate {
-    double rate = 0, total = 0, duration = 0, correlation = 0;
-    bool usable = false;
-    QString reason;
-};
 double altAzRate(double latitude, double altitude, double azimuth);
 RotationEstimate estimateRotation(const Sequence &, const Alignment &, const Settings &,
                                   const Progress & = {});

@@ -4,8 +4,10 @@
 #include <QString>
 #include <QStringList>
 #include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,7 +28,8 @@ struct Settings {
     std::string kernel = "gaussian";
     bool normalize = true, qualityWeights = false, correctColor = true;
     bool preserveDetail = false, smoothChroma = false;
-    RotationMode rotationMode = RotationMode::Off; // Provenance only. An automatic estimate can be zero.
+    bool suppressBayerGrid = true;
+    RotationMode rotationMode = RotationMode::Off;
     double rotationRate = 0, epochOffset = 0;
     // Forward correction in top-down image coordinates. Rate is in degrees per minute.
     double correctionDegrees(double seconds, double midpoint) const {
@@ -45,6 +48,9 @@ struct Frame {
     cv::Mat mask;
     std::array<double, 4> background{};
     std::array<double, 3> rgbBackground{};
+    // The two possible green lattices are indexed by the first row's green column.
+    std::array<double, 2> bayerLap{};
+    double monoLap = 0;
 };
 struct Sequence {
     std::vector<Frame> frames;
@@ -53,6 +59,7 @@ struct Sequence {
     std::string detectedPattern;
     std::shared_ptr<void> storage; // Keeps memory mapped sensor planes alive across sequence copies.
     QStringList skippedFiles;
+    std::string scanPattern; // Effective pattern, independent of the input header.
 };
 struct AP {
     Point center{};
@@ -65,6 +72,11 @@ struct AP {
     std::vector<int> fittedFrames;
     std::vector<std::pair<int, double>> neighbors;
 };
+struct RotationEstimate {
+    double rate = 0, total = 0, duration = 0, correlation = 0;
+    bool usable = false;
+    QString reason;
+};
 struct Alignment {
     int reference = 0, apSize = 0;
     std::vector<Point> shifts; // Absolute sensor coordinates, like Python shifts_xy.
@@ -72,6 +84,10 @@ struct Alignment {
     std::array<Point, 3> colorOffset{}; // Forward translation in raw sensor pixels.
     std::array<double, 3> colorScale{1, 1, 1};
     std::vector<AP> aps;
+    // Motion already accounted for when fitting APs, relative to the reference frame.
+    // Complex rotation minus identity, in top-down sensor coordinates.
+    std::vector<Point> lunarRotation;
+    std::optional<RotationEstimate> automaticRotation;
 };
 struct WeightStats {
     double min = 0, mean = 0, cv = 0;
@@ -85,6 +101,8 @@ struct Image {
     double fwhm = 0;
     QString fwhmMethod;
     QString fwhmDetail;
+    bool gridSuppressed = false;
+    bool bayerRecentered = false;
 };
 struct Window {
     int frame;
@@ -107,12 +125,15 @@ inline void report(const Progress &observer, int percent, const QString &message
     if (observer)
         observer(percent, message);
 }
-Sequence load(const QString &source, const Progress &progress = {});
+Sequence load(const QString &source, const Progress &progress = {}, const std::atomic_bool *stop = nullptr);
 double rotationMidpoint(const Sequence &);
 cv::Size automaticOutputSize(cv::Size crop, double scale);
 int retainedFrameCount(int available, double fraction);
 void retainTopFrames(std::vector<int> &indices, const Sequence &, const Alignment *, double fraction);
 void extract(Sequence &data, const Settings &, const Progress & = {});
+// For an already extracted sequence with unchanged target and crop. Returns
+// false if the new sensor interpretation requires different detection masks.
+bool updateScanPattern(Sequence &, const Settings &);
 Alignment align(const Sequence &, const Settings &, const Progress & = {});
 Sampling select(const Sequence &, const Alignment &, const Settings &, const Progress & = {});
 Image project(const Sequence &, const Alignment &, const Sampling &, const Settings &,

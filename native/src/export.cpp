@@ -66,8 +66,13 @@ void writeFits(QIODevice &file, const Image &image, const Settings *s, const Pro
         num("DRZPARAM", s->kernelWidth);
         str("DRZKERN", QByteArray::fromStdString(s->kernel).toUpper());
         num("KEEPPCT", int(std::nearbyint(100 * s->keep)));
-        if (image.planes.size() == 3 && !s->pattern.empty())
+        if (image.planes.size() == 3 && !s->pattern.empty()) {
             str("BAYERIN", QByteArray::fromStdString(s->pattern));
+            if (s->mode == Mode::Lunar) {
+                str("DRZGRID", image.gridSuppressed ? "ON" : "OFF");
+                str("DRZCENTR", image.bayerRecentered ? "ON" : "OFF");
+            }
+        }
     }
     header += QByteArray("END").leftJustified(80);
     header += QByteArray((2880 - header.size() % 2880) % 2880, ' ');

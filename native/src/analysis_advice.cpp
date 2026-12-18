@@ -523,6 +523,7 @@ KeepAdvice recommendKeep(const Sequence &data, const Alignment &al, const Settin
         sub.reference = al.reference;
         sub.apSize = al.apSize;
         sub.shifts = al.shifts;
+        sub.lunarRotation = al.lunarRotation;
         sub.colorOffset = al.colorOffset;
         sub.colorScale = al.colorScale;
         int kSample = std::min(int(aps.size()), 120);
@@ -662,9 +663,9 @@ KeepAdvice recommendKeep(const Sequence &data, const Alignment &al, const Settin
         }
     }
     return {chosen.percent, chosen.count, chosen.width,
-            QStringLiteral("推荐保留 %1%（%2 帧，核 %3）")
+            (lunar ? QStringLiteral("推荐保留 %1%（AP 中位数 %2 帧）")
+                   : QStringLiteral("推荐保留 %1%（%2 帧）"))
                 .arg(chosen.percent)
-                .arg(chosen.count)
-                .arg(chosen.width, 0, 'f', 2)};
+                .arg(chosen.count)};
 }
 } // namespace astro

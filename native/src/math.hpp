@@ -46,6 +46,7 @@ inline std::array<cv::Point, 4> sites(const std::string &pattern) {
     return result;
 }
 cv::Mat green(const cv::Mat &, const std::string &);
+void measureSharpness(Frame &, const cv::Mat &sample, const std::string &pattern, double rawMax, bool lunar);
 cv::Mat binMean(const cv::Mat &, int, bool);
 class PhaseReference {
   public:

@@ -203,7 +203,7 @@ std::vector<AP> placeAPs(const cv::Mat &reference, int &side, int frames) {
 }
 
 void scoreFrame(std::vector<AP> &aps, int k, cv::Mat raw, const std::string &pattern, Point drift, int side,
-                double rawMax) {
+                double rawMax, Point rotation) {
     const bool color = !pattern.empty();
     cv::Mat plane = asFloat(trackingPlane(raw));
     const int bin = color ? 2 : 1;
@@ -214,16 +214,20 @@ void scoreFrame(std::vector<AP> &aps, int k, cv::Mat raw, const std::string &pat
         lattice = sites(pattern);
     if (color && w >= 2 && h >= 2) {
         const auto g1 = lattice[1], g2 = lattice[2];
+        // Measure both diagonals of each green sublattice. Comparing only
+        // like sites cancels any constant G1/G2 offset. The scale keeps the
+        // mean response to a linear ramp in the original score units.
         for (int y = 0; y < h - 1; ++y) {
             const float *a = plane.ptr<float>(2 * y + g1.y) + g1.x;
             const float *b = plane.ptr<float>(2 * y + g2.y) + g2.x;
             const float *c = plane.ptr<float>(2 * y + g1.y + 2) + g1.x;
+            const float *d = plane.ptr<float>(2 * y + g2.y + 2) + g2.x;
             float *v = values.ptr<float>(y);
             for (int x = 0; x < w - 1; ++x) {
-                float dx = g1.x ? a[2 * x] - b[2 * x + 2] : a[2 * x + 2] - b[2 * x];
-                float dy = c[2 * x] - b[2 * x];
-                float dc = a[2 * x] - b[2 * x];
-                v[x] = dx * dx + dy * dy + dc * dc;
+                const int i = 2 * x;
+                const float p = a[i] - c[i + 2], q = a[i + 2] - c[i];
+                const float r = b[i] - d[i + 2], s = b[i + 2] - d[i];
+                v[x] = .1875f * ((p * p + q * q) + (r * r + s * s));
             }
             v[w - 1] = v[w - 2];
         }
@@ -250,7 +254,8 @@ void scoreFrame(std::vector<AP> &aps, int k, cv::Mat raw, const std::string &pat
         return bottom[x1] - top[x1] - bottom[x0] + top[x0];
     };
     for (auto &ap : aps) {
-        Point center = ap.center + drift;
+        Point center = ap.center + drift +
+                       lunar::displacement(rotation, ap.center - Point(raw.cols * .5, raw.rows * .5));
         ap.valid[k] = center.x > -side * .5 && center.y > -side * .5 && center.x < raw.cols + side * .5 &&
                       center.y < raw.rows + side * .5;
         const int x0 = int(std::floor(std::nearbyint(center.x - side * .5) / bin));
@@ -441,6 +446,7 @@ Alignment alignLunar(const Sequence &sequence, const Settings &settings, const P
     int side = settings.apSize;
     result.aps = placeAPs(reference, side, n);
     result.apSize = side;
+    lunar::prepareMotion(sequence, settings, result, drift, included, progress);
     // A worker holds one float tracking plane, the local energy, and its double integral.
     // Keep adjacent frames together for mapped recordings and bound scratch on large sensors.
     const size_t bytesPerScore = first.raw.total() * (pattern.empty() ? 16 : 7);
@@ -451,7 +457,8 @@ Alignment alignLunar(const Sequence &sequence, const Settings &settings, const P
         cv::parallel_for_(cv::Range(start, end), [&](const cv::Range &range) {
             for (int j = range.start; j < range.end; ++j) {
                 const int k = included[j];
-                scoreFrame(result.aps, k, sequence.frames[k].raw, pattern, drift[k], side, sequence.rawMax);
+                scoreFrame(result.aps, k, sequence.frames[k].raw, pattern, drift[k], side, sequence.rawMax,
+                           result.lunarRotation.empty() ? Point{} : result.lunarRotation[k]);
             }
         }, end - start);
         report(progress, 36 + int(14 * end / included.size()), QStringLiteral("评估各 AP 局部锐度"));
@@ -472,7 +479,7 @@ Alignment alignLunar(const Sequence &sequence, const Settings &settings, const P
             [&](const cv::Range &r) {
                 for (int a = r.start; a < r.end; ++a)
                     lunar::fitLocal(result.aps[textured[a]], sequence, reference, pattern, side, included,
-                                    drift, result.alphas);
+                                    drift, result.alphas, result.lunarRotation);
             },
             end - firstAP);
         report(progress, 52 + int(38 * end / textured.size()), QStringLiteral("拟合局部视宁度位移"));

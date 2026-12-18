@@ -4,13 +4,27 @@
 #include <QIcon>
 #include <QTimer>
 #ifdef Q_OS_MACOS
+#include <QTranslator>
 #import <AppKit/AppKit.h>
+
+// Cocoa replaces the QAction text when it merges About into the application menu.
+class AppMenuTranslator final : public QTranslator {
+  public:
+    bool isEmpty() const override { return false; }
+    QString translate(const char *context, const char *source, const char *, int) const override {
+        if (qstrcmp(context, "MAC_APPLICATION_MENU") == 0 && qstrcmp(source, "About %1") == 0)
+            return QStringLiteral("关于 %1");
+        return {};
+    }
+};
 #endif
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
 #ifdef Q_OS_MACOS
     NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    AppMenuTranslator menuTranslator;
+    app.installTranslator(&menuTranslator);
 #endif
     app.setApplicationName("AstroDrizzle Studio");
 #ifdef ASTRODRIZZLE_VERSION

@@ -2,6 +2,7 @@
 #include "image_io.hpp"
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QFileInfo>
 #include <QHash>
 #include <QRegularExpression>
@@ -57,21 +58,30 @@ void FrameSink::checkSpace(qint64 frameBytes) {
 }
 
 void FrameSink::spill(Frame &frame) {
+    stop.check();
     const cv::Mat &mat = frame.raw;
     const qint64 rowBytes = checkedSize(mat.cols, mat.elemSize());
     const qint64 frameBytes = checkedSize(mat.rows, rowBytes);
     checkSpace(frameBytes);
     layout.emplace_back(file->pos(), mat.type());
     if (mat.isContinuous()) {
-        writeAll(*file, reinterpret_cast<const char *>(mat.data), frameBytes);
+        constexpr qint64 chunk = 4LL << 20;
+        for (qint64 offset = 0; offset < frameBytes; offset += chunk) {
+            stop.check();
+            writeAll(*file, reinterpret_cast<const char *>(mat.data) + offset,
+                     std::min(chunk, frameBytes - offset));
+        }
     } else {
-        for (int y = 0; y < mat.rows; ++y)
+        for (int y = 0; y < mat.rows; ++y) {
+            stop.check();
             writeAll(*file, mat.ptr<char>(y), rowBytes);
+        }
     }
     frame.raw.release();
 }
 
 void FrameSink::append(Frame frame) {
+    stop.check();
     if (frame.raw.empty() || frame.raw.size() != sequence.sensor)
         fail(QStringLiteral("帧尺寸与序列不一致"));
     const qint64 bytes = checkedSize(frame.raw.total(), frame.raw.elemSize());
@@ -94,6 +104,7 @@ void FrameSink::append(Frame frame) {
 }
 
 void FrameSink::finish() {
+    stop.check();
     if (!file)
         return;
     if (!file->flush())
@@ -103,12 +114,13 @@ void FrameSink::finish() {
         fail(QStringLiteral("无法映射临时帧文件：") + file->errorString());
     sequence.storage = file;
     for (size_t i = 0; i < layout.size(); ++i) {
+        stop.check();
         auto [offset, type] = layout[i];
         sequence.frames[i].raw = mappedPlane(sequence.sensor, type, mapped + offset, file);
     }
 }
 
-static Sequence readSer(const QString &path, const Progress &observer) {
+static Sequence readSer(const QString &path, const Progress &observer, StopToken stop) {
     auto file = std::make_shared<QFile>(path);
     if (!file->open(QIODevice::ReadOnly))
         fail(file->errorString());
@@ -142,9 +154,10 @@ static Sequence readSer(const QString &path, const Progress &observer) {
         sequence.detectedPattern = patterns[color - 8];
     sequence.frames.reserve(count);
     const bool swap = bytes == 2 && (bool(endian) != (Q_BYTE_ORDER == Q_BIG_ENDIAN));
-    FrameSink sink(sequence, count);
+    FrameSink sink(sequence, count, stop);
     const quint64 firstTick = hasTimes ? qFromLittleEndian<quint64>(mapped + trailer) : 0;
     for (quint32 i = 0; i < count; ++i) {
+        stop.check();
         auto data = mapped + 178 + qint64(i) * perFrame;
         Frame frame;
         frame.name = videoFrameName(i);
@@ -191,13 +204,14 @@ static double fitsNumber(QByteArray text) {
     return value;
 }
 
-static std::optional<FitsFile> inspectFits(const QString &path) {
+static std::optional<FitsFile> inspectFits(const QString &path, StopToken stop) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
         fail(file.errorString());
     Header header;
     bool ended = false;
     while (!ended) {
+        stop.check();
         auto block = file.read(2880);
         if (block.size() != 2880)
             fail(QStringLiteral("FITS 文件头已截断"));
@@ -296,7 +310,8 @@ static void relativeTimes(std::vector<Frame> &frames) {
         frame.seconds -= zero;
 }
 
-static Frame readFitsFrame(const FitsFile &src) {
+static Frame readFitsFrame(const FitsFile &src, StopToken stop) {
+    stop.check();
     auto [w, h, bitpix, zero, scale] = src.layout;
     QFile file(src.path);
     if (!file.open(QIODevice::ReadOnly) || !file.seek(src.offset))
@@ -327,6 +342,8 @@ static Frame readFitsFrame(const FitsFile &src) {
     const qint64 bytes = checkedSize(w, bpp);
     QByteArray buf(bytes, Qt::Uninitialized);
     for (int i = 0; i < h; ++i) {
+        if (i % 64 == 0)
+            stop.check();
         if (file.read(buf.data(), bytes) != bytes)
             fail(QStringLiteral("读取帧失败：") + out.name);
         auto dest = out.raw.ptr(top ? i : h - 1 - i);
@@ -430,21 +447,23 @@ static FitsGroup largestGroup(const std::vector<FitsFile> &files) {
     return chosen;
 }
 
-static Sequence readFits(const QString &path, const Progress &observer) {
+static Sequence readFits(const QString &path, const Progress &observer, StopToken stop) {
     Sequence seq;
     QStringList paths;
     if (QFileInfo(path).isDir()) {
-        QDir dir(path);
-        paths = dir.entryList({"*.fit", "*.fits", "*.fts"}, QDir::Files, QDir::Name);
+        QDirIterator files(QDir(path).absolutePath(), {"*.fit", "*.fits", "*.fts"}, QDir::Files);
+        while (files.hasNext()) {
+            stop.check();
+            paths.push_back(files.next());
+        }
         std::sort(paths.begin(), paths.end());
-        for (auto &name : paths)
-            name = dir.absoluteFilePath(name);
     } else
         paths.push_back(path);
     std::vector<FitsFile> candidates;
     for (qsizetype i = 0; i < paths.size(); ++i) {
+        stop.check();
         try {
-            auto info = inspectFits(paths[i]);
+            auto info = inspectFits(paths[i], stop);
             if (info)
                 candidates.push_back(std::move(*info));
         } catch (const std::runtime_error &e) {
@@ -466,7 +485,7 @@ static Sequence readFits(const QString &path, const Progress &observer) {
         seq.detectedPattern = chosen.pattern.toStdString();
         seq.sensor = {std::get<0>(chosen.layout), std::get<1>(chosen.layout)};
         double maxADU = 0, firstPeak = 0;
-        FrameSink sink(seq, chosen.count);
+        FrameSink sink(seq, chosen.count, stop);
         int attempted = 0;
         for (auto &c : candidates) {
             if (!chosen.accepts(c))
@@ -474,7 +493,7 @@ static Sequence readFits(const QString &path, const Progress &observer) {
             report(observer, 10 + 90 * attempted++ / chosen.count, QStringLiteral("读取 FITS"));
             Frame frame;
             try {
-                frame = readFitsFrame(c);
+                frame = readFitsFrame(c, stop);
             } catch (const std::runtime_error &e) {
                 c.error = QString::fromUtf8(e.what());
                 seq.skippedFiles << QFileInfo(c.path).fileName() + ": " + c.error;
@@ -516,15 +535,17 @@ static Sequence readFits(const QString &path, const Progress &observer) {
 } // namespace astro::io
 
 namespace astro {
-Sequence load(const QString &path, const Progress &observer) {
+Sequence load(const QString &path, const Progress &observer, const std::atomic_bool *flag) {
+    io::StopToken stop{flag};
+    stop.check();
     const auto info = QFileInfo(path);
     const auto suffix = info.suffix().toLower();
     if (info.isDir() || suffix == "fits" || suffix == "fit" || suffix == "fts")
-        return io::readFits(path, observer);
+        return io::readFits(path, observer, stop);
     if (suffix == "ser")
-        return io::readSer(path, observer);
+        return io::readSer(path, observer, stop);
     if (suffix == "avi")
-        return io::readAvi(path, observer);
+        return io::readAvi(path, observer, stop);
     io::fail(QStringLiteral("不支持的输入源：") + path);
 }
 } // namespace astro

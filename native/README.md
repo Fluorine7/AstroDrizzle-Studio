@@ -4,8 +4,27 @@
 
 扫描和全画幅漂移配准使用双精度实数 FFT，直接处理每对图像的实际重叠尺寸。源码包含 [PocketFFT 固定版本](https://github.com/mreineck/pocketfft/tree/2b80f5e8f323e5c5f5aa8f4f579265d9c364728d)，编译时无需另外安装 FFT 库。
 
-## v1.3.26 使用说明
+## v1.4.1 使用说明
 
+- 月面和太阳表面模式下，有纹理的 AP 优先选用局部配准成功的帧。数量不足时才从其他有效帧中补足保留比例，手动剔除的帧始终跳过。保留 100% 时仍使用全部有效帧。
+- Bayer 局部锐度评分分别测量两组绿色像素，两个对角方向权重相同。升级后需要重新配准和重建才能使用新评分。
+
+- 月面和太阳表面模式默认选择「自动图像测算」。先测场旋，再按参考帧的位置与拍摄时间预测各 AP 的移动，利用多处地貌修正全局平移，最后拟合局部位移。原始 Bayer 采样只在 Drizzle 投影时旋转一次。
+- 有效帧不足 16 帧、时间跨度不足 2 秒或自动测算失败时，自动模式跳过场旋校正。已知速率可在第 2 步前手动输入。更改消旋模式或速率后，重新配准即可更新 AP 定位。使用赤道仪且无场旋时，可选择关闭。
+- 旧版导出的 FITS 不含每帧的地貌位置。处理旧数据时，请用原始素材重新配准并重建。
+
+- 载入 FITS、SER 或 AVI 时，可按 Esc 或点击右下角「取消」停止读取，保留之前的素材和处理结果。载入时也可以直接改「目标模式」，读取会继续，完成后采用手动选择。
+- 扫描中或扫描完成后切换目标，软件会自动按新模式重新扫描。自动判断参考选中的文件或目录名和首个有效帧的文件名，名称无明确提示时沿用当前模式。
+- 扫描中可直接改 Bayer 阵型。扫描后换阵型会保留已提取的帧和手动剔除记录，并更新锐度评分和预览。素材信息显示当前阵型，悬停可查看文件原有标记。
+- 月面模式下，GRBG 与 GBRG 互换或 RGGB 与 BGGR 互换会保留配准，可直接重新执行 Drizzle。绿色像素位置改变或月面彩色与单色互换时，从第 2 步重新配准。行星和空间站模式切换彩色与单色时会自动重新扫描。
+
+- 月面和太阳表面的 Bayer 素材默认开启「Drizzle 重建设置 → 抑制 Bayer 格纹」。高斯核投影会根据红、蓝样本的实际位置校正采样中心偏移。高斯核和方核都按输出倍率定位 Bayer 采样周期（1× 时为 2 像素，2× 时为 4 像素），分别减弱 R/G 和 B/G 中的周期性彩纹。
+- v1.3.30 还会检测绿色通道中横、纵两个方向同时交替的明暗棋盘纹。三个通道使用相同的亮度增益，保持颜色比例和覆盖权重。程序跳过缺少覆盖的邻域，在高反差边缘和强纹理处减弱处理。相近周期的真实斜向纹理仍可能受影响。
+- 关闭该选项可停用上述处理，沿用原配准结果再次重建。建议对照文件分别命名。月面 Bayer 输出的 FITS 头用 `DRZCENTR` 记录采样中心校正，用 `DRZGRID` 记录格纹抑制开关。命令行加 `--no-grid-suppression` 可关闭这些处理，以下与旧版 Python 对照的命令已加上该选项。
+- 「自动推荐保留比例」会在配准完成或改变倍率、输出画幅、消旋、核类型、RGB 色差校正、质量加权、有效帧后更新。立即重建会先完成待更新的推荐。手动调整比例后，本次配准会保留手动值，点击「推荐比例」可重新采用推荐。再次推荐得到相同的重建参数时，原结果仍可导出。
+- 月面推荐显示抽样 AP 入选帧数的中位数，最终核参数单独显示。运行日志记录推荐时的倍率、场旋和核参数，以及实际重建的保留比例和参与帧总数。
+
+- 窗口标题栏显示版本和版权署名。macOS 点选「AstroDrizzle Studio → 关于 AstroDrizzle Studio」，Windows 点选「帮助 → 关于 AstroDrizzle Studio」或按 F1，可查看并复制版本号和署名。
 - 导出窗口会显示最终保存路径，并标明“新文件”或“将覆盖”。选择已有文件后，核对完整路径并点击“覆盖”才会替换它。导出成功后可在运行日志中查看完整路径。
 - 重启后沿用上次成功导出的目录。首次导出或原目录已失效时，FITS 序列默认保存在素材文件夹的上一级，视频默认保存在视频所在目录。可以另选位置。
 - 新导出的 FITS 在文件头记录软件版本 `SWVER`、目标模式 `DRZMODE`、消旋模式 `ROTMODE`、速率 `ROTRATE`（度/分钟）、中点角度偏移 `ROTOFF`（度）和月面实际 AP 边长 `APSIZE`（像素）。自动模式下速率为零时，`ROTMODE` 仍为 `AUTO`。
@@ -17,7 +36,6 @@
 - 界面和命令行的自动画幅均将裁切尺寸乘倍率，取整后向下取偶数，每边至少 64 像素。保留比例遇到正好半帧时取最近偶数，至少保留一张有效帧。“全局质量 Top N%”按整帧排序，月面每个 AP 会独立选帧，实际参与过重建的不同帧总数可能更大。
 - 播放栏可在“帧号排序”和“质量排序”之间切换，帧列表跟随排序，当前帧不变。左图标出当前帧在有效帧中的质量排名，右图标出原始帧号。已剔除帧只在右图定位。播放顺序和筛选不改变叠加选帧。
 - “对齐后单帧”和对比视图的单帧使用全局平移及场旋校正，预览下方显示当前校正角。“单帧原始 / 验色”保留拍摄方向。校正角使用有效帧首尾时间的中点作基准，播放速度和排序不影响角度。月面局部 AP 校正在重建时应用。
-- v1.3.25 修复了月面 AP 与全局消旋重复校正导致的月缘拖影。原始采样窗口继续跟随地形，投影前从局部位移中扣除已跟踪的场旋分量。此前启用消旋的月面叠图需要从原始序列重新配准、重建。
 - “中性白平衡预览”在导入彩色素材后即可使用。播放时各帧共用同一组增益，对比视图两侧使用重建结果的增益。预览白平衡会应用到 PNG，线性 FITS 和 TIFF 保留原始通道数值。
 - 开启消旋时，Gaussian 投影会复用每个采样点的横纵权重，保持每个输出像素的累加顺序。
 - 自动消旋在更换配准或更改有效帧后重新测算。少于 16 帧、拍摄不足 2 秒或估算不可用时，自动速率为零，原因写入运行日志。手动和经纬仪公式速率各自保存，范围为 ±30°/min。
@@ -70,7 +88,7 @@ Python 基准为提交 `71488e8`，包含 v1.3.18 和满幅月面 AP 内存优�
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python native/tests/reference.py /path/to/moon.avi build/reference --pattern GRBG --ap 64
-build/native/astro-bench /path/to/moon.avi build/cpp --pattern GRBG --ap 64
+build/native/astro-bench /path/to/moon.avi build/cpp --pattern GRBG --ap 64 --no-grid-suppression
 .venv/bin/python native/tests/compare.py build/reference build/cpp
 ```
 
@@ -79,7 +97,7 @@ build/native/astro-bench /path/to/moon.avi build/cpp --pattern GRBG --ap 64
 ```sh
 .venv/bin/python native/tests/full_frame_fixture.py build/full.ser
 .venv/bin/python native/tests/reference.py build/full.ser build/reference-full --ap 256
-build/native/astro-bench build/full.ser build/cpp-full --ap 256
+build/native/astro-bench build/full.ser build/cpp-full --ap 256 --no-grid-suppression
 .venv/bin/python native/tests/compare.py build/reference-full build/cpp-full
 ```
 
