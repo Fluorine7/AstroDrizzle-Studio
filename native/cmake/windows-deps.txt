@@ -1,2 +1,0 @@
-opencv4[core,intrinsics,thread]
-ffmpeg[core,avcodec,avformat,swscale]

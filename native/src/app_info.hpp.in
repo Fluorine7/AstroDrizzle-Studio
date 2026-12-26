@@ -1,3 +1,0 @@
-#pragma once
-
-inline constexpr char appCopyright[] = "@ASTRODRIZZLE_COPYRIGHT@";
