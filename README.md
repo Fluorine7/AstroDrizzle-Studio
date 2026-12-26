@@ -21,6 +21,6 @@ Windows 版可以在「数据导入 → 缓存路径」选择其他磁盘上的�
 
 主分支使用根目录的 [CMake 工程](CMakeLists.txt) 构建 [C++ 应用](native/src)。原生回归测试位于 [native/tests](native/tests)。
 
-保留 [Python v1.3.18 说明](README-python.md)和源码供数值对照。`launch.sh`、`build_windows.bat` 和 `Build Windows x64 Standalone` 属于旧版。原生版的部分打包和测试工具仍使用 Python。
+[Python v1.3.18](https://github.com/Fluorine7/AstroDrizzle-Studio/tree/archive/python) 已归档至 `archive/python` 分支，包含旧版源码、启动脚本、打包流程、测试和数值对照工具。主分支仅在 macOS 打包和生成测试素材时使用 Python。
 
 [MIT License](LICENSE)

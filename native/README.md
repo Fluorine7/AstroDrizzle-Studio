@@ -89,23 +89,29 @@ cmake --install build/native-win --config Release --prefix "$pwd/dist/native-win
 
 ## 对照月面实拍或合成素材
 
-Python 基准为提交 `71488e8`，包含 v1.3.18 和满幅月面 AP 内存优化。两版均读取原始录像，按原画幅提取、配准和重建。以下示例使用 2×、Gaussian σ 0.50、两版指定相同的 AP 边长、每个 AP 保留 60%、逐帧光度归一化和 CFA 色差校正。缺少阵列标记的单通道彩色 AVI 需要在两条命令中指定相同的 `--pattern`。
+仅在需要与 [Python v1.3.18 归档版](https://github.com/Fluorine7/AstroDrizzle-Studio/tree/archive/python) 对照时执行本节。完成上面的 macOS 构建后，在仓库根目录单独下载归档并准备虚拟环境。
 
 ```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python native/tests/reference.py /path/to/moon.avi build/reference --pattern GRBG --ap 64
+git clone --depth 1 --branch archive/python https://github.com/Fluorine7/AstroDrizzle-Studio.git build/python-reference
+python3 -m venv build/python-reference/.venv
+build/python-reference/.venv/bin/python -m pip install -r build/python-reference/requirements.txt
+```
+
+两版均读取原始录像，按原画幅提取、配准和重建。以下示例使用 2×、Gaussian σ 0.50、两版指定相同的 AP 边长、每个 AP 保留 60%、逐帧光度归一化和 CFA 色差校正。缺少阵列标记的单通道彩色 AVI 需要在两条命令中指定相同的 `--pattern`。
+
+```sh
+build/python-reference/.venv/bin/python build/python-reference/tools/benchmark/reference.py /path/to/moon.avi build/reference --pattern GRBG --ap 64
 build/native/astro-bench /path/to/moon.avi build/cpp --pattern GRBG --ap 64 --no-grid-suppression
-.venv/bin/python native/tests/compare.py build/reference build/cpp
+build/python-reference/.venv/bin/python build/python-reference/tools/benchmark/compare.py build/reference build/cpp
 ```
 
 可生成固定随机种子的 12 帧、3552×3552、RGGB、RAW16 SER，模拟满幅传感器的内存与计算负载。以下命令生成新的测试文件，输出目录和录像约占 2.6 GiB 磁盘空间。
 
 ```sh
-.venv/bin/python native/tests/full_frame_fixture.py build/full.ser
-.venv/bin/python native/tests/reference.py build/full.ser build/reference-full --ap 256
+build/python-reference/.venv/bin/python native/tests/full_frame_fixture.py build/full.ser
+build/python-reference/.venv/bin/python build/python-reference/tools/benchmark/reference.py build/full.ser build/reference-full --ap 256
 build/native/astro-bench build/full.ser build/cpp-full --ap 256 --no-grid-suppression
-.venv/bin/python native/tests/compare.py build/reference-full build/cpp-full
+build/python-reference/.venv/bin/python build/python-reference/tools/benchmark/compare.py build/reference-full build/cpp-full
 ```
 
 程序将读入、提取、配准、选帧、投影、权重统计及 PSF 测量计入总耗时，记录比较文件前读取进程峰值 RSS。图像显示、用户导出和测试文件写盘在计时区间之外。每个进程的 `timings.json` 记录分段耗时和内存。重复测时时可用 `--timing-only`。比较程序逐块读取线性浮点像素及权重，同时核对 AP 中心、位移、光度、RGB 校正、逐 AP 入选集合、覆盖掩模与 PSF。
@@ -116,7 +122,7 @@ build/native/astro-bench build/full.ser build/cpp-full --ap 256 --no-grid-suppre
 
 ### macOS 本机对照结果
 
-在同一台 Apple Silicon Mac 上交替运行 Python 基准和 C++ Release 版，各起三个独立进程。表中给出中位数，箭头从 Python 指向 C++。
+以下历史测试使用 Python 提交 `71488e8`，早于归档分支的最终版本。在同一台 Apple Silicon Mac 上交替运行 Python 基准和 C++ Release 版，各起三个独立进程。表中给出中位数，箭头从 Python 指向 C++。
 
 | 月面输入 | AP 数 | 配准耗时 | 总处理耗时 | 总体加速 | 进程峰值 RSS |
 |---|---:|---:|---:|---:|---:|
