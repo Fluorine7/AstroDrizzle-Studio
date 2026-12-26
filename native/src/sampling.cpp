@@ -40,6 +40,51 @@ void trackedRotation(std::vector<Point> &motion, const AP &ap, const Alignment &
         add(alignment.aps.at(index), weight);
 }
 
+// A rejected fit is never allowed to seed another AP. Only use a pair
+// of nearby direct fits which agree to within one input pixel. When rotation
+// was enabled after registration, compare residuals in the same frame.
+void fillMissing(std::vector<Candidate> &candidates, const AP &ap, const Alignment &alignment, Point cropCenter,
+                 const std::vector<Point> &relative) {
+    if (ap.support.size() < 2)
+        return;
+    std::vector<std::vector<Point>> rotation(ap.support.size());
+    if (!relative.empty())
+        for (size_t j = 0; j < ap.support.size(); ++j)
+            trackedRotation(rotation[j], alignment.aps.at(ap.support[j]), alignment, cropCenter, relative);
+    for (auto &item : candidates) {
+        auto &win = item.window;
+        const int k = win.frame;
+        if (std::binary_search(ap.fittedFrames.begin(), ap.fittedFrames.end(), k))
+            continue;
+        std::array<Point, 3> residual{};
+        int n = 0;
+        for (size_t j = 0; j < ap.support.size() && n < 3; ++j) {
+            const auto &src = alignment.aps.at(ap.support[j]);
+            if (std::binary_search(src.fittedFrames.begin(), src.fittedFrames.end(), k))
+                residual[n++] = src.shifts.at(k) - (relative.empty() ? Point{} : rotation[j][k]);
+        }
+        double best = 1.;
+        Point correction;
+        for (int i = 0; i < n; ++i)
+            for (int j = i + 1; j < n; ++j) {
+                const auto d = residual[i] - residual[j];
+                if (d.dot(d) < best) {
+                    best = d.dot(d);
+                    correction = (residual[i] + residual[j]) * .5;
+                    win.borrowed = true;
+                }
+            }
+        if (win.borrowed) {
+            win.center += correction;
+            Point observed = win.center;
+            if (!alignment.lunarRotation.empty())
+                observed += lunar::displacement(alignment.lunarRotation[k], ap.center - cropCenter);
+            win.origin = {evenRound(observed.x - alignment.apSize * .5),
+                          evenRound(observed.y - alignment.apSize * .5)};
+        }
+    }
+}
+
 double mod2(double value) { return value - 2 * std::floor(value / 2); }
 
 int phaseCell(Point site, Point apOffset, Point center, Point translation, double scale, double cosine,
@@ -135,7 +180,7 @@ std::vector<int> choose(const std::vector<Candidate> &candidates, bool bayer,
 } // namespace
 
 Sampling selectLunar(const Sequence &seq, const Alignment &alignment, const Settings &settings,
-                     const Progress &progress) {
+                     const Progress &progress, const std::vector<int> *sample) {
     if (seq.frames.empty() || alignment.aps.empty() || alignment.apSize < 1)
         throw std::invalid_argument("需要月面 AP 配准结果");
     const int n = int(seq.frames.size());
@@ -178,19 +223,22 @@ Sampling selectLunar(const Sequence &seq, const Alignment &alignment, const Sett
             relative[k] = {std::cos(delta) - 1., std::sin(delta)};
         }
     }
-    result.patches.reserve(alignment.aps.size());
+    const size_t count = sample ? sample->size() : alignment.aps.size();
+    result.patches.reserve(count);
     std::vector<unsigned char> fitted;
     auto lastReport = std::chrono::steady_clock::now();
-    for (const auto &ap : alignment.aps) {
+    for (size_t i = 0; i < count; ++i) {
+        const size_t index = sample ? size_t(sample->at(i)) : i;
+        const auto &ap = alignment.aps.at(index);
         if (progress && std::chrono::steady_clock::now() - lastReport > std::chrono::milliseconds(200)) {
-            report(progress, int(100 * result.patches.size() / alignment.aps.size()),
-                   QStringLiteral("月面 AP 选帧"));
+            report(progress, int(100 * result.patches.size() / count), QStringLiteral("月面 AP 选帧"));
             lastReport = std::chrono::steady_clock::now();
         }
-        Patch patch{ap.center - cropCenter, {}};
+        Patch patch{ap.center - cropCenter, {}, index};
         if (!relative.empty())
             trackedRotation(motion, ap, alignment, cropCenter, relative);
         std::vector<Candidate> candidates;
+        candidates.reserve(n);
         for (int k = 0; k < n; ++k) {
             if (!seq.frames[k].included || !ap.valid.at(k))
                 continue;
@@ -202,21 +250,30 @@ Sampling selectLunar(const Sequence &seq, const Alignment &alignment, const Sett
             if (!alignment.lunarRotation.empty())
                 observed += lunar::displacement(alignment.lunarRotation.at(k), patch.offset);
             cv::Point origin(evenRound(observed.x - result.side / 2), evenRound(observed.y - result.side / 2));
-            if (origin.x >= size.width || origin.y >= size.height || origin.x + result.side <= 0 ||
-                origin.y + result.side <= 0)
-                continue;
             const Point center = motion.empty() ? measured : measured - motion[k];
             const double score = ap.scores.at(k);
-            Candidate item{{k, center, origin, 1},
-                           std::isfinite(score) ? score : -std::numeric_limits<double>::infinity(),
-                           {}};
-            if (bayer && fraction < 1.)
-                for (int i = 0; i < 2; ++i) {
-                    int c = 2 * i;
-                    item.cells[i] = phaseCell(cfa[3 * i], patch.offset, center, result.colorOffset[c][k],
-                                              result.colorScale[c], cosine[k], sine[k], bins);
+            candidates.push_back({{k, center, origin, 1},
+                                  std::isfinite(score) ? score : -std::numeric_limits<double>::infinity(),
+                                  {}});
+        }
+        // Borrowed fits can change both the even crop and the subpixel phase.
+        // Test visibility and rank coverage using the coordinates we actually splat.
+        fillMissing(candidates, ap, alignment, cropCenter, relative);
+        candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const Candidate &item) {
+            const auto origin = item.window.origin;
+            return origin.x >= size.width || origin.y >= size.height || origin.x + result.side <= 0 ||
+                   origin.y + result.side <= 0;
+        }), candidates.end());
+        if (bayer && fraction < 1.) {
+            for (auto &item : candidates) {
+                const int k = item.window.frame;
+                for (int j = 0; j < 2; ++j) {
+                    int c = 2 * j;
+                    item.cells[j] = phaseCell(cfa[3 * j], patch.offset, item.window.center,
+                                              result.colorOffset[c][k], result.colorScale[c],
+                                              cosine[k], sine[k], bins);
                 }
-            candidates.push_back(item);
+            }
         }
         fitted.clear();
         if (fraction < 1. && ap.textured && !ap.fittedFrames.empty() && ap.fittedFrames.size() < seq.frames.size()) {

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+class FrameCachePicker;
 class QCheckBox;
 class QCloseEvent;
 class QComboBox;
@@ -22,7 +23,8 @@ class QTimer;
 
 class AstroWindow final : public QMainWindow {
   public:
-    explicit AstroWindow();
+    AstroWindow();
+    AstroWindow(bool enableCachePicker, qint64 frameMemoryLimit);
     ~AstroWindow() override;
     void openSource(const QString &);
 
@@ -38,8 +40,9 @@ class AstroWindow final : public QMainWindow {
     using Job = std::function<Completion(const astro::Progress &)>;
     void buildControls(QWidget *);
     void buildViewer(QWidget *);
-    enum class JobKind { Other, Load, Scan };
-    void startJob(const QString &, Job, JobKind kind = JobKind::Other);
+    enum class JobKind { Other, Load, Scan, Grid };
+    void startJob(const QString &, Job, JobKind kind = JobKind::Other, const QString &source = {});
+    void closeSource();
     void showError(const QString &);
     void updateState();
     void modeChanged();
@@ -55,6 +58,9 @@ class AstroWindow final : public QMainWindow {
     enum class Advice { Pending, Keep, Kernel, Rotation, Rebuild };
     void requestAdvice(Advice action);
     void runDrizzle();
+    void updateGrid();
+    void showResult(const std::shared_ptr<astro::Image> &, const astro::Settings &,
+                    const std::optional<std::array<double, 3>> &, bool resetView);
     void scheduleAdvice(bool inputsChanged = false);
     void exportImage();
     astro::Settings settings() const;
@@ -71,17 +77,20 @@ class AstroWindow final : public QMainWindow {
     void toggleFrame(int);
     void restoreAll();
     QWidget *controls{}, *apRow{}, *angleBox{}, *formulaBox{}, *playBar{};
+    const qint64 frameMemoryLimit;
+    FrameCachePicker *cachePicker{};
+    QPushButton *closeSourceButton{};
     std::vector<QWidget *> idleOnly;
     QComboBox *mode{}, *sensor{}, *pattern{}, *crop{}, *ap{}, *derot{}, *scale{}, *output{}, *kernel{},
-        *view{}, *stretch{}, *fps{}, *filter{}, *playbackOrder{};
+        *view{}, *stretch{}, *fps{}, *filter{}, *playbackOrder{}, *gridSuppression{};
     QSpinBox *cropCustom{}, *outCustom{};
     QDoubleSpinBox *rate{}, *epoch{}, *latitude{}, *altitude{}, *azimuth{}, *param{};
     QCheckBox *apOverlay{}, *normalize{}, *weighted{}, *rgb{}, *detail{}, *chroma{}, *whiteBalance{},
-        *gridSuppression{}, *autoKeep{}, *autoKernel{};
+        *autoKeep{}, *autoKernel{};
     QPushButton *extractButton{}, *alignButton{}, *drizzleButton{}, *exportButton{}, *restoreButton{},
         *keepButton{}, *kernelButton{}, *rotationButton{}, *play{}, *prev{}, *next{}, *toggle{}, *cancel{};
     QLabel *sourceLabel{}, *keepLabel{}, *status{}, *psf{}, *playLabel{}, *zoomLabel{}, *keepHint{},
-        *kernelHint{}, *paramLabel{}, *angleLabel{};
+        *kernelHint{}, *paramLabel{}, *angleLabel{}, *gridLabel{};
     QSlider *keep{}, *scrub{};
     QProgressBar *progress{};
     QTableView *table{};
@@ -108,5 +117,5 @@ class AstroWindow final : public QMainWindow {
     QThread *worker{};
     JobKind activeJob = JobKind::Other;
     std::optional<int> loadTarget;
-    bool closing = false, applying = false;
+    bool closing = false, applying = false, restartScan = false;
 };

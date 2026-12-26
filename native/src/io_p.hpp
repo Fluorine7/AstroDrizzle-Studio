@@ -33,11 +33,12 @@ inline void writeAll(QIODevice &file, const char *data, qint64 length) {
 }
 // Decoded videos and scaled/endian-converted FITS can exceed RAM. Buffer small
 // runs in typed Mats, then spill to a private mapping with the same layout.
+void requireCacheSpace(const QString &path, qint64 required, qint64 available);
 class FrameSink {
   public:
     explicit FrameSink(Sequence &sequence, qint64 estimatedFrames = 0, StopToken stop = {},
-                       qint64 memoryLimit = 1200000000)
-        : sequence(sequence), stop(stop), estimatedFrames(estimatedFrames), memoryLimit(memoryLimit) {}
+                       const FrameCacheOptions &cache = {})
+        : sequence(sequence), stop(stop), estimatedFrames(estimatedFrames), cache(cache) {}
     void append(Frame frame);
     void finish();
 
@@ -46,11 +47,12 @@ class FrameSink {
     void spill(Frame &frame);
     Sequence &sequence;
     StopToken stop;
-    qint64 estimatedFrames, memoryLimit;
+    qint64 estimatedFrames;
+    FrameCacheOptions cache;
     qint64 stored = 0;
     qint64 expectedBytes = 0, bytesUntilCheck = 0;
     std::shared_ptr<QTemporaryFile> file;
     std::vector<std::pair<qint64, int>> layout;
 };
-Sequence readAvi(const QString &, const Progress &, StopToken);
+Sequence readAvi(const QString &, const Progress &, StopToken, const FrameCacheOptions &);
 } // namespace astro::io

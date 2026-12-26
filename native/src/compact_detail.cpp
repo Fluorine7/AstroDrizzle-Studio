@@ -40,6 +40,9 @@ void smoothChroma(Image &image, double scale) {
     }
     cv::Mat strength = clip((smooth[1] - threshold) / (.08 * peak));
     strength.setTo(0, valid == 0);
+    if (!cv::countNonZero(strength))
+        return;
+    image.chromaSmoothed = true;
     for (int c : {0, 2}) {
         auto dest = image.planes[c](roi);
         cv::Mat ratio = smooth[c] / cv::max(smooth[1], threshold);
@@ -78,7 +81,10 @@ bool blendDetail(Image &image, cv::Rect roi, const std::array<cv::Mat, 2> &nums,
     cv::Mat shared = cv::max(filter(ad.mul(sd), 1.5 * scale), 0);
     cv::Mat diff = ad - sd, disag = cv::max(filter(diff.mul(diff), 1.5 * scale), 0);
     cv::Mat trust = shared / cv::max(shared + .70 * disag, 1.e-12);
-    cv::Mat correction = trust.mul(ld - bd + trust.mul(ad - ld));
+    // Agreement is symmetric. Avoid injecting a feature unique to the
+    // highest-ranked exposure or a local reversal at the edge of a mask.
+    cv::Mat correction = trust.mul(ld - bd);
+    correction.setTo(0, ad.mul(sd) <= 0);
     cv::Mat delta = correction.mul(coverage).mul(clip((luminance / peak - .025) / .085)).mul(edge);
     for (int y = 0; y < delta.rows; y++)
         for (int x = 0; x < delta.cols; x++) {

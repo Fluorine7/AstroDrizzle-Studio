@@ -4,6 +4,12 @@
 #include <stdexcept>
 
 namespace astro {
+class FrameCacheError : public std::runtime_error {
+  public:
+    explicit FrameCacheError(const QString &message) : std::runtime_error(message.toStdString()) {}
+};
+constexpr qint64 frameCacheReserve = 512LL << 20;
+qint64 frameCacheAvailable(const QString &directory);
 class NoFitsFrames : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;

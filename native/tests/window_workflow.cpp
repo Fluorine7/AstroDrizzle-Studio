@@ -1,5 +1,6 @@
 #include "window.hpp"
 #include "export_dialog.hpp"
+#include "frame_cache_picker.hpp"
 #include <QtEndian>
 #include <QtWidgets>
 #include <cmath>
@@ -256,23 +257,76 @@ void checkPreviewToolbar(AstroWindow &window, const QLabel *psf) {
     QApplication::processEvents();
 }
 
-bool sendWheel(QWidget *widget, int delta) {
+bool sendWheel(QWidget *widget, int delta, Qt::ScrollPhase phase = Qt::NoScrollPhase) {
     const QPoint center = widget->rect().center();
-    QWheelEvent event(center, widget->mapToGlobal(center), {}, QPoint(0, delta), Qt::NoButton,
-                      Qt::NoModifier, Qt::NoScrollPhase, false);
+    const bool touch = phase != Qt::NoScrollPhase;
+    QWheelEvent event(center, widget->mapToGlobal(center), QPoint(0, touch ? delta : 0),
+                      QPoint(0, touch ? 0 : delta), Qt::NoButton, Qt::NoModifier, phase, false);
     QApplication::sendEvent(widget, &event);
     return event.isAccepted();
+}
+
+void checkFrameCachePicker(const QTemporaryDir &root) {
+    const auto system = QDir::tempPath();
+    const auto chosen = root.filePath(QStringLiteral("帧缓存 测试"));
+    require(QDir().mkpath(chosen), "Could not prepare a custom cache directory");
+    {
+        FrameCachePicker picker;
+        picker.resize(260, 34);
+        picker.show();
+        auto *display = picker.findChild<QLineEdit *>();
+        auto *browse = labeled<QPushButton>(picker, "选择…");
+        require(picker.directory().isEmpty() && display && display->isReadOnly() &&
+                    !labeled<QPushButton>(picker, "恢复默认")->isEnabled(),
+                "First run must use system temp");
+        QTimer::singleShot(0, &picker, [&] {
+            if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                dialog->setDirectory(root.path());
+                dialog->selectFile(chosen);
+                static_cast<QDialog *>(dialog)->accept();
+            }
+        });
+        browse->click();
+        require(QDir(picker.directory()) == QDir(chosen) && display->text() == QDir::toNativeSeparators(chosen),
+                "Cache selection not applied");
+        require(QDir(chosen).isEmpty(), "Cache write check left temporary files");
+        display->setFocus();
+        sendWheel(display, -120);
+        sendWheel(browse, 10, Qt::ScrollUpdate);
+        sendWheel(display, -10, Qt::ScrollMomentum);
+        QTimer::singleShot(0, &picker, [] {
+            if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget()))
+                dialog->reject();
+        });
+        browse->click();
+        require(QDir(picker.directory()) == QDir(chosen) && QDir::tempPath() == system,
+                "Scrolling or cancellation changed the cache path");
+    }
+    // Reopening after disconnecting a drive must still offer a way to reset.
+    require(QDir().rmdir(chosen), "Cache directory is still in use");
+    FrameCachePicker reopened;
+    require(reopened.directory() == chosen, "Cache preference was lost when reopening");
+    labeled<QPushButton>(reopened, "恢复默认")->click();
+    require(reopened.directory().isEmpty() && FrameCachePicker().directory().isEmpty(),
+            "Restoring the system cache was not persisted");
 }
 
 void checkWheelInput(AstroWindow &window) {
     auto check = [](const auto &controls, auto value) {
         for (auto *control : controls) {
             const auto initial = (control->*value)();
-            if (control->isVisible())
-                control->setFocus();
-            for (int delta : {-120, 120}) {
-                require(!sendWheel(control, delta), "Parameter control consumed a wheel event");
-                require((control->*value)() == initial, "Wheel changed a parameter or playback position");
+            for (bool focus : {false, true}) {
+                if (focus && control->isVisible())
+                    control->setFocus();
+                else
+                    control->clearFocus();
+                for (int delta : {-120, 120}) {
+                    sendWheel(control, delta);
+                    for (auto phase : {Qt::ScrollUpdate, Qt::ScrollMomentum})
+                        sendWheel(control, delta / 4, phase);
+                    require((control->*value)() == initial,
+                            "Scrolling changed a parameter or playback position");
+                }
             }
         }
     };
@@ -281,6 +335,64 @@ void checkWheelInput(AstroWindow &window) {
     check(window.findChildren<QSlider *>(), &QSlider::value);
     check(window.findChildren<QComboBox *>(), &QComboBox::currentIndex);
     check(window.findChildren<QCheckBox *>(), &QCheckBox::isChecked);
+    auto *area = window.findChild<QWidget *>("settingsColumn")->findChild<QScrollArea *>();
+    auto *bar = area->verticalScrollBar();
+    auto *box = choice(window, "手动输入速率");
+    const int old = bar->value(), setting = box->currentIndex();
+    bar->setValue(0);
+    require(bar->maximum() > 0, "Expected a scrollable sidebar");
+    sendWheel(box, -120);
+    require(bar->value() > 0 && box->currentIndex() == setting, "Wheel did not reach the parent sidebar");
+    bar->setValue(0);
+    sendWheel(box, -12, Qt::ScrollUpdate);
+    sendWheel(box, -8, Qt::ScrollMomentum);
+    require(bar->value() == std::min(20, bar->maximum()) && box->currentIndex() == setting,
+            "Trackpad or momentum scroll did not reach sidebar exactly once");
+    bar->setValue(old);
+}
+
+void checkDeliberateInput(AstroWindow &window) {
+    auto *crop = choice(window, "128 × 128 px");
+    const int saved = crop->currentIndex();
+    crop->setCurrentIndex(0);
+    QKeyEvent down(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+    QApplication::sendEvent(crop, &down);
+    require(crop->currentIndex() == 1, "Wheel guard blocked keyboard selection");
+    auto *items = crop->view();
+    const int height = items->maximumHeight();
+    items->setMaximumHeight(64);
+    crop->showPopup();
+    QApplication::processEvents();
+    auto *scroll = items->verticalScrollBar();
+    scroll->setValue(0);
+    sendWheel(items->viewport(), -120);
+    require(scroll->value() > 0 && crop->currentIndex() == 1, "Open choice should scroll without committing");
+    crop->hidePopup();
+    items->setMaximumHeight(height);
+    crop->setCurrentIndex(saved);
+
+    auto *slider = window.findChild<QSlider *>("keepSlider");
+    const int original = slider->value();
+    QStyleOptionSlider option;
+    option.initFrom(slider);
+    option.orientation = Qt::Horizontal;
+    option.minimum = slider->minimum();
+    option.maximum = slider->maximum();
+    option.sliderPosition = option.sliderValue = original;
+    const auto handle = slider->style()->subControlRect(QStyle::CC_Slider, &option, QStyle::SC_SliderHandle, slider);
+    auto mouse = [&](QEvent::Type type, QPoint pos) {
+        QMouseEvent event(type, pos, slider->mapToGlobal(pos),
+                          type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                          type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(slider, &event);
+    };
+    const QPoint end = handle.center() + QPoint(18, 0);
+    mouse(QEvent::MouseButtonPress, handle.center());
+    require(slider->isSliderDown(), "Slider handle cannot be grabbed");
+    mouse(QEvent::MouseMove, end);
+    mouse(QEvent::MouseButtonRelease, end);
+    require(slider->value() > original && !slider->isSliderDown(), "Drag failed to set the keep percentage");
+    slider->setValue(original);
 }
 
 void checkPlayback(AstroWindow &window) {
@@ -539,6 +651,8 @@ void checkComparisonCanvas() {
     QString zoom;
     canvas.info = [&](const QString &text) { zoom = text; };
     require(sendWheel(&canvas, 120) && zoom.startsWith("缩放 120%"), "Preview wheel zoom stopped working");
+    require(sendWheel(&canvas, -40, Qt::ScrollUpdate) && zoom.startsWith("缩放 100%"),
+            "Preview trackpad zoom stopped working");
 }
 
 void checkPreviewBalance(AstroWindow &window, const QTemporaryDir &dir) {
@@ -687,6 +801,81 @@ void checkRotatingPlayback(AstroWindow &window, const QTemporaryDir &dir) {
     require(std::abs(sweep() - raw) < .03, "Disabled derotation still applied a correction");
 }
 
+void checkCacheRecovery(const QTemporaryDir &dir) {
+    const QString key = "import/frameCacheDirectory";
+    const auto missing = dir.filePath("disconnected-drive");
+    QSettings().setValue(key, missing);
+    QTemporaryDir volume(dir.filePath("新盘-XXXXXX"));
+    require(volume.isValid(), "Cannot create second cache location");
+    const auto folder = dir.filePath("moon-cache");
+    require(QDir().mkpath(folder), "Cannot create FITS folder");
+    QFile fits(QDir(folder).filePath("Moon_001.fits"));
+    QByteArray header;
+    for (auto card : {"SIMPLE  = T", "BITPIX  = 8", "NAXIS   = 2", "NAXIS1  = 64", "NAXIS2  = 64", "END"})
+        header += QByteArray(card).leftJustified(80);
+    require(fits.open(QIODevice::WriteOnly) &&
+                fits.write(header.leftJustified(2880) + QByteArray(4096, 42)) == 6976, "Missing FITS data");
+    fits.close();
+    QFile unrelated(volume.filePath("astrodrizzle-do-not-remove.raw"));
+    require(unrelated.open(QIODevice::WriteOnly) && unrelated.write("safe", 4) == 4, "Missing sibling file");
+    unrelated.close();
+    AstroWindow window(true, 0); // Exercise Windows controls on all CI hosts with a tiny spill threshold.
+    window.show();
+    checkDeliberateInput(window);
+    auto *space = window.findChild<QLabel *>("cacheCapacity");
+    auto *close = labeled<QPushButton>(window, "关闭当前素材并释放缓存");
+    auto *scan = labeled<QPushButton>(window, "1. 扫描并提取帧");
+    auto *mode = choice(window, "月面 / 太阳表面 (多点地貌对齐 AP)");
+    require(space && space->text().contains("空间未知") && !close->isEnabled(), "Invalid initial cache state");
+    bool retry = false, picked = false;
+    QTimer driver;
+    QObject::connect(&driver, &QTimer::timeout, &driver, [&] {
+        auto *modal = QApplication::activeModalWidget();
+        if (auto *prompt = qobject_cast<QMessageBox *>(modal)) {
+            if (!retry && prompt->text().contains("disconnected-drive")) {
+                retry = true;
+                labeled<QPushButton>(*prompt, "更换目录并重试")->click();
+            } else {
+                prompt->reject();
+            }
+        } else if (auto *dialog = qobject_cast<QFileDialog *>(modal)) {
+            picked = true;
+            dialog->setDirectory(dir.path());
+            dialog->selectFile(volume.path());
+            static_cast<QDialog *>(dialog)->accept();
+        }
+    });
+    driver.start(10);
+    window.openSource(folder);
+    require(!close->isEnabled(), "Closing a source during import must be disabled");
+    mode->setCurrentIndex(1);
+    mode->setCurrentIndex(0); // Override automatic lunar detection during the failed load.
+    until([&] { return labeled<QPushButton>(window, "打开 FITS 文件夹")->isEnabled(); });
+    driver.stop();
+    require(retry && picked && scan->isEnabled() && close->isEnabled() && mode->currentIndex() == 0 &&
+                space->text().contains("当前素材缓存") && QDir(QSettings().value(key).toString()) == QDir(volume.path()),
+            "Retry did not preserve source, mode, or new cache directory");
+    auto files = [&] { return QDir(volume.path()).entryList(QDir::Files | QDir::Hidden); };
+    require(files().size() == 2, "Frame cache was not created on the chosen volume");
+    checkWheelInput(window);
+    scan->click();
+    until([&] { return close->isEnabled(); });
+    auto confirm = [&](QMessageBox::StandardButton answer) {
+        QTimer::singleShot(0, &window, [answer] {
+            if (auto *prompt = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                prompt->button(answer)->click();
+        });
+        close->click();
+    };
+    confirm(QMessageBox::Cancel);
+    require(scan->isEnabled() && files().size() == 2, "Cancelling close discarded active data");
+    confirm(QMessageBox::Yes);
+    until([&] { return files().size() == 1; });
+    require(!scan->isEnabled() && !close->isEnabled() && unrelated.size() == 4 && fits.size() == 6976,
+            "Close removed another file or left an active source");
+    labeled<QPushButton>(window, "恢复默认")->click();
+}
+
 void checkImportCancellation(const QTemporaryDir &dir) {
     // The folder name has no target information. Its first science file does.
     const auto folder = dir.filePath("lights");
@@ -709,6 +898,10 @@ void checkImportCancellation(const QTemporaryDir &dir) {
     auto *cancel = labeled<QPushButton>(window, "取消");
     auto *open = labeled<QPushButton>(window, "打开 FITS 文件夹");
     window.openSource(folder);
+#ifdef Q_OS_WIN
+    require(!window.findChild<QWidget *>("frameCachePicker")->isEnabled(),
+            "The location must be stable during import");
+#endif
     require(cancel->isEnabled() && mode->isEnabled() && !open->isEnabled() && !scan->isEnabled(),
             "Cannot cancel or correct the target during load");
     until([&] { return scan->isEnabled(); });
@@ -732,6 +925,13 @@ void checkImportCancellation(const QTemporaryDir &dir) {
     require(mode->isEnabled() && cancel->isEnabled(), "Target was locked during a scan");
     mode->setCurrentIndex(1);
     require(!cancel->isEnabled(), "Mode change failed to stop the old scan");
+    require(mode->isEnabled(), "Target locked during a pending rescan");
+    mode->setCurrentIndex(2);
+    mode->setCurrentIndex(0);
+    until([&] { return scan->isEnabled(); });
+    require(align->isEnabled(), "Returning to the original target lost the scan");
+    scan->click();
+    mode->setCurrentIndex(1);
     until([&] { return scan->isEnabled(); });
     require(mode->currentIndex() == 1 && align->isEnabled(), "Corrected mode required a second scan click");
     window.openSource(video);
@@ -867,10 +1067,12 @@ void checkLunarSettings(AstroWindow &window, const QTemporaryDir &dir) {
     window.openSource(path);
     until([&] { return scan->isEnabled(); });
     choice(window, "月面 / 太阳表面 (多点地貌对齐 AP)")->setCurrentIndex(1);
-    auto *grid = labeled<QCheckBox>(window, "抑制 Bayer 格纹");
-    require(grid->isVisible() && grid->isChecked(), "Lunar Bayer grid suppression not enabled");
+    auto *grid = choice(window, "自动检测 (推荐)");
+    require(grid->isVisible() && grid->currentIndex() == 0, "Expected auto grid detection");
     grid->setFocus();
-    require(!sendWheel(grid, -120) && grid->isChecked(), "Wheel changed Bayer grid suppression");
+    sendWheel(grid, -120);
+    require(grid->currentIndex() == 0, "Wheel changed grid suppression");
+    grid->setCurrentText("关闭抑制");
     scan->click();
     until([&] { return align->isEnabled(); });
 
@@ -938,12 +1140,26 @@ void checkLunarSettings(AstroWindow &window, const QTemporaryDir &dir) {
             "FITS parameters or selected count differ from the displayed settings");
     require(header.contains("ROTMODE = 'OFF") && value("APSIZE") > 0 && header.contains(ASTRODRIZZLE_VERSION),
             "Missing rotation, resolved AP size or build version");
-    require(header.contains("DRZGRID = 'ON'") && header.contains("DRZCENTR= 'ON'"),
-            "Missing Bayer grid suppression or sampling correction in FITS");
-    grid->click();
-    require(!save->isEnabled() && stack->isEnabled() && !timer->isActive(),
-            "Toggling grid suppression should invalidate only the result");
-    grid->click();
+    require(header.contains("DRZGRID = 'OFF'") && header.contains("DRZCENTR= 'ON'") &&
+                header.contains("DRZGMODE= 'OFF'"),
+            "Grid mode disabled the independent sampling correction");
+    grid->setCurrentText("始终抑制");
+    require(!save->isEnabled() && !grid->isEnabled(), "Grid refresh must not export stale pixels");
+    until([&] { return save->isEnabled(); });
+    require(stack->isEnabled() && !timer->isActive() &&
+                window.findChild<QPlainTextEdit *>()->toPlainText().contains("已复用原始投影"),
+            "Changing grid mode should reuse the projection");
+    const auto filtered = dir.filePath("moon-filtered.fit");
+    exportThroughDialog(window, filtered);
+    QFile updated(filtered);
+    require(updated.open(QIODevice::ReadOnly) && updated.read(2880).contains("DRZGMODE= 'ON'"),
+            "Reprocessed grid mode not recorded at export");
+    grid->setCurrentIndex(0);
+    labeled<QPushButton>(window, "取消")->click();
+    until([&] { return save->isEnabled(); });
+    require(grid->currentText() == "始终抑制", "Cancelled grid refresh desynchronized output and controls");
+    grid->setCurrentIndex(0);
+    until([&] { return save->isEnabled(); });
     auto *recommend = labeled<QPushButton>(window, "自动推荐");
     recommend->click();
     until([&] { return recommend->isEnabled(); });
@@ -967,6 +1183,52 @@ void checkLunarSettings(AstroWindow &window, const QTemporaryDir &dir) {
     require(view->currentText() == "单帧原始 / 验色" && !stack->isEnabled() && align->isEnabled(),
             "Changing AP size left a stale aligned preview or reconstruction enabled");
 }
+void checkCompactWorkflow(const QTemporaryDir &dir, bool transit) {
+    const auto tag = transit ? QString("iss") : QString("planet");
+    const auto source = dir.filePath(tag + ".ser");
+    QFile file(source);
+    require(file.open(QIODevice::WriteOnly), "Could not create compact SER");
+    QByteArray header(178, 0);
+    memcpy(header.data(), "LUCAM-RECORDER", 14);
+    for (auto [offset, value] : {std::pair{18, 8}, {26, 240}, {30, 96}, {34, 8}, {38, 9}})
+        qToLittleEndian<quint32>(value, header.data() + offset);
+    file.write(header);
+    for (int k = 0; k < 9; ++k) {
+        QByteArray frame(240 * 96, 4);
+        for (int y = 0; y < 96; ++y)
+            for (int x = 0; x < 240; ++x) {
+                const double u = x - (transit ? 32 + 22 * k : 120 + .25 * k), v = y - 48 - .2 * k;
+                frame[240 * y + x] = char(4 + 180 * std::exp(-.05 * u * u - .013 * v * v));
+            }
+        file.write(frame);
+    }
+    file.close();
+    AstroWindow window;
+    window.show();
+    auto *mode = choice(window, "月面 / 太阳表面 (多点地貌对齐 AP)");
+    auto *scan = labeled<QPushButton>(window, "1. 扫描并提取帧");
+    auto *align = labeled<QPushButton>(window, "2. 亚像素配准与质量评分");
+    auto *stack = labeled<QPushButton>(window, "3. 执行 Drizzle 重建");
+    auto *save = labeled<QPushButton>(window, "导出结果文件…");
+    mode->setCurrentIndex(transit ? 2 : 0);
+    window.openSource(source);
+    until([&] { return scan->isEnabled(); });
+    require(!choice(window, "自动检测 (推荐)")->isVisible(), "Lunar filter visible on a compact target");
+    scan->click();
+    until([&] { return align->isEnabled(); });
+    align->click();
+    until([&] { return stack->isEnabled(); });
+    stack->click();
+    until([&] { return save->isEnabled(); });
+    const auto path = dir.filePath(tag + ".fit");
+    exportThroughDialog(window, path);
+    QFile fits(path);
+    require(fits.open(QIODevice::ReadOnly), "Missing compact FITS");
+    auto cards = fits.read(2880);
+    require(cards.contains(transit ? "DRZMODE = 'TRANSIT'" : "DRZMODE = 'PLANET'") &&
+                !cards.contains("DRZGRID") && cards.contains("BAYERIN"),
+            "Wrong compact FITS metadata");
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -987,6 +1249,8 @@ int main(int argc, char **argv) {
         app.setOrganizationName("AstroDrizzleTests");
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
+        checkFrameCachePicker(dir);
+        checkCacheRecovery(dir);
         QString source = dir.filePath("moon.ser");
         if (argc == 2)
             source = QString::fromLocal8Bit(argv[1]);
@@ -996,6 +1260,11 @@ int main(int argc, char **argv) {
         window.resize(1512, 860);
         window.show();
         checkAbout(window);
+#ifdef Q_OS_WIN
+        require(window.findChild<QWidget *>("frameCachePicker"), "Missing Windows cache directory control");
+#else
+        require(!window.findChild<QWidget *>("frameCachePicker"), "Unexpected cache control outside Windows");
+#endif
         if (argc != 2)
             checkExportFallback(window, dir);
         auto *psf = labeled<QLabel>(window, "BXT PSF 推荐 –");
@@ -1147,6 +1416,8 @@ int main(int argc, char **argv) {
             checkRepeatedAdvice(dir);
             checkImportCancellation(dir);
             checkPatternChange(dir);
+            checkCompactWorkflow(dir, false);
+            checkCompactWorkflow(dir, true);
         }
         checkExpandedSidebar(window, stack, save);
         std::puts("Qt workflow passed: source, cancel/retry, frame exclusion/restore, alignment, "

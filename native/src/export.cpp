@@ -69,6 +69,9 @@ void writeFits(QIODevice &file, const Image &image, const Settings *s, const Pro
         if (image.planes.size() == 3 && !s->pattern.empty()) {
             str("BAYERIN", QByteArray::fromStdString(s->pattern));
             if (s->mode == Mode::Lunar) {
+                str("DRZGMODE", gridModeName(s->gridMode));
+                str("DRZCOLOR", image.colorGrid ? "ON" : "OFF");
+                str("DRZCHECK", image.checkerGrid ? "ON" : "OFF");
                 str("DRZGRID", image.gridSuppressed ? "ON" : "OFF");
                 str("DRZCENTR", image.bayerRecentered ? "ON" : "OFF");
             }

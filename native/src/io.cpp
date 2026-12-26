@@ -16,6 +16,14 @@
 #include <optional>
 #include <tuple>
 
+qint64 astro::frameCacheAvailable(const QString &directory) {
+    const QDir dir(directory.isEmpty() ? QDir::tempPath() : directory);
+    if (!dir.isAbsolute() || !dir.exists())
+        return -1;
+    const QStorageInfo volume(dir.absolutePath());
+    return volume.isValid() && volume.isReady() ? volume.bytesAvailable() : -1;
+}
+
 namespace astro::io {
 
 // Retain the QFile even if a preview or worker holds just an ROI of the mapped
@@ -32,27 +40,33 @@ static cv::Mat mappedPlane(cv::Size size, int type, uchar *address, std::shared_
     return view;
 }
 
-void FrameSink::checkSpace(qint64 frameBytes) {
+void requireCacheSpace(const QString &path, qint64 required, qint64 available) {
     constexpr qint64 mib = 1LL << 20;
-    constexpr qint64 reserve = 512 * mib;
+    if (available < 0)
+        throw FrameCacheError(QStringLiteral("无法确认 %1 的可用空间，已停止写入帧缓存。请检查磁盘连接或更换目录。")
+                                  .arg(QDir::toNativeSeparators(path)));
+    if (available - frameCacheReserve < required) {
+        // The decoded size can approach INT64_MAX for an invalid video header.
+        const quint64 missing = quint64(required) + frameCacheReserve - available;
+        throw FrameCacheError(QStringLiteral("帧缓存目录 %1 空间不足。还需写入 %2 MiB，可用 %3 MiB，"
+                                             "预留 %4 MiB 后还差 %5 MiB。")
+                                  .arg(QDir::toNativeSeparators(path))
+                                  .arg(1 + (required - 1) / mib)
+                                  .arg(available / mib)
+                                  .arg(frameCacheReserve / mib)
+                                  .arg(1 + (missing - 1) / mib));
+    }
+}
+
+void FrameSink::checkSpace(qint64 frameBytes) {
     if (frameBytes > bytesUntilCheck) {
-        // Use the temp volume, not the input volume. The previous recording
-        // can still be mapped while the replacement is being decoded.
-        const QString path = QDir::tempPath();
-        const QStorageInfo volume(path);
-        const qint64 available = volume.bytesAvailable();
+        const QString path = QFileInfo(file->fileName()).absolutePath();
+        const qint64 available = frameCacheAvailable(path);
         const qint64 required = std::max(frameBytes, expectedBytes - file->pos());
-        bytesUntilCheck = 64 * mib;
-        if (volume.isValid() && volume.isReady() && available >= 0) {
-            if (available - reserve < required)
-                fail(QStringLiteral("临时目录 %1 空间不足。帧缓存至少还需 %2 MiB，可用 %3 MiB，"
-                                    "另需保留 %4 MiB。")
-                         .arg(QDir::toNativeSeparators(path))
-                         .arg(1 + (required - 1) / mib)
-                         .arg(available / mib)
-                         .arg(reserve / mib));
-            bytesUntilCheck = std::min(bytesUntilCheck, available - reserve);
-        }
+        requireCacheSpace(path, required, available);
+        if (file->pos() == 0 && cache.onSpill)
+            cache.onSpill(required, available);
+        bytesUntilCheck = std::min<qint64>(64LL << 20, available - frameCacheReserve);
     }
     bytesUntilCheck -= frameBytes;
 }
@@ -64,17 +78,20 @@ void FrameSink::spill(Frame &frame) {
     const qint64 frameBytes = checkedSize(mat.rows, rowBytes);
     checkSpace(frameBytes);
     layout.emplace_back(file->pos(), mat.type());
+    auto write = [&](const char *data, qint64 bytes) {
+        if (file->write(data, bytes) != bytes)
+            throw FrameCacheError(QStringLiteral("写入帧缓存失败：") + file->errorString());
+    };
     if (mat.isContinuous()) {
         constexpr qint64 chunk = 4LL << 20;
         for (qint64 offset = 0; offset < frameBytes; offset += chunk) {
             stop.check();
-            writeAll(*file, reinterpret_cast<const char *>(mat.data) + offset,
-                     std::min(chunk, frameBytes - offset));
+            write(reinterpret_cast<const char *>(mat.data) + offset, std::min(chunk, frameBytes - offset));
         }
     } else {
         for (int y = 0; y < mat.rows; ++y) {
             stop.check();
-            writeAll(*file, mat.ptr<char>(y), rowBytes);
+            write(mat.ptr<char>(y), rowBytes);
         }
     }
     frame.raw.release();
@@ -85,14 +102,18 @@ void FrameSink::append(Frame frame) {
     if (frame.raw.empty() || frame.raw.size() != sequence.sensor)
         fail(QStringLiteral("帧尺寸与序列不一致"));
     const qint64 bytes = checkedSize(frame.raw.total(), frame.raw.elemSize());
-    if (!file && (bytes > memoryLimit - stored || estimatedFrames > memoryLimit / bytes)) {
+    if (!file && (bytes > cache.memoryLimit - stored || estimatedFrames > cache.memoryLimit / bytes)) {
         // Estimate with decoded storage, including promoted FITS doubles.
         expectedBytes = stored + bytes;
         if (estimatedFrames > 0)
             expectedBytes = std::max(expectedBytes, checkedSize(estimatedFrames, bytes));
-        file = std::make_shared<QTemporaryFile>(QDir::temp().filePath("astrodrizzle-XXXXXX.raw"));
+        const QDir dir = cache.directory.isEmpty() ? QDir::temp() : QDir(cache.directory);
+        const auto path = QDir::toNativeSeparators(dir.path());
+        if (!dir.isAbsolute() || !dir.exists())
+            throw FrameCacheError(QStringLiteral("帧缓存目录不可用：%1。请检查磁盘连接或重新选择目录。").arg(path));
+        file = std::make_shared<QTemporaryFile>(dir.filePath("astrodrizzle-XXXXXX.raw"));
         if (!file->open())
-            fail(file->errorString());
+            throw FrameCacheError(QStringLiteral("无法在 %1 创建帧缓存。%2").arg(path, file->errorString()));
         for (auto &old : sequence.frames)
             spill(old);
     }
@@ -108,10 +129,11 @@ void FrameSink::finish() {
     if (!file)
         return;
     if (!file->flush())
-        fail(file->errorString());
+        throw FrameCacheError(QStringLiteral("写入帧缓存失败：") + file->errorString());
     auto mapped = file->map(0, file->size());
     if (!mapped)
-        fail(QStringLiteral("无法映射临时帧文件：") + file->errorString());
+        throw FrameCacheError(QStringLiteral("无法映射临时帧文件：") + file->errorString());
+    sequence.cacheBytes = file->size();
     sequence.storage = file;
     for (size_t i = 0; i < layout.size(); ++i) {
         stop.check();
@@ -120,7 +142,8 @@ void FrameSink::finish() {
     }
 }
 
-static Sequence readSer(const QString &path, const Progress &observer, StopToken stop) {
+static Sequence readSer(const QString &path, const Progress &observer, StopToken stop,
+                        const FrameCacheOptions &cache) {
     auto file = std::make_shared<QFile>(path);
     if (!file->open(QIODevice::ReadOnly))
         fail(file->errorString());
@@ -154,7 +177,7 @@ static Sequence readSer(const QString &path, const Progress &observer, StopToken
         sequence.detectedPattern = patterns[color - 8];
     sequence.frames.reserve(count);
     const bool swap = bytes == 2 && (bool(endian) != (Q_BYTE_ORDER == Q_BIG_ENDIAN));
-    FrameSink sink(sequence, count, stop);
+    FrameSink sink(sequence, count, stop, cache);
     const quint64 firstTick = hasTimes ? qFromLittleEndian<quint64>(mapped + trailer) : 0;
     for (quint32 i = 0; i < count; ++i) {
         stop.check();
@@ -447,7 +470,8 @@ static FitsGroup largestGroup(const std::vector<FitsFile> &files) {
     return chosen;
 }
 
-static Sequence readFits(const QString &path, const Progress &observer, StopToken stop) {
+static Sequence readFits(const QString &path, const Progress &observer, StopToken stop,
+                         const FrameCacheOptions &cache) {
     Sequence seq;
     QStringList paths;
     if (QFileInfo(path).isDir()) {
@@ -485,7 +509,7 @@ static Sequence readFits(const QString &path, const Progress &observer, StopToke
         seq.detectedPattern = chosen.pattern.toStdString();
         seq.sensor = {std::get<0>(chosen.layout), std::get<1>(chosen.layout)};
         double maxADU = 0, firstPeak = 0;
-        FrameSink sink(seq, chosen.count, stop);
+        FrameSink sink(seq, chosen.count, stop, cache);
         int attempted = 0;
         for (auto &c : candidates) {
             if (!chosen.accepts(c))
@@ -535,17 +559,18 @@ static Sequence readFits(const QString &path, const Progress &observer, StopToke
 } // namespace astro::io
 
 namespace astro {
-Sequence load(const QString &path, const Progress &observer, const std::atomic_bool *flag) {
+Sequence load(const QString &path, const Progress &observer, const std::atomic_bool *flag,
+              const FrameCacheOptions &cache) {
     io::StopToken stop{flag};
     stop.check();
     const auto info = QFileInfo(path);
     const auto suffix = info.suffix().toLower();
     if (info.isDir() || suffix == "fits" || suffix == "fit" || suffix == "fts")
-        return io::readFits(path, observer, stop);
+        return io::readFits(path, observer, stop, cache);
     if (suffix == "ser")
-        return io::readSer(path, observer, stop);
+        return io::readSer(path, observer, stop, cache);
     if (suffix == "avi")
-        return io::readAvi(path, observer, stop);
+        return io::readAvi(path, observer, stop, cache);
     io::fail(QStringLiteral("不支持的输入源：") + path);
 }
 } // namespace astro

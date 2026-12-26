@@ -147,13 +147,16 @@ void seedTransit(const Sequence &ds, std::string pattern, const std::vector<int>
 }
 void refineTransit(const Sequence &ds, std::string pattern, const std::vector<int> &inc, Alignment &align,
                    const Progress &obs) {
-    double initial = coherence(ds, inc, pattern, align.shifts, obs);
+    std::vector<cv::Mat> cached(ds.frames.size());
     cv::Mat reference = cv::Mat::zeros(ds.frames[0].raw.size(), CV_64F);
     auto make = [&](int k) {
         return features(ds.frames[k], align.shifts[k], pattern, ds.rawMax, 1.3, 9.0);
     };
-    for (int j : uniform(inc.size(), 16))
-        reference += make(inc[j]);
+    for (int j : uniform(inc.size(), 16)) {
+        const int k = inc[j];
+        cached[k] = make(k);
+        reference += cached[k];
+    }
     double norm = cv::norm(reference);
     if (norm < 1.e-12)
         return;
@@ -162,7 +165,7 @@ void refineTransit(const Sequence &ds, std::string pattern, const std::vector<in
     std::vector<double> xs, ys;
     for (int k : inc) {
         report(obs, 79, QStringLiteral("精修空间站共有结构"));
-        auto moving = make(k);
+        auto moving = cached[k].empty() ? make(k) : std::move(cached[k]);
         if (reference.dot(moving) < .65)
             continue;
         Point correction = fineShift(reference, moving, 48);
@@ -178,6 +181,7 @@ void refineTransit(const Sequence &ds, std::string pattern, const std::vector<in
     auto candidate = align.shifts;
     for (size_t i = 0; i < accepted.size(); i++)
         candidate[accepted[i]] += Point(xs[i], ys[i]) - med;
+    const double initial = coherence(ds, inc, pattern, align.shifts, obs);
     double score = coherence(ds, inc, pattern, candidate, obs);
     if ((1 - score * score) / std::max(1 - initial * initial, 1.e-9) <= .85 && score - initial >= .004)
         align.shifts = std::move(candidate);

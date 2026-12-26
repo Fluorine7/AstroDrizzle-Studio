@@ -48,6 +48,19 @@ void cancelAt(const QString &path, const QString &stage) {
     }
 }
 
+// Force the real loader to spill tiny fixtures, including paths with spaces and Unicode.
+astro::Sequence loadCached(const QString &source, const QDir &root) {
+    const QString folder = root.filePath(QStringLiteral("用户 帧缓存"));
+    expect(root.mkpath(folder), "Cannot create test cache");
+    auto seq = astro::load(source, {}, nullptr, {folder, 1});
+    expect(bool(seq.storage), "Missing frame mapping");
+    const auto file = std::static_pointer_cast<QFile>(seq.storage);
+    expect(QFileInfo(file->fileName()).absoluteDir() == QDir(folder) &&
+               QFileInfo(file->fileName()).fileName().startsWith("astrodrizzle-"),
+           "Decoder ignored the selected cache volume");
+    return seq;
+}
+
 void testPalettedAvi(const QDir &root, int width, bool topDown) {
     // Two 4-byte-stride pal8 DIB frames. The gray palette is intentionally inverted:
     // Bayer ADUs must retain the indices even when the displayed gray values differ.
@@ -69,7 +82,7 @@ void testPalettedAvi(const QDir &root, int width, bool topDown) {
     auto path = root.filePath(QStringLiteral("月亮.avi"));
     writeFile(path, chunk("RIFF", "AVI " + headers + frames));
     cancelAt(path, "解码 AVI");
-    auto seq = astro::load(path);
+    auto seq = loadCached(path, root);
     expect(seq.frames.size() == 2 && seq.frames[0].raw.type() == CV_8UC1, "PAL8 channel/depth");
     for (int k = 0; k < 2; k++) {
         for (int y = 0; y < 2; y++)
@@ -97,7 +110,9 @@ void testSer(const QDir &root) {
         writeFile(path, header + payload + little<quint64>(638151122333234123ULL) +
                             little<quint64>(638151122333324125ULL));
         cancelAt(path, "读取 SER");
-        auto seq = astro::load(path);
+        const bool swap = bool(flag) != (Q_BYTE_ORDER == Q_BIG_ENDIAN);
+        auto seq = swap ? loadCached(path, root)
+                        : astro::load(path, {}, nullptr, {root.filePath("missing-cache"), 1});
         expect(seq.frames.size() == 2 && seq.detectedPattern == "GRBG" && seq.rawMax == 65535,
                "SER metadata");
         expect(std::abs(seq.frames[1].seconds - 0.0090002) < 1e-12,
@@ -134,7 +149,7 @@ void testFits(const QDir &root) {
     writeFile(dir.filePath("truncated.fts"), "bad");
     cancelAt(dir.path(), "检查 FITS 序列");
     cancelAt(dir.path(), "读取 FITS");
-    auto sequence = astro::load(dir.path());
+    auto sequence = loadCached(dir.path(), root);
     expect(sequence.frames.size() == 3 && sequence.rawMax == 4095 && sequence.skippedFiles.size() == 1,
            "FITS sequence selection");
     for (int k = 0; k < 3; k++) {
@@ -349,6 +364,16 @@ void testOutputs(const QDir &dir) {
                 expect(levels[c] == std::nearbyint(255.f * value), "PNG preview value");
             }
         }
+    // Changing only preview gains affects PNG but must leave both linear formats intact.
+    display.gains = {1.25f, 1.f, .75f};
+    for (const auto &file : {fits, tiff, png})
+        astro::saveImage(file, image, settings, display);
+    expect(readFile(fits) == cube && readFile(tiff) == strip, "Preview gains leaked into linear output");
+    const auto corrected = QImage(png).pixelColor(6, 4);
+    const auto raw = preview.pixelColor(6, 4);
+    expect(corrected.red() > raw.red() && corrected.green() == raw.green() && corrected.blue() < raw.blue(),
+           "PNG did not follow the preview gains");
+    display.gains = {1.f, 1.f, 1.f};
     writeFile(fits, "previous completed image");
     try {
         astro::saveImage(fits, image, settings, display, [](int pct, const QString &) {
@@ -381,6 +406,17 @@ void testOutputs(const QDir &dir) {
 }
 
 void testSpill(const QDir &dir) {
+    constexpr qint64 mib = 1LL << 20;
+    astro::io::requireCacheSpace(dir.path(), 23880 * mib, 24392 * mib);
+    for (qint64 free : {-1LL, 20379LL * mib}) {
+        try {
+            astro::io::requireCacheSpace(dir.path(), 23880 * mib, free);
+            throw std::logic_error("Unknown or insufficient free space accepted");
+        } catch (const astro::FrameCacheError &e) {
+            const auto msg = QString::fromUtf8(e.what());
+            expect(msg.contains(free < 0 ? "无法确认" : "4013 MiB"), "Incorrect cache warning or deficit");
+        }
+    }
     astro::Sequence seq;
     seq.sensor = cv::Size(4, 4);
     auto append = [&](astro::io::FrameSink &sink, uchar value) {
@@ -388,15 +424,46 @@ void testSpill(const QDir &dir) {
         f.raw = cv::Mat(seq.sensor, CV_8U, cv::Scalar(value));
         sink.append(std::move(f));
     };
+    // A missing custom volume must not redirect data to the system drive.
+    try {
+        const auto missing = dir.filePath("missing-cache");
+        astro::io::FrameSink sink(seq, 2, {}, {missing, 16});
+        append(sink, 0);
+        throw std::logic_error("Missing cache directory silently fell back to system temp");
+    } catch (const astro::FrameCacheError &e) {
+        expect(QString::fromUtf8(e.what()).contains("missing-cache"), "Cache failure omitted the path");
+    }
+    // Scale the RAM budget down to 16-byte frames; both sides of the
+    // 47/48 boundary follow the same integer test as 4096 x 3072 x 2.
+    for (int estimate : {1, 47, 48}) {
+        seq.frames.clear();
+        astro::io::FrameSink sink(seq, estimate, {}, {{}, 47 * 16});
+        for (int i = 0; i < 47; ++i)
+            append(sink, uchar(i));
+        expect(seq.frames.front().raw.empty() == (estimate == 48), "Wrong predicted spill boundary");
+        if (estimate != 48)
+            append(sink, 47);
+        sink.finish();
+        expect(seq.storage && seq.frames.front().raw.at<uchar>(0, 0) == 0 &&
+                   seq.frames.back().raw.at<uchar>(2, 2) == seq.frames.size() - 1,
+               "Late spill or short recording lost a cached frame");
+        seq = {};
+        seq.sensor = {4, 4};
+    }
     cv::Mat detached;
     QString cache;
     {
-        astro::io::FrameSink sink(seq, 2, {}, 20);
+        int estimates = 0;
+        astro::io::FrameSink sink(seq, 2, {}, {dir.path(), 20, [&](qint64 required, qint64 free) {
+            ++estimates;
+            expect(required == 32 && free >= astro::frameCacheReserve + 32, "Incorrect cache estimate");
+        }});
         append(sink, 11);
         append(sink, 13);
         sink.finish();
-        expect(bool(seq.storage), "Expected disk-backed frames");
+        expect(seq.storage && seq.cacheBytes == 32 && estimates == 1, "Expected disk-backed frames");
         cache = std::static_pointer_cast<QTemporaryFile>(seq.storage)->fileName();
+        expect(QFileInfo(cache).absoluteDir() == dir, "Unexpected spool location");
         detached = seq.frames[1].raw(cv::Rect(1, 1, 2, 2));
     }
     seq = {};
@@ -413,16 +480,18 @@ void testSpill(const QDir &dir) {
     try {
         astro::Sequence large;
         large.sensor = seq.sensor;
-        astro::io::FrameSink sink(large, std::numeric_limits<qint64>::max() / 16, {}, 20);
+        astro::io::FrameSink sink(large, std::numeric_limits<qint64>::max() / 16, {}, {dir.path(), 20});
         append(sink, 19);
         throw std::logic_error("unavailable cache space was not detected");
     } catch (const std::runtime_error &e) {
-        expect(QString::fromUtf8(e.what()).contains("MiB"), "cache size not reported");
+        const auto error = QString::fromUtf8(e.what());
+        expect(error.contains("MiB") && error.contains(QDir::toNativeSeparators(dir.absolutePath())),
+               "Missing space requirement or wrong cache directory");
     }
     expect(cacheNames() == before, "preflight failure left a cache file");
     try {
         std::atomic_bool stop{false};
-        astro::io::FrameSink sink(seq, 100, {&stop}, 20);
+        astro::io::FrameSink sink(seq, 100, {&stop}, {dir.path(), 20});
         append(sink, 21);
         expect(seq.frames[0].raw.empty(), "Large sequence was first buffered in RAM");
         stop = true;
@@ -455,7 +524,7 @@ int main(int argc, char **argv) {
         testFitsGroups(dir);
         testFitsProvenance(dir);
         testOutputs(dir);
-        testSpill(QDir(QDir::tempPath()));
+        testSpill(QDir(dir.filePath(QStringLiteral("用户 帧缓存"))));
         std::cout << "AVI, SER, FITS, linear export, cancellation and mapped lifetime checks passed\n";
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';

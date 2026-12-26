@@ -204,22 +204,25 @@ Alignment alignCompact(const Sequence &full, const Settings &s, const Progress &
             gy.push_back(gradient(plane, false));
         }
         double maxMove = 0;
+        // Each exposure reads the same frozen model. Keep the convergence
+        // reduction and the cancellable observer on the calling thread.
+        std::vector<double> steps(included.size());
         for (size_t start = 0; start < included.size(); start += 500) {
             size_t end = std::min(included.size(), start + 500);
             for (int iter = 0; iter < 3; iter++) {
-                double maxStep = 0;
-                for (size_t j = start; j < end; j++) {
-                    int k = included[j];
-                    auto &f = observations[k];
-                    if (j % 25 == 0)
-                        report(observer, 10 + pass * 10, QStringLiteral("原始像素迭代配准"));
-                    auto step = fit(f, result.shifts[k] - f.origin, result.alphas[k], model, gx, gy, box,
-                                    ids, data.rawMax);
-                    result.shifts[k] += step.d;
-                    result.alphas[k] = std::clamp(result.alphas[k] + step.brightness, .25, 3.);
-                    maxStep = std::max({maxStep, std::abs(step.d.x), std::abs(step.d.y)});
-                }
-                if (maxStep < .001)
+                report(observer, 10 + pass * 10, QStringLiteral("原始像素迭代配准"));
+                cv::parallel_for_(cv::Range(int(start), int(end)), [&](const cv::Range &range) {
+                    for (int j = range.start; j < range.end; ++j) {
+                        int k = included[j];
+                        const auto &f = observations[k];
+                        auto step = fit(f, result.shifts[k] - f.origin, result.alphas[k], model, gx, gy, box,
+                                        ids, data.rawMax);
+                        result.shifts[k] += step.d;
+                        result.alphas[k] = std::clamp(result.alphas[k] + step.brightness, .25, 3.);
+                        steps[j] = std::max(std::abs(step.d.x), std::abs(step.d.y));
+                    }
+                });
+                if (*std::max_element(steps.begin() + start, steps.begin() + end) < .001)
                     break;
             }
         }
@@ -261,8 +264,8 @@ Alignment alignCompact(const Sequence &full, const Settings &s, const Progress &
         hp.push_back(plane - blur);
     }
     std::vector<double> sharp(observations.size()), errors(observations.size());
-    for (int k : included) {
-        auto &f = observations[k];
+    auto scoreFrame = [&](int k) {
+        const auto &f = observations[k];
         Point center = result.shifts[k] - f.origin;
         double alpha = std::max(.001, result.alphas[k]), sum = 0, hpPower = 1.e-12, se = 0, power = 1.e-12;
         for (int y = box.y; y < box.br().y; y++)
@@ -282,6 +285,14 @@ Alignment alignCompact(const Sequence &full, const Settings &s, const Progress &
             }
         sharp[k] = sum / hpPower;
         errors[k] = std::sqrt(se / power);
+    };
+    for (int start = 0; start < int(included.size()); start += 256) {
+        report(observer, 84, QStringLiteral("测量清晰度与配准残差"));
+        cv::parallel_for_(cv::Range(start, std::min(start + 256, int(included.size()))),
+                          [&](const cv::Range &range) {
+                              for (int j = range.start; j < range.end; ++j)
+                                  scoreFrame(included[j]);
+                          });
     }
     sharp = robustZ(sharp, included);
     errors = robustZ(errors, included);

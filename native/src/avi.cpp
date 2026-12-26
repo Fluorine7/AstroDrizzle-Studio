@@ -165,7 +165,8 @@ cv::Mat unpack(Decoder &d, const Pixels &info) {
 }
 } // namespace
 
-Sequence readAvi(const QString &path, const Progress &progress, StopToken stop) {
+Sequence readAvi(const QString &path, const Progress &progress, StopToken stop,
+                 const FrameCacheOptions &cache) {
     // A QFile-backed AVIOContext works for Unicode and long paths on Windows
     // and prevents the demuxer treating a local filename as a URL.
     Decoder decoder(path, stop);
@@ -216,7 +217,7 @@ Sequence readAvi(const QString &path, const Progress &progress, StopToken stop) 
     const double rate = av_q2d(av_guess_frame_rate(decoder.input, stream, nullptr));
     const double fps = std::isfinite(rate) && rate > 0 ? rate : 30.;
     Sequence seq;
-    FrameSink sink(seq, stream->nb_frames, stop);
+    FrameSink sink(seq, stream->nb_frames, stop, cache);
     Pixels info;
     int64_t firstPts = 0;
     auto append = [&](cv::Mat raw, int64_t pts) {

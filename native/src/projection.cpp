@@ -258,12 +258,29 @@ template <typename Visit> void visitGaussianBatch(SplatScratch &scratch, Visit v
             visit(pixels[--j]);
 }
 
+// Evaluate exp(-t) over the bounded Gaussian support. Tabulate at
+// 1/512 intervals; the fourth-order remainder is < 2.4e-16 for t <= 3.125.
+// Compute in double before adding to the original float accumulators.
+double gaussianTap(double delta, double invVariance) {
+    static const auto table = [] {
+        std::array<double, 1601> a{};
+        for (size_t i = 0; i < a.size(); ++i)
+            a[i] = std::exp(-double(i) / 512.);
+        return a;
+    }();
+    const double t = delta * delta * invVariance;
+    const int i = int(t * 512);
+    const double r = i * (1. / 512) - t;
+    return table[i] * (1. + r * (1. + r * (.5 + r * (1. / 6 + r * (1. / 24)))));
+}
+
 bool gaussianBatch(cv::Mat &num, cv::Mat &den, double width, int radius, SplatScratch &scratch,
                    Moments *moments) {
     auto &wx = scratch.horizontal;
     wx.resize(std::min(num.cols, 2 * radius + 1));
     const double extent = 2.5 * width;
     bool used = false;
+    const double invVariance = .5 / (width * width);
     visitGaussianBatch(scratch, [&](const Pixel &p) {
         int left = std::max(0, p.ix - radius), right = std::min(num.cols - 1, p.ix + radius);
         while (left <= right && p.x - left > extent)
@@ -273,12 +290,12 @@ bool gaussianBatch(cv::Mat &num, cv::Mat &den, double width, int radius, SplatSc
         if (left > right)
             return;
         for (int x = left; x <= right; ++x)
-            wx[x - left] = axisWeight(x - p.x, width, true);
+            wx[x - left] = gaussianTap(x - p.x, invVariance);
         const int last = std::min(num.rows - 1, p.iy + radius);
         for (int y = std::max(0, p.iy - radius); y <= last; ++y) {
-            const double wy = axisWeight(y - p.y, width, true);
-            if (wy <= 0)
+            if (std::abs(y - p.y) > extent)
                 continue;
+            const double wy = gaussianTap(y - p.y, invVariance);
             auto *n = num.ptr<float>(y);
             auto *d = den.ptr<float>(y);
             auto *mx = moments ? moments->x.ptr<float>(y) : nullptr;
@@ -359,7 +376,8 @@ bool splatImpl(cv::Mat &num, cv::Mat &den, const cv::Mat &values, const cv::Mat 
     if (kernel != "gaussian" && kernel != "square")
         throw std::invalid_argument("Unsupported Drizzle kernel");
     const double width = param * step;
-    if (!(param > 0 && step > 0) || !std::isfinite(width) || width > std::numeric_limits<int>::max() / 8.)
+    if (!(param > 0 && step > 0 && width >= 1.e-100) || !std::isfinite(width) ||
+        width > std::numeric_limits<int>::max() / 8.)
         throw std::invalid_argument("Invalid Drizzle footprint");
     if (values.cols != int(xs.size()) || values.rows != int(ys.size()) ||
         values.type() != (rotated ? CV_64F : CV_32F) ||
@@ -731,7 +749,7 @@ Image projectLunar(const Sequence &seq, const Alignment &alignment, const Sampli
             }
         }
     };
-    if (bayer && settings.suppressBayerGrid && settings.kernel == "gaussian") {
+    if (bayer && settings.recenterBayer && settings.kernel == "gaussian") {
         // Small crops often have only one independent AP per pass. Keep
         // plane parallelism when four extra float arrays fit within 32 MiB.
         if (out.planes.front().total() <= (2u << 20) && cv::getNumThreads() > 1) {

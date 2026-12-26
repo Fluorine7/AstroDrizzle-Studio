@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.23)
-project(AstroDrizzleStudio VERSION 1.4.1 LANGUAGES CXX)
+project(AstroDrizzleStudio VERSION 1.5.2 LANGUAGES CXX)
 set(ASTRODRIZZLE_COPYRIGHT "©️Fluorine Zhu（正七价的氟离子）")
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -44,7 +44,8 @@ if(WIN32)
     target_link_libraries(astro-bench PRIVATE psapi)
 endif()
 
-set(window_sources ${src}/export_dialog.cpp ${src}/export_dialog.hpp
+set(window_sources ${src}/frame_cache_picker.cpp ${src}/frame_cache_picker.hpp
+                   ${src}/export_dialog.cpp ${src}/export_dialog.hpp
                    ${src}/window.cpp ${src}/window.hpp ${src}/window_view.cpp ${src}/window_view.hpp)
 configure_file(${src}/app_info.hpp.in app_info.hpp @ONLY)
 set_source_files_properties(${src}/window.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")

@@ -4,6 +4,7 @@
 #include "splat.hpp"
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <limits>
 #include <stdexcept>
 
@@ -73,6 +74,25 @@ Sampling select(const Sequence &data, const Alignment &alignment, const Settings
         return {};
     return selectLunar(data, alignment, settings, progress);
 }
+namespace {
+void applyGrid(Image &result, const Settings &settings, const Progress &progress) {
+    const auto start = std::chrono::steady_clock::now();
+    suppressBayerGrid(result, settings.scale, settings.gridMode, progress);
+    result.gridSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+} // namespace
+
+Image reprocessGrid(const Image &previous, const Settings &settings, const Progress &progress) {
+    if (previous.unfiltered.size() != 3 || settings.mode != Mode::Lunar || settings.pattern.empty())
+        throw std::invalid_argument("缺少未滤波的 Bayer 投影");
+    Image result = previous;
+    result.planes = previous.unfiltered;
+    applyGrid(result, settings, progress);
+    report(progress, 99, QStringLiteral("重新测量 PSF"));
+    measurePsf(result, settings);
+    return result;
+}
+
 Image project(const Sequence &data, const Alignment &alignment, const Sampling &sampling,
               const Settings &settings, const Progress &progress) {
     if (!std::isfinite(settings.kernelWidth) || settings.kernelWidth <= 0)
@@ -80,9 +100,21 @@ Image project(const Sequence &data, const Alignment &alignment, const Sampling &
     Image result = settings.mode == Mode::Lunar
                        ? projectLunar(data, alignment, sampling, settings, progress)
                        : projectCompact(data, alignment, settings, progress);
-    if (settings.mode == Mode::Lunar && settings.suppressBayerGrid && !settings.pattern.empty() &&
-        data.frames.front().raw.channels() == 1)
-        suppressBayerGrid(result, settings.scale, progress);
+    if (settings.mode == Mode::Lunar && !settings.pattern.empty() &&
+        data.frames.front().raw.channels() == 1) {
+        if (result.planes.front().total() <= settings.gridCacheBytes / (3 * sizeof(float)))
+            result.unfiltered = result.planes;
+        try {
+            applyGrid(result, settings, progress);
+        } catch (const cv::Exception &e) {
+            if (result.unfiltered.empty() || e.code != cv::Error::StsNoMem)
+                throw;
+            // Optional cache allocation failed. Retry in-place from the pristine projection.
+            result.planes = std::move(result.unfiltered);
+            result.unfiltered.clear();
+            applyGrid(result, settings, progress);
+        }
+    }
     result.coverageStats = weightStats(result);
     measurePsf(result, settings);
     return result;

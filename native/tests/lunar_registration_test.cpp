@@ -312,6 +312,54 @@ void testParallelAlignment() {
           "Red/blue swap did not preserve lunar registration and exchange channel fits");
 }
 
+void testNeighborIndex() {
+    astro::Alignment a;
+    a.apSize = 48;
+    std::vector<int> textured;
+    for (int y = 0; y < 28; ++y)
+        for (int x = 0; x < 32; ++x) {
+            int i = int(a.aps.size());
+            auto &ap = a.aps.emplace_back();
+            ap.center = {double(x == 31 ? 735 : x * 24), double(y * 24)};
+            ap.shifts.resize(3);
+            if ((x + y) % 3 && (x < 12 || x > 18)) {
+                textured.push_back(i);
+                ap.textured = true;
+                ap.fittedFrames = {0, 1};
+            }
+        }
+    auto copy = a;
+    int polls = 0;
+    struct Cancelled {};
+    try {
+        astro::lunar::linkNeighbors(copy, textured, {0, 1, 2}, [&](int, const QString &) {
+            if (++polls == 2)
+                throw Cancelled{};
+        });
+        check(false, "Neighbor lookup ignored cancellation");
+    } catch (const Cancelled &) {}
+    astro::lunar::linkNeighbors(a, textured, {0, 1, 2}, {});
+    for (auto &ap : a.aps) {
+        std::vector<std::pair<double, int>> expected;
+        for (int i : textured) {
+            auto d = a.aps[i].center - ap.center;
+            expected.emplace_back(d.dot(d), i);
+        }
+        std::partial_sort(expected.begin(), expected.begin() + 4, expected.end());
+        if (ap.textured) {
+            std::vector<int> support;
+            for (int k = 1; k < 4; ++k)
+                if (expected[k].first <= 72 * 72)
+                    support.push_back(expected[k].second);
+            check(ap.support == support, "Incorrect indexed neighbors for a missing local fit");
+        } else {
+            check(ap.neighbors.size() == 4, "Sparse sky lost neighbors");
+            for (int k = 0; k < 4; ++k)
+                check(ap.neighbors[k].first == expected[k].second, "Index missed a closer textured AP");
+        }
+    }
+}
+
 void testAutomaticAPArea() {
     astro::Sequence seq;
     seq.sensor = {320, 256};
@@ -428,7 +476,7 @@ void testLunarDerotation() {
     // frames differ by 4.19 tangential pixels before registration.
     const cv::Point axes[] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
     constexpr int side = 256, radius = 80;
-    for (double rate : {-1., 1.}) {
+    for (double rate : {-1., 0., 1.}) {
         astro::Sequence seq;
         seq.sensor = {side, side};
         seq.rawMax = 4095;
@@ -506,6 +554,7 @@ int main() {
         testScanStatistics();
         testParallelTrackingJump();
         testParallelAlignment();
+        testNeighborIndex();
         testAutomaticAPArea();
         testRotatingTerrain();
         testLunarDerotation();

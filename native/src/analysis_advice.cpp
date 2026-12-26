@@ -1,5 +1,6 @@
 #include "analysis.hpp"
 #include "math.hpp"
+#include "splat.hpp"
 #include <atomic>
 #include <climits>
 #include <limits>
@@ -306,7 +307,7 @@ KernelAdvice lunarAdvice(const Sequence &seq, const Alignment &al, const Setting
         if (ap.windows.empty())
             continue;
         PatchInfo info;
-        info.sky = al.aps.at(i).sky;
+        info.sky = al.aps.at(ap.apIndex).sky;
         info.index = i;
         std::vector<cv::Mat1f> hist;
         for (int a = 0; a < colors; a++)
@@ -509,7 +510,7 @@ KeepAdvice recommendKeep(const Sequence &data, const Alignment &al, const Settin
     const int n = int(valid.size());
     if (n == 0)
         return {50, 0, s.kernel == "square" ? .9 : .45, QStringLiteral("无有效帧，使用默认 50%")};
-    Alignment sub;
+    std::vector<int> sample;
     int local = n;
     Values curve;
     if (lunar) {
@@ -520,18 +521,13 @@ KeepAdvice recommendKeep(const Sequence &data, const Alignment &al, const Settin
         for (size_t k = 0; k < al.aps.size(); k++)
             if ((!textured || al.aps[k].textured) && (!lit || !al.aps[k].sky))
                 aps.push_back(int(k));
-        sub.reference = al.reference;
-        sub.apSize = al.apSize;
-        sub.shifts = al.shifts;
-        sub.lunarRotation = al.lunarRotation;
-        sub.colorOffset = al.colorOffset;
-        sub.colorScale = al.colorScale;
-        int kSample = std::min(int(aps.size()), 120);
+        // Sample patch indices only. Neighbor and fallback fits still reference the full AP grid.
+        const int kSample = std::min(int(aps.size()), 120);
         for (int k = 0; k < kSample; k++)
-            sub.aps.push_back(al.aps[aps[kSample < 2 ? 0 : int(k * (aps.size() - 1.) / (kSample - 1))]]);
+            sample.push_back(aps[kSample < 2 ? 0 : int(k * (aps.size() - 1.) / (kSample - 1))]);
         Settings full = s;
         full.keep = 1;
-        auto plan = select(data, sub, full, progress);
+        auto plan = selectLunar(data, al, full, progress, &sample);
         Values counts;
         std::vector<Values> normalized;
         for (size_t m = 0; m < plan.patches.size(); m++) {
@@ -541,7 +537,7 @@ KeepAdvice recommendKeep(const Sequence &data, const Alignment &al, const Settin
             counts.push_back(double(windows.size()));
             Values q;
             for (auto &w : windows) {
-                double v = sub.aps[m].scores.at(w.frame);
+                double v = al.aps.at(plan.patches[m].apIndex).scores.at(w.frame);
                 if (std::isfinite(v))
                     q.push_back(v);
             }
@@ -609,7 +605,7 @@ KeepAdvice recommendKeep(const Sequence &data, const Alignment &al, const Settin
         if (lunar) {
             Settings setting = s;
             setting.keep = p / 100.;
-            auto plan = select(data, sub, setting, progress);
+            auto plan = selectLunar(data, al, setting, progress, &sample);
             Values sizes;
             for (auto &ap : plan.patches)
                 if (!ap.windows.empty())
@@ -619,7 +615,7 @@ KeepAdvice recommendKeep(const Sequence &data, const Alignment &al, const Settin
             Progress check = [&](int, const QString &) {
                 report(progress, stagePercent, QStringLiteral("评估保留比例 %1%").arg(p));
             };
-            advice = lunarAdvice(data, sub, setting, plan, false, check);
+            advice = lunarAdvice(data, al, setting, plan, false, check);
         } else
             advice = compactAdvice(data, al, s, std::vector<int>(valid.begin(), valid.begin() + count));
         cs.push_back({p, count, advice.width, advice.cv, curve.at(std::min(local, count) - 1)});

@@ -17,7 +17,8 @@ Image projectCompact(const Sequence &data, const Alignment &ar, const Settings &
     const auto out = s.outputSize == cv::Size{} ? automaticOutputSize({w, h}, s.scale) : s.outputSize;
     if (out.empty())
         throw std::invalid_argument("输出画幅无效");
-    std::vector<int> selected;
+    Image result;
+    auto &selected = result.selectedFrames;
     for (int i = 0; i < int(n); i++)
         if (data.frames[i].included)
             selected.push_back(i);
@@ -31,7 +32,6 @@ Image projectCompact(const Sequence &data, const Alignment &ar, const Settings &
     double scoreMedian = percentile(score, .5);
     bool rgb = data.frames[0].raw.channels() == 3, bayer = !s.pattern.empty() && !rgb;
     int planes = (rgb || bayer) ? 3 : 1;
-    Image result;
     for (int c = 0; c < planes; c++) {
         result.planes.push_back(cv::Mat::zeros(out, CV_32F));
         result.weights.push_back(cv::Mat::zeros(out, CV_32F));
@@ -47,40 +47,55 @@ Image projectCompact(const Sequence &data, const Alignment &ar, const Settings &
         std::sort(lucky.begin(), lucky.end());
         std::stable_sort(lucky.begin(), lucky.end(),
                          [&](int a, int b) { return ar.scores[a] > ar.scores[b]; });
+        // Compare two disjoint groups with similar quality and coverage.
+        // A single sharp but noisy frame must not drive all fine structure.
         for (size_t i = 0; i < std::min(size_t(6), lucky.size()); i++)
-            layers[lucky[i]] = std::min(1, int(i));
+            layers[lucky[i]] = int(i % 2);
         for (int i : {0, 1}) {
             numer[i] = cv::Mat::zeros(detailROI.size(), CV_32F);
             denom[i] = cv::Mat::zeros(detailROI.size(), CV_32F);
         }
     }
     const double middle = rotationMidpoint(data);
-    auto angle = [&](int k) { return s.correctionDegrees(data.frames[k].seconds, middle); };
-    bool rotated =
-        std::any_of(selected.begin(), selected.end(), [&](int k) { return std::abs(angle(k)) > 1.e-4; });
+    auto &angles = result.projectionAngles;
+    angles.reserve(n);
+    for (const auto &frame : data.frames)
+        angles.push_back(s.correctionDegrees(frame.seconds, middle));
+    const bool rotated = std::any_of(selected.begin(), selected.end(),
+                                     [&](int k) { return std::abs(angles[k]) > 1.e-4; });
+    if (!rotated)
+        std::fill(angles.begin(), angles.end(), 0.);
     const int stride = bayer ? 2 : 1;
     auto mosaic = bayer ? sites(s.pattern) : std::array<cv::Point, 4>{};
     std::set<int> detailUsed;
+    std::vector<double> xs, ys;
+    xs.reserve(w);
+    ys.reserve(h);
+    cv::Mat samples, maskBuffer;
     for (size_t j = 0; j < selected.size(); j++) {
         int k = selected[j];
         auto &f = data.frames[k];
         auto raw = doubles(f.raw);
         Point center = ar.shifts[k] - f.origin;
         double norm = s.normalize ? std::max(ar.alphas[k], .001) : 1;
-        double theta = angle(k) * pi / 180, ct = std::cos(theta), st = std::sin(theta);
+        double theta = angles[k] * pi / 180, ct = std::cos(theta), st = std::sin(theta);
         double fw = s.qualityWeights ? std::clamp(1 + .35 * (ar.scores[k] - scoreMedian), .4, 1.8) : 1;
         for (int site = 0; site < (bayer ? 4 : planes); site++) {
             int c = bayer ? channel(site) : site;
             cv::Point offset = bayer ? mosaic[site] : cv::Point{};
             Point dispersion = bayer && s.correctColor ? ar.colorOffset[c] : Point{};
-            std::vector<double> xs, ys;
+            xs.clear();
+            ys.clear();
             for (int x = offset.x; x < w; x += stride)
                 xs.push_back((x - center.x - dispersion.x) * s.scale + (rotated ? 0 : out.width * .5));
             for (int y = offset.y; y < h; y += stride)
                 ys.push_back((y - center.y - dispersion.y) * s.scale + (rotated ? 0 : out.height * .5));
-            cv::Mat samples(int(ys.size()), int(xs.size()), rotated ? CV_64F : CV_32F), weights;
-            if (!f.mask.empty())
-                weights = cv::Mat(samples.size(), CV_32F);
+            samples.create(int(ys.size()), int(xs.size()), rotated ? CV_64F : CV_32F);
+            cv::Mat weights;
+            if (!f.mask.empty()) {
+                maskBuffer.create(samples.size(), CV_32F);
+                weights = maskBuffer;
+            }
             double background = rgb ? f.rgbBackground[c] : f.background[site];
             for (int i = 0; i < samples.rows; i++) {
                 int y = offset.y + i * stride;

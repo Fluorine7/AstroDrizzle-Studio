@@ -81,7 +81,7 @@ Rects timestamps(const cv::Mat &image, double rawMax) {
 
 cv::Mat statistic(const std::vector<cv::Mat> &sample, bool lower, const Progress &progress) {
     cv::Mat out(sample[0].size(), CV_64F);
-    std::vector<double> pixel(sample.size());
+
     // In full-frame recordings only one strip from each sampled exposure needs
     // conversion to double at a time. The source remains in its sensor format.
     for (int top = 0; top < out.rows; top += 32) {
@@ -90,21 +90,24 @@ cv::Mat statistic(const std::vector<cv::Mat> &sample, bool lower, const Progress
         std::vector<cv::Mat> tiles;
         for (const auto &frame : sample)
             tiles.push_back(doubles(trackingPlane(frame.rowRange(top, bottom))));
-        for (int y = top; y < bottom; y++) {
-            std::vector<const double *> rows;
-            for (const auto &tile : tiles)
-                rows.push_back(tile.ptr<double>(y - top));
-            for (int x = 0; x < out.cols; x++) {
-                for (size_t i = 0; i < rows.size(); i++)
-                    pixel[i] = rows[i][x];
-                const size_t mid = lower ? (pixel.size() - 1) / 2 : pixel.size() / 2;
-                std::nth_element(pixel.begin(), pixel.begin() + mid, pixel.end());
-                double a = pixel[mid];
-                if (!lower && pixel.size() % 2 == 0)
-                    a = (a + *std::max_element(pixel.begin(), pixel.begin() + mid)) * .5;
-                out.at<double>(y, x) = a;
+        cv::parallel_for_(cv::Range(top, bottom), [&](const cv::Range &range) {
+            std::vector<double> pixel(sample.size());
+            std::vector<const double *> rows(sample.size());
+            for (int y = range.start; y < range.end; ++y) {
+                for (size_t i = 0; i < tiles.size(); ++i)
+                    rows[i] = tiles[i].ptr<double>(y - top);
+                for (int x = 0; x < out.cols; x++) {
+                    for (size_t i = 0; i < rows.size(); i++)
+                        pixel[i] = rows[i][x];
+                    const size_t mid = lower ? (pixel.size() - 1) / 2 : pixel.size() / 2;
+                    std::nth_element(pixel.begin(), pixel.begin() + mid, pixel.end());
+                    double a = pixel[mid];
+                    if (!lower && pixel.size() % 2 == 0)
+                        a = (a + *std::max_element(pixel.begin(), pixel.begin() + mid)) * .5;
+                    out.at<double>(y, x) = a;
+                }
             }
-        }
+        });
     }
     return out;
 }
@@ -142,7 +145,7 @@ cv::Mat binned(const cv::Mat &image, cv::Rect r, int size, const Rects &excluded
     r.width = r.width / size * size;
     r.height = r.height / size * size;
     cv::Mat result;
-    cv::resize(image(r), result, {r.width / size, r.height / size}, 0, 0, cv::INTER_AREA);
+    cv::resize(doubles(image(r)), result, {r.width / size, r.height / size}, 0, 0, cv::INTER_AREA);
     if (planet)
         result -= median(result);
     for (cv::Rect overlap : excluded) {
@@ -192,9 +195,24 @@ std::optional<Guide> guideFor(const Sequence &data, const Rects &blocked, int cr
     int radius = std::clamp(cropSide / 24, 6, 12);
     cv::Rect region(peak.x - radius, peak.y - radius, 2 * radius + 1, 2 * radius + 1);
     region &= cv::Rect({}, persistent.size());
-    for (const auto &s : samples)
-        if (maximum(s(region)) < .35 * strength)
-            return {};
+    // Keep sky in the matching box. A local median taken entirely on the disk
+    // removes the planet itself, even if the full-frame guide has high S/N.
+    // Leave headroom for seeing and small center shifts, including on a limb.
+    while (cv::countNonZero(persistent(region) > .08 * strength) > .38 * region.area()) {
+        radius *= 2;
+        const auto expanded = cv::Rect(peak.x - radius, peak.y - radius, 2 * radius + 1, 2 * radius + 1) &
+                              cv::Rect({}, persistent.size());
+        if (expanded == region)
+            break;
+        region = expanded;
+    }
+    const auto present = std::count_if(samples.begin(), samples.end(), [&](const cv::Mat &s) {
+        return maximum(s(region)) >= .35 * strength;
+    });
+    // A momentary tracking jump or a dropped exposure must not disable
+    // template tracking for the rest of a long sequence.
+    if (present * 5 < int(samples.size()) * 4)
+        return {};
     cv::Mat templ = persistent(region), reference;
     double signal = maximum(templ);
     cv::sqrt(cv::max(templ - .08 * signal, 0), reference);
@@ -203,16 +221,41 @@ std::optional<Guide> guideFor(const Sequence &data, const Rects &blocked, int cr
                  {region.x * 4, region.y * 4, region.width * 4, region.height * 4},
                  signal};
 }
-cv::Point findPlanet(const cv::Mat &img, const Guide &guide, const Rects &mask) {
-    auto obs = binned(img, guide.bounds, 4, mask, true);
-    cv::sqrt(cv::max(cv::min(obs, 1.6 * guide.signal) - .08 * guide.signal, 0), obs);
-    auto shift = phaseShift(guide.reference, obs);
+std::optional<cv::Point> findPlanet(const cv::Mat &img, const Guide &guide, const Rects &mask) {
+    auto shape = [&](cv::Rect box) {
+        auto obs = binned(img, box, 4, mask, true);
+        cv::sqrt(cv::max(cv::min(obs, 1.6 * guide.signal) - .08 * guide.signal, 0), obs);
+        return obs;
+    };
+    const auto obs = shape(guide.bounds);
+    const auto shift = phaseShift(guide.reference, obs);
     cv::Point p = guide.peak;
-    if (cv::norm(shift) < std::min(obs.rows, obs.cols) / 3.0)
+    auto bounds = guide.bounds;
+    if (cv::norm(shift) < std::min(obs.rows, obs.cols) / 3.0 &&
+        cv::norm(obs) > .3 * cv::norm(guide.reference)) {
         p += cv::Point(evenRound(4 * shift.x), evenRound(4 * shift.y));
-    p.x = std::clamp(p.x, guide.bounds.x, guide.bounds.br().x - 2);
-    p.y = std::clamp(p.y, guide.bounds.y, guide.bounds.br().y - 2);
-    return brightest(img, guide.bounds & cv::Rect(p.x - 10, p.y - 10, 22, 22), mask);
+    } else {
+        // A large phase shift can wrap. Search for the whole disk/rings
+        // within one template width, never chase an isolated bright pixel.
+        const auto pad = bounds.size();
+        bounds = cv::Rect(bounds.x - pad.width, bounds.y - pad.height, 3 * pad.width, 3 * pad.height) &
+                 cv::Rect({}, img.size());
+        cv::Mat scene, templ, scores;
+        shape(bounds).convertTo(scene, CV_32F);
+        guide.reference.convertTo(templ, CV_32F);
+        if (cv::norm(scene) < .3 * cv::norm(templ))
+            return {};
+        cv::matchTemplate(scene, templ, scores, cv::TM_CCOEFF_NORMED);
+        double correlation = 0;
+        cv::Point match;
+        cv::minMaxLoc(scores, nullptr, &correlation, nullptr, &match);
+        if (correlation < .65)
+            return {};
+        p += bounds.tl() + 4 * match - guide.bounds.tl();
+    }
+    p.x = std::clamp(p.x, bounds.x, bounds.br().x - 2);
+    p.y = std::clamp(p.y, bounds.y, bounds.br().y - 2);
+    return brightest(img, bounds & cv::Rect(p.x - 10, p.y - 10, 22, 22), mask);
 }
 Point transitCenter(const cv::Mat &img, cv::Point p, cv::Size crop) {
     const int rx = std::min(crop.width, 256), ry = std::min(crop.height, 256);
@@ -348,7 +391,10 @@ void extractCompact(Sequence &data, const Settings &s, const Progress &progress)
         cv::bitwise_not(valid, valid);
     for (size_t k = 0; k < data.frames.size(); k++) {
         auto &f = data.frames[k];
-        auto plane = doubles(trackingPlane(f.raw));
+        // A locked guide needs only its template and the final crop in double precision.
+        auto plane = trackingPlane(f.raw);
+        if (!guide)
+            plane = doubles(plane);
         cv::Mat detection;
         if (transit) {
             detection = plane - bg;
@@ -357,8 +403,17 @@ void extractCompact(Sequence &data, const Settings &s, const Progress &progress)
         } else {
             detection = plane;
         }
-        cv::Point peak =
-            guide ? findPlanet(detection, *guide, overlay) : brightest(detection, sensor, overlay);
+        cv::Point peak;
+        if (guide) {
+            auto found = findPlanet(detection, *guide, overlay);
+            peak = found.value_or(guide->peak);
+            if (!found) {
+                f.included = false;
+                f.rejection = QStringLiteral("未找到可信的行星轮廓");
+            }
+        } else {
+            peak = brightest(detection, sensor, overlay);
+        }
         f.centroid = transit ? transitCenter(detection, peak, shape) : Point(peak);
         cv::Point seed(int(std::nearbyint(f.centroid.x)), int(std::nearbyint(f.centroid.y)));
         cv::Point origin(std::clamp((seed.x - shape.width / 2) / 2 * 2, 0, w - shape.width),
@@ -369,11 +424,12 @@ void extractCompact(Sequence &data, const Settings &s, const Progress &progress)
             f.raw = f.raw(r).clone();
         if (!valid.empty())
             f.mask = valid(r);
+        const auto crop = doubles(plane(r));
         if (guide) {
             double peakAdu = cv::mean(detection(cv::Rect(peak, cv::Size(2, 2))))[0];
             if (peakAdu > 0) {
                 cv::Mat binnedCrop;
-                cv::resize(plane(r), binnedCrop, {shape.width / 2, shape.height / 2}, 0, 0, cv::INTER_AREA);
+                cv::resize(crop, binnedCrop, {shape.width / 2, shape.height / 2}, 0, 0, cv::INTER_AREA);
                 cv::Mat bright = binnedCrop > 2 * peakAdu;
                 if (cv::countNonZero(bright)) {
                     cv::dilate(bright, bright, cv::getStructuringElement(cv::MORPH_RECT, {15, 15}));
@@ -387,7 +443,7 @@ void extractCompact(Sequence &data, const Settings &s, const Progress &progress)
                 }
             }
         }
-        measure(f, plane(r), detection(r), seed - origin, transit, pattern, data.rawMax);
+        measure(f, crop, transit ? detection(r) : crop, seed - origin, transit, pattern, data.rawMax);
         if (transit) {
             cv::Mat sig = detection(r);
             double cut = std::max(.05 * f.peak, .01 * data.rawMax);
@@ -396,6 +452,9 @@ void extractCompact(Sequence &data, const Settings &s, const Progress &progress)
                 !(r.br().y >= sensor.height - 1 && maximum(sig.rowRange(sig.rows - 2, sig.rows)) > cut) &&
                 !(r.x == 0 && maximum(sig.colRange(0, 2)) > cut) &&
                 !(r.br().x >= sensor.width - 1 && maximum(sig.colRange(sig.cols - 2, sig.cols)) > cut);
+            if (!f.included)
+                f.rejection =
+                    f.flux > 0 ? QStringLiteral("目标被传感器边缘截断") : QStringLiteral("未检测到目标");
         }
         report(progress, 15 + int(80 * (k + 1) / data.frames.size()), QStringLiteral("提取目标与测量光度"));
     }
@@ -407,8 +466,10 @@ void extractCompact(Sequence &data, const Settings &s, const Progress &progress)
         if (!flux.empty()) {
             double cutoff = .20 * percentile(std::move(flux), .5);
             for (auto &f : data.frames)
-                if (f.flux < cutoff)
+                if (f.included && f.flux < cutoff) {
                     f.included = false;
+                    f.rejection = QStringLiteral("目标光度过低");
+                }
         }
     }
 }

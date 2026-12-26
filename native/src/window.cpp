@@ -3,6 +3,7 @@
 #include "app_info.hpp"
 #include "compact.hpp"
 #include "export_dialog.hpp"
+#include "frame_cache_picker.hpp"
 #include <QtWidgets>
 #include <cmath>
 #include <numeric>
@@ -10,11 +11,32 @@
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #include <dwmapi.h>
+#elif defined(Q_OS_MACOS)
+#include <mach/mach.h>
 #endif
 
 namespace {
 const QString frameCounterFormat = QStringLiteral("%1/%2 (帧#%3) %4");
 const QString keepFormat = QStringLiteral("%1% (%2 帧)");
+
+// Allow space for the active preview, the next filter pass and scratch.
+size_t gridCacheBudget() {
+    quint64 available = 256ULL << 20;
+#ifdef Q_OS_WIN
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (GlobalMemoryStatusEx(&memory))
+        available = memory.ullAvailPhys;
+#elif defined(Q_OS_MACOS)
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    const auto host = mach_host_self();
+    if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) == KERN_SUCCESS)
+        available = (quint64(vm.free_count) + vm.inactive_count) * vm_page_size;
+    mach_port_deallocate(mach_task_self(), host);
+#endif
+    return size_t(std::min<quint64>(768ULL << 20, available / 4));
+}
 
 int suggestedTarget(const QString &path, const astro::Sequence &source, int fallback) {
     // Generic FITS folders (e.g. "lights") often contain target-named files.
@@ -38,7 +60,21 @@ template <class Control> class WheelPassthrough : public Control {
     using Control::Control;
 
   protected:
-    void wheelEvent(QWheelEvent *event) override { event->ignore(); }
+    void wheelEvent(QWheelEvent *event) override {
+        for (auto *p = this->parentWidget(); p; p = p->parentWidget()) {
+            if (auto *area = qobject_cast<QScrollArea *>(p)) {
+                auto *viewport = area->viewport();
+                QWheelEvent scroll(viewport->mapFromGlobal(event->globalPosition()), event->globalPosition(),
+                                   event->pixelDelta(), event->angleDelta(), event->buttons(),
+                                   event->modifiers(), event->phase(), event->inverted(), event->source(),
+                                   event->pointingDevice());
+                QCoreApplication::sendEvent(viewport, &scroll);
+                event->setAccepted(scroll.isAccepted());
+                return;
+            }
+        }
+        event->ignore();
+    }
 };
 
 // Native arrows can disappear when the platform style is combined with QSS.
@@ -88,6 +124,17 @@ class ControlsScrollArea final : public QScrollArea {
     }
 
   protected:
+    void wheelEvent(QWheelEvent *event) override {
+        if (event->pixelDelta().y() != 0 && event->angleDelta().isNull()) {
+            auto *bar = verticalScrollBar();
+            const int before = bar->value();
+            bar->setValue(before - event->pixelDelta().y());
+            event->setAccepted(before != bar->value());
+            return;
+        }
+        QScrollArea::wheelEvent(event);
+    }
+
     bool eventFilter(QObject *object, QEvent *event) override {
         if (object == widget() && event->type() == QEvent::LayoutRequest)
             updateGeometry();
@@ -251,7 +298,14 @@ void showAbout(QWidget *parent) {
 }
 } // namespace
 
-AstroWindow::AstroWindow() {
+AstroWindow::AstroWindow()
+    : AstroWindow(QOperatingSystemVersion::currentType() == QOperatingSystemVersion::Windows,
+                  astro::FrameCacheOptions{}.memoryLimit) {}
+
+AstroWindow::AstroWindow(bool enableCachePicker, qint64 frameMemoryLimit)
+    : frameMemoryLimit(frameMemoryLimit) {
+    if (enableCachePicker)
+        cachePicker = new FrameCachePicker(this);
     const auto name = QCoreApplication::applicationName();
     setWindowTitle(QStringLiteral("%1 v%2 — 行星 / 月面 / 空间站幸运成像 Drizzle 工具   ·   %3")
                        .arg(name, QCoreApplication::applicationVersion(), QString::fromUtf8(appCopyright)));
@@ -393,6 +447,12 @@ void AstroWindow::buildControls(QWidget *pane) {
     crops->addWidget(crop, 1);
     crops->addWidget(cropCustom);
     fields->addRow("裁切大小", crops);
+    if (cachePicker) {
+        fields->addRow("缓存路径", cachePicker);
+        closeSourceButton = button("关闭当前素材并释放缓存", input);
+        closeSourceButton->setToolTip("释放当前素材的帧缓存和重建结果，保留原文件及已导出的文件。");
+        connect(closeSourceButton, &QPushButton::clicked, this, &AstroWindow::closeSource);
+    }
     extractButton = button("1. 扫描并提取帧", input, "primary");
     auto *registration = section("配准与选帧", left);
     alignButton = button("2. 亚像素配准与质量评分", registration, "primary");
@@ -508,9 +568,11 @@ void AstroWindow::buildControls(QWidget *pane) {
     normalize = check("逐帧光度归一化 (消除薄云闪烁)", stack, true);
     weighted = check("质量加权叠加", stack);
     rgb = check("自动校正 RGB 色差", stack, true);
-    gridSuppression = check("抑制 Bayer 格纹", stack, true);
-    gridSuppression->setToolTip("减弱彩色格纹和明暗棋盘纹。高斯核还会校正红、蓝采样中心偏移。"
-                                "相同尺度的真实纹理也可能减弱，可关闭后再次重建对比。");
+    gridSuppression = combo({"自动检测 (推荐)", "始终抑制", "关闭抑制"});
+    gridLabel = new QLabel("Bayer 格纹");
+    projection->addRow(gridLabel, gridSuppression);
+    gridSuppression->setToolTip("自动模式分别检测局部彩色条纹和明暗棋盘纹。始终抑制可能减弱同尺度纹理。"
+                                "关闭抑制仍保留高斯核的红、蓝采样中心校正。");
     chroma = check("抑制凌过色块", stack);
     detail = check("保留凌过细节", stack);
     // QFormLayout excludes inter-column spacing from its wrap decision. Include
@@ -525,12 +587,15 @@ void AstroWindow::buildControls(QWidget *pane) {
     }
     left->addStretch();
     idleOnly = {openVideo, openFits, crop, cropCustom, registration->parentWidget(), stack->parentWidget()};
+    if (cachePicker)
+        idleOnly.push_back(cachePicker);
     connect(mode, &QComboBox::currentIndexChanged, this, [this](int index) {
         if (!loaded || activeJob == JobKind::Load)
             loadTarget = index;
         if (activeJob == JobKind::Load)
             return; // The old session must stay intact until the new input commits.
         if (activeJob == JobKind::Scan) {
+            restartScan = true;
             cancel->click();
             return;
         }
@@ -630,7 +695,8 @@ void AstroWindow::buildControls(QWidget *pane) {
         }
     };
     connect(param, &QDoubleSpinBox::valueChanged, this, invalidateResult);
-    for (auto *v : {gridSuppression, normalize, chroma, detail})
+    connect(gridSuppression, &QComboBox::currentIndexChanged, this, &AstroWindow::updateGrid);
+    for (auto *v : {normalize, chroma, detail})
         connect(v, &QCheckBox::toggled, this, invalidateResult);
     for (auto *v : {rgb, weighted})
         connect(v, &QCheckBox::toggled, this, change);
@@ -867,7 +933,7 @@ astro::Settings AstroWindow::settings() const {
     o.correctColor = rgb->isChecked() && !o.pattern.empty();
     o.preserveDetail = o.mode == astro::Mode::Transit && detail->isChecked();
     o.smoothChroma = o.mode == astro::Mode::Transit && o.correctColor && chroma->isChecked();
-    o.suppressBayerGrid = o.mode == astro::Mode::Lunar && !o.pattern.empty() && gridSuppression->isChecked();
+    o.gridMode = static_cast<astro::GridMode>(gridSuppression->currentIndex());
     if (derot->currentIndex() != 0) {
         o.rotationMode = derot->currentIndex() == 1   ? astro::RotationMode::Auto
                          : derot->currentIndex() == 2 ? astro::RotationMode::Manual
@@ -920,6 +986,7 @@ void AstroWindow::cameraChanged() {
         const auto previous = data->scanPattern;
         if (!astro::updateScanPattern(*data, cfg)) {
             // Compact mono vs. Bayer detection uses different masks and sky levels.
+            log->appendPlainText("彩色和单色使用不同的背景和遮罩，正在用已加载的素材重新扫描");
             clearExtraction();
             refreshSelection();
             refreshFrame(true);
@@ -1003,7 +1070,8 @@ void AstroWindow::updateState() {
     const bool any = data && std::any_of(data->frames.begin(), data->frames.end(),
                                          [](const auto &f) { return f.included; });
     const bool lunar = mode->currentIndex() == 1, transit = mode->currentIndex() == 2;
-    controls->setEnabled(idle || (!stop && activeJob != JobKind::Other));
+    controls->setEnabled(idle || restartScan ||
+                         (!stop && (activeJob == JobKind::Load || activeJob == JobKind::Scan)));
     for (auto *widget : idleOnly)
         widget->setEnabled(idle);
     const bool scanning = activeJob == JobKind::Scan && !stop;
@@ -1019,10 +1087,13 @@ void AstroWindow::updateState() {
     rotationButton->setVisible(derot->currentIndex() == 1);
     rotationButton->setEnabled(any && alignment);
     chroma->setVisible(transit && bayer);
+    gridLabel->setVisible(lunar && bayer);
     gridSuppression->setVisible(lunar && bayer);
     chroma->setEnabled(rgb->isChecked());
     detail->setVisible(transit);
     paramLabel->setText(kernel->currentIndex() ? "水滴 pixfrac" : "核半径 σ");
+    if (closeSourceButton)
+        closeSourceButton->setEnabled(idle && hasSource);
     extractButton->setEnabled(idle && hasSource);
     alignButton->setEnabled(any);
     drizzleButton->setEnabled(idle && any && alignment);
@@ -1041,7 +1112,7 @@ void AstroWindow::updateState() {
         vm->item(i)->setEnabled(bool(image));
     vm->item(1)->setEnabled(bool(alignment));
 }
-void AstroWindow::startJob(const QString &caption, Job job, JobKind kind) {
+void AstroWindow::startJob(const QString &caption, Job job, JobKind kind, const QString &source) {
     if (worker || closing)
         return;
     adviceTimer->stop();
@@ -1056,12 +1127,22 @@ void AstroWindow::startJob(const QString &caption, Job job, JobKind kind) {
     struct Outcome {
         Completion commit;
         QString error;
+        bool cacheError = false;
     };
     auto result = std::make_shared<Outcome>();
     worker = QThread::create([this, task = std::move(job), result] {
-        auto report = [this](int pct, const QString &message) {
+        QElapsedTimer update;
+        update.start();
+        int last = -1;
+        auto report = [this, &update, &last](int pct, const QString &message) {
             if (stop.load())
                 throw std::runtime_error("操作已取消");
+            // Poll cancellation on every callback, but don't queue thousands
+            // of identical GUI updates on a long FITS recording.
+            if (pct == last && update.elapsed() < 100)
+                return;
+            last = pct;
+            update.restart();
             QMetaObject::invokeMethod(
                 this,
                 [this, pct, message] {
@@ -1074,6 +1155,9 @@ void AstroWindow::startJob(const QString &caption, Job job, JobKind kind) {
         };
         try {
             result->commit = task(report);
+        } catch (const astro::FrameCacheError &e) {
+            result->cacheError = true;
+            result->error = QString::fromUtf8(e.what());
         } catch (const std::exception &e) {
             result->error = QString::fromUtf8(e.what());
         } catch (...) {
@@ -1081,7 +1165,7 @@ void AstroWindow::startJob(const QString &caption, Job job, JobKind kind) {
         }
     });
     auto *running = worker;
-    connect(running, &QThread::finished, this, [this, running, result, kind, originalMode, originalTarget] {
+    connect(running, &QThread::finished, this, [this, running, result, kind, originalMode, originalTarget, source] {
         running->wait();
         worker = nullptr;
         activeJob = JobKind::Other;
@@ -1090,7 +1174,14 @@ void AstroWindow::startJob(const QString &caption, Job job, JobKind kind) {
             close();
             return;
         }
+        if (kind == JobKind::Grid && (stop.load() || !result->error.isEmpty())) {
+            QSignalBlocker block(gridSuppression);
+            gridSuppression->setCurrentIndex(int(resultSettings.gridMode));
+        }
+        const auto requestedTarget = loadTarget;
         if (kind == JobKind::Load) {
+            if (cachePicker && (stop.load() || !result->error.isEmpty()))
+                cachePicker->showCurrent(loaded ? loaded->cacheBytes : 0);
             QSignalBlocker block(mode);
             mode->setCurrentIndex(originalMode);
             if (stop.load() || !result->error.isEmpty())
@@ -1099,10 +1190,24 @@ void AstroWindow::startJob(const QString &caption, Job job, JobKind kind) {
         if (stop.load()) {
             status->setText("已取消");
             progress->setValue(0);
-            if (kind == JobKind::Scan && originalMode != mode->currentIndex()) {
-                modeChanged();
+            if (kind == JobKind::Scan && restartScan) {
+                restartScan = false;
+                if (originalMode != mode->currentIndex())
+                    modeChanged();
                 log->appendPlainText("已切换目标，自动按新模式扫描已加载的素材");
                 runExtract();
+            }
+        } else if (kind == JobKind::Load && cachePicker && result->cacheError) {
+            progress->setValue(0);
+            status->setText("帧缓存不可用");
+            log->appendPlainText(result->error);
+            updateState();
+            QMessageBox warning(QMessageBox::Warning, "帧缓存不可用", result->error, QMessageBox::Cancel, this);
+            auto *retry = warning.addButton("更换目录并重试", QMessageBox::AcceptRole);
+            warning.exec();
+            if (warning.clickedButton() == retry && cachePicker->choose()) {
+                openSource(source);
+                loadTarget = requestedTarget;
             }
         } else if (!result->error.isEmpty())
             showError(result->error);
@@ -1146,11 +1251,51 @@ void AstroWindow::closeEvent(QCloseEvent *e) {
     } else
         e->accept();
 }
+void AstroWindow::closeSource() {
+    if (worker || !loaded)
+        return;
+    if (data && QMessageBox::question(this, "关闭当前素材",
+                                     "关闭后会清除选帧、配准和重建结果。请先导出需要保留的结果。继续关闭？",
+                                     QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
+        return;
+    clearExtraction();
+    loaded.reset();
+    loadTarget.reset();
+    path.clear();
+    applying = true;
+    if (sensor->count() > 2) {
+        sensor->setCurrentIndex(0);
+        sensor->removeItem(2);
+    }
+    crop->setItemText(0, "原分辨率 (传感器全画幅)");
+    applying = false;
+    sourceLabel->setText("未加载数据");
+    sourceLabel->setToolTip({});
+    refreshSelection();
+    refreshFrame(true);
+    cachePicker->showCurrent(0);
+    progress->setValue(0);
+    status->setToolTip({});
+    status->setText("已关闭素材并释放缓存");
+    log->appendPlainText(status->text());
+}
+
 void AstroWindow::openSource(const QString &file) {
-    startJob("正在加载数据…", [this, file](const astro::Progress &report) -> Completion {
+    astro::FrameCacheOptions cache;
+    cache.memoryLimit = frameMemoryLimit;
+    if (cachePicker) {
+        cache.directory = cachePicker->directory();
+        cache.onSpill = [this](qint64 bytes, qint64 available) {
+            QMetaObject::invokeMethod(this, [this, bytes, available] {
+                if (activeJob == JobKind::Load && !stop)
+                    cachePicker->showEstimate(bytes, available);
+            }, Qt::QueuedConnection);
+        };
+    }
+    startJob("正在加载数据…", [this, file, cache](const astro::Progress &report) -> Completion {
         std::shared_ptr<astro::Sequence> next;
         try {
-            next = std::make_shared<astro::Sequence>(astro::load(file, report, &stop));
+            next = std::make_shared<astro::Sequence>(astro::load(file, report, &stop, cache));
         } catch (const astro::NoFitsFrames &) {
             const QDir dir(file);
             if (!QFileInfo(file).isDir() || dir.entryList({"*.avi", "*.ser"}, QDir::Files).isEmpty())
@@ -1169,6 +1314,8 @@ void AstroWindow::openSource(const QString &file) {
         return [this, next, file] {
             clearExtraction();
             loaded = next;
+            if (cachePicker)
+                cachePicker->showCurrent(loaded->cacheBytes);
             path = file;
             const auto &f = next->frames.front();
             applying = true;
@@ -1203,7 +1350,7 @@ void AstroWindow::openSource(const QString &file) {
                 refreshFrame(true);
             }
         };
-    }, JobKind::Load);
+    }, JobKind::Load, file);
 }
 void AstroWindow::runExtract() {
     if (!loaded)
@@ -1221,6 +1368,12 @@ void AstroWindow::runExtract() {
             data = d;
             refreshSelection();
             refreshFrame(true);
+            QMap<QString, int> rejected;
+            for (const auto &f : data->frames)
+                if (!f.included && !f.rejection.isEmpty())
+                    ++rejected[f.rejection];
+            for (auto it = rejected.cbegin(); it != rejected.cend(); ++it)
+                log->appendPlainText(QString("自动剔除 %1 帧，%2").arg(it.value()).arg(it.key()));
             log->appendPlainText(QString("提取完成，共 %1 帧，画幅 %2×%3")
                                      .arg(data->frames.size())
                                      .arg(data->frames.front().raw.cols)
@@ -1364,14 +1517,74 @@ void AstroWindow::requestAdvice(Advice action) {
         };
     });
 }
+void AstroWindow::showResult(const std::shared_ptr<astro::Image> &out, const astro::Settings &cfg,
+                             const std::optional<std::array<double, 3>> &wb, bool resetView) {
+    image = out;
+    balance = wb.value_or(frameBalance.value_or(std::array<double, 3>{1, 1, 1}));
+    resultSettings = cfg;
+    if (out->fwhm > 0) {
+        const bool theory = out->fwhmMethod == "theoretical";
+        psf->setText(QString("BXT PSF %1 %2 px")
+                         .arg(theory ? "下限 ≥" : "推荐 ≈")
+                         .arg(out->fwhm, 0, 'f', 1));
+        psf->setToolTip(out->fwhmDetail);
+    }
+    if (!out->gridInfo.isEmpty()) {
+        log->appendPlainText(out->gridInfo);
+        if (cfg.gridMode == astro::GridMode::Auto && out->gridTiles > 0)
+            log->appendPlainText(QString("有效区域 %1，彩纹 %2，明暗棋盘纹 %3，检测与处理 %4 s")
+                                     .arg(out->gridTiles)
+                                     .arg(out->colorTiles)
+                                     .arg(out->checkerTiles)
+                                     .arg(out->gridSeconds, 0, 'f', 2));
+    }
+    if (out->fwhm > 0)
+        log->appendPlainText(psf->text() + "  " + out->fwhmDetail);
+    if (resetView) {
+        QSignalBlocker block(view);
+        view->setCurrentIndex(0);
+    }
+    refreshFrame(resetView);
+}
+
+void AstroWindow::updateGrid() {
+    if (applying || !image)
+        return;
+    if (image->unfiltered.empty()) {
+        clearResult();
+        updateState();
+        refreshFrame();
+        status->setText("未缓存原始投影，请重新执行 Drizzle");
+        return;
+    }
+    // Every other projection input invalidates image. Reuse exactly that
+    // result's settings, including the resolved AP size and rotation.
+    const auto previous = image;
+    auto cfg = resultSettings;
+    cfg.gridMode = static_cast<astro::GridMode>(gridSuppression->currentIndex());
+    startJob("正在更新格纹抑制…", [this, previous, cfg](const astro::Progress &report) {
+        QElapsedTimer elapsed;
+        elapsed.start();
+        auto out = std::make_shared<astro::Image>(astro::reprocessGrid(*previous, cfg, report));
+        auto wb = previewBalance(out->planes);
+        return [this, out, cfg, wb, elapsed] {
+            showResult(out, cfg, wb, false);
+            log->appendPlainText(QString("已复用原始投影，更新格纹与预览 %1 s")
+                                     .arg(elapsed.elapsed() / 1000., 0, 'f', 2));
+        };
+    }, JobKind::Grid);
+}
+
 void AstroWindow::runDrizzle() {
     if (!data || !alignment)
         return;
     const auto d = data;
     const auto a = alignment;
     auto cfg = settings();
-    if (cfg.mode == astro::Mode::Lunar)
+    if (cfg.mode == astro::Mode::Lunar) {
         cfg.apSize = a->apSize;
+        cfg.gridCacheBytes = gridCacheBudget();
+    }
     QElapsedTimer elapsed;
     elapsed.start();
     startJob("正在执行 Drizzle 投影重建…", [this, d, a, cfg, elapsed](const astro::Progress &report) {
@@ -1383,16 +1596,6 @@ void AstroWindow::runDrizzle() {
             throw std::runtime_error("重建结果为空");
         auto wb = previewBalance(out->planes);
         return [this, out, wb, cfg, elapsed, selectedMs, projectedMs] {
-            image = out;
-            balance = wb.value_or(frameBalance.value_or(std::array<double, 3>{1, 1, 1}));
-            resultSettings = cfg;
-            if (out->fwhm > 0) {
-                const bool theory = out->fwhmMethod == "theoretical";
-                psf->setText(QString("BXT PSF %1 %2 px")
-                                 .arg(theory ? "下限 ≥" : "推荐 ≈")
-                                 .arg(out->fwhm, 0, 'f', 1));
-                psf->setToolTip(out->fwhmDetail);
-            }
             log->appendPlainText(QString("重建完成，保留 %1%，共参与 %2 帧，%3×%4，倍率 %5×")
                                      .arg(qRound(cfg.keep * 100))
                                      .arg(out->used)
@@ -1401,8 +1604,6 @@ void AstroWindow::runDrizzle() {
                                      .arg(cfg.scale));
             if (out->bayerRecentered)
                 log->appendPlainText("高斯核投影已校正红、蓝通道的采样中心偏移");
-            if (out->gridSuppressed)
-                log->appendPlainText("已抑制 Bayer 彩色格纹和明暗棋盘纹，覆盖权重保持不变");
             QStringList coverage;
             for (size_t c = 0; c < out->coverageStats.size(); ++c) {
                 const auto &stats = out->coverageStats[c];
@@ -1416,15 +1617,9 @@ void AstroWindow::runDrizzle() {
             }
             if (!coverage.isEmpty())
                 log->appendPlainText(coverage.join(" | "));
-            if (out->fwhm > 0)
-                log->appendPlainText(psf->text() + "  " + out->fwhmDetail);
             if (out->detailFrames)
                 log->appendPlainText(QString("已融合 %1 张清晰帧的亮度细节。").arg(out->detailFrames));
-            {
-                QSignalBlocker block(view);
-                view->setCurrentIndex(0);
-            }
-            refreshFrame(true);
+            showResult(out, cfg, wb, true);
             log->appendPlainText(QString("选帧 %1 s，重建与质量测量 %2 s，显示预览 %3 s")
                                      .arg(selectedMs / 1000., 0, 'f', 2)
                                      .arg((projectedMs - selectedMs) / 1000., 0, 'f', 2)

@@ -133,8 +133,6 @@ void refine(const Template &model, std::vector<Observation> &batch, bool coarse)
 
 bool accept(const Template &model, const Observation &observation, cv::Mat &warped) {
     auto p = observation.correction;
-    if (std::hypot(double(p[0]), double(p[1])) > 3.9)
-        return false;
     warp(observation.patch, warped, model.pad, observation.seed + cv::Point2f(p[0], p[1]));
     const int count = model.width * model.width;
     const float *weights = model.weights.ptr<float>();
@@ -159,6 +157,7 @@ void fitLocal(AP &ap, const Sequence &sequence, const cv::Mat &reference, const 
               const std::vector<double> &alphas, const std::vector<Point> &rotation) {
     auto &accepted = ap.fittedFrames;
     accepted.clear();
+    ap.rejectedShift = ap.rejectedCorrelation = 0;
     const int half = side / 2;
     const Point offset = ap.center - Point(reference.cols * .5, reference.rows * .5);
     auto position = [&](int k) {
@@ -208,9 +207,15 @@ void fitLocal(AP &ap, const Sequence &sequence, const cv::Mat &reference, const 
         refine(fine, batch, false);
         cv::Mat warped(fine.width, fine.width, CV_32F);
         for (auto &obs : batch) {
-            if (!accept(fine, obs, warped))
-                continue;
             Point p(obs.correction[0], obs.correction[1]);
+            if (std::hypot(p.x, p.y) > 3.9) {
+                ++ap.rejectedShift;
+                continue;
+            }
+            if (!accept(fine, obs, warped)) {
+                ++ap.rejectedCorrelation;
+                continue;
+            }
             ap.shifts[obs.index] = p;
             sum += p;
             accepted.push_back(obs.index);

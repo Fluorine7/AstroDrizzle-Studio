@@ -1,4 +1,5 @@
 #include "compact.hpp"
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -123,6 +124,20 @@ void testTransitBayerBackground() {
             cv::minMaxLoc(image.planes[c], nullptr, &peak);
             check(std::abs(peak - 100. / 255.) < 1.e-5, "all channels retain the moving target");
         }
+        auto smooth = settings;
+        smooth.smoothChroma = true;
+        smooth.epochOffset = 1e-6;
+        auto active = astro::projectCompact(data, alignment, smooth, {});
+        check(active.chromaSmoothed && active.selectedFrames == std::vector<int>{0, 1, 2, 3, 4} &&
+                  active.projectionAngles == std::vector<double>(5, 0.),
+              "Compact output diagnostics must reflect executed settings");
+        smooth.mode = astro::Mode::Planet;
+        smooth.preserveDetail = true;
+        smooth.keep = .6;
+        smooth.epochOffset = .1;
+        auto skipped = astro::projectCompact(data, alignment, smooth, {});
+        check(!skipped.chromaSmoothed && !skipped.detailFrames && skipped.selectedFrames.size() == 3 &&
+                  skipped.projectionAngles == std::vector<double>(5, .1), "Planet reported transit-only processing");
         settings.pattern = pattern[0] == 'G' ? "BGGR" : "GRBG";
         astro::extractCompact(fresh, settings, {});
         check(astro::updateScanPattern(data, settings), "Changing Bayer pattern discarded transit crops");
@@ -163,6 +178,159 @@ void testMissingChannel() {
         check(rejected, "missing color coverage must report the channel");
     }
 }
+void testKnownMotion(bool transit) {
+    using astro::Point;
+    const Point moves[] = {{-2.2, 1.7},  {.45, -.2}, {3.3, 1.18}, {-.7, -2.4},
+                           {2.03, 2.75}, {1.7, -.3}, {-.63, .96}, {-1.2, -.18}};
+    const Point glow[] = {{-14, 11}, {7, -4}, {14, -2}, {-6, -12}, {13, 11}, {0, -16}, {-5, 10}, {1, 8}};
+    astro::Sequence data;
+    data.sensor = {128, 128};
+    data.rawMax = transit ? 255 : 65535;
+    astro::Settings s;
+    s.mode = transit ? astro::Mode::Transit : astro::Mode::Planet;
+    s.pattern = "RGGB";
+    cv::RNG rng(transit ? 64 : 77);
+    std::vector<Point> motion;
+    const int n = transit ? 8 : 32;
+    auto square = [](double x) { return x * x; };
+    for (int k = 0; k < n; ++k) {
+        Point d;
+        if (transit)
+            d = moves[k];
+        else {
+            d.x = rng.uniform(-1.6, 1.6);
+            d.y = rng.uniform(-1.6, 1.6);
+        }
+        motion.push_back(d);
+        auto &f = data.frames.emplace_back();
+        f.centroid = d + Point(64, 64);
+        f.raw.create(data.sensor, transit ? CV_8U : CV_16U);
+        if (transit)
+            f.background = {17, 20, 20, 13};
+        else
+            f.background.fill(.02 * 65535);
+        for (int row = 0; row < 128; ++row) {
+            for (int col = 0; col < 128; ++col) {
+                const double x = col - 64 - d.x, y = row - 64 - d.y;
+                const int site = (row % 2) * 2 + col % 2;
+                if (transit) {
+                    const double object = 1.2 * std::exp(-square(x / 2.3) - square(y / 21)) +
+                                          .60 * std::exp(-square((x - 6) / 14) - square((y + 21) / 2.7)) +
+                                          .44 * std::exp(-square((x + 4) / 12) - square((y - 4) / 3.5)) +
+                                          .31 * std::exp(-square((x - 7) / 12) - square((y - 22) / 2.4));
+                    const double halo =
+                        .2 * std::exp(-square((x - glow[k].x) / 18) - square((y - glow[k].y) / 21));
+                    const auto value = cv::saturate_cast<uchar>(
+                        255 * ((.65 + .1 * k) * object + halo + .08 + rng.gaussian(.008)));
+                    auto &raw = f.raw.at<uchar>(row, col);
+                    raw = cv::saturate_cast<uchar>(value * (site == 0 ? .84 : site == 3 ? .67 : 1.));
+                    f.flux += std::max(0, int(raw) - 17);
+                } else {
+                    const double r = std::hypot(x / 12, y / 11);
+                    const double disc = .36 * (1 - std::tanh((r - 1) * 6)) * (1 + .16 * std::cos(.55 * y));
+                    const double ring = .52 * std::exp(-square((std::hypot(x / 1.35, y / .5) - 17) / 1.8));
+                    const double moon = .28 * std::exp(-(square(x - 44 + .25 * k) + square(y + 36)) / 5);
+                    auto &raw = f.raw.at<uint16_t>(row, col);
+                    const double gain = site == 0 ? .95 : site == 3 ? .8 : 1.;
+                    raw = cv::saturate_cast<uint16_t>(
+                        65535 * (gain * (disc + ring + moon) + .02 + rng.gaussian(.002)));
+                    f.flux += std::max(0., raw - .02 * 65535);
+                }
+            }
+        }
+    }
+    const auto alignment = astro::alignCompact(data, s, {});
+    std::vector<double> dx, dy;
+    for (int k = 0; k < n; ++k) {
+        dx.push_back(alignment.shifts[k].x - motion[k].x);
+        dy.push_back(alignment.shifts[k].y - motion[k].y);
+    }
+    auto median = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return (v[v.size() / 2] + v[v.size() / 2 - 1]) * .5;
+    };
+    const Point center(median(dx), median(dy));
+    double peak = 0, sum = 0;
+    for (int k = 0; k < n; ++k) {
+        const double error = cv::norm(Point(dx[k], dy[k]) - center);
+        peak = std::max(peak, error);
+        sum += error * error;
+    }
+    std::cout << (transit ? "Transit" : "Planet") << " RMS " << std::sqrt(sum / n) << " max " << peak << '\n';
+    check(transit ? peak < .12 : std::sqrt(sum / n) < .06 && peak < .16,
+          "Subpixel alignment failed under changing foreground/background brightness");
+    if (transit) {
+        s.keep = 1.;
+        const auto base = astro::projectCompact(data, alignment, s, {});
+        s.preserveDetail = true;
+        const auto detail = astro::projectCompact(data, alignment, s, {});
+        check(detail.detailFrames == 6, "Missing independent transit detail groups");
+        for (int c = 0; c < 3; ++c)
+            check(cv::checkRange(detail.planes[c]) &&
+                      cv::norm(detail.weights[c], base.weights[c], cv::NORM_INF) == 0,
+                  "Transit detail fusion changed coverage");
+    }
+}
+
+void testLargePlanet() {
+    for (int radius : {104, 144, 165}) {
+        astro::Sequence seq;
+        seq.sensor = {512, 512};
+        seq.rawMax = 4095;
+        for (int k = 0; k < 13; ++k) {
+            auto &f = seq.frames.emplace_back();
+            f.raw = cv::Mat(seq.sensor, CV_16U, cv::Scalar(70 + k));
+            if (k == 7)
+                continue; // A real dropout must still be rejected.
+            for (int y = 0; y < 512; ++y)
+                for (int x = 0; x < 512; ++x) {
+                    int dx = x - 256 - k % 3, dy = y - 256;
+                    double r2 = double(dx * dx + dy * dy) / (radius * radius);
+                    if (r2 <= 1.)
+                        f.raw.at<uint16_t>(y, x) += uint16_t(2000 + 40 * (1 - r2));
+                }
+        }
+        astro::Settings s;
+        s.pattern.clear();
+        s.mode = astro::Mode::Planet;
+        astro::extractCompact(seq, s, {});
+        for (int k = 0; k < 13; ++k) {
+            const auto &f = seq.frames[k];
+            check(f.included == (k != 7), "Large disk mistaken for sky or blank exposure accepted");
+            if (f.included)
+                check(cv::norm(f.centroid - astro::Point(256 + k % 3, 256)) < 3, "Lost planet center");
+        }
+    }
+}
+
+void testLostGuide() {
+    astro::Sequence seq;
+    seq.sensor = {256, 160};
+    seq.rawMax = 4095;
+    for (int k = 0; k < 15; ++k) {
+        auto &f = seq.frames.emplace_back();
+        f.raw = cv::Mat(seq.sensor, CV_16U, cv::Scalar(55));
+        const int cx = k == 7 ? 157 : 120 + k % 3;
+        if (k == 8)
+            continue;
+        for (int y = 0; y < f.raw.rows; ++y)
+            for (int x = 0; x < f.raw.cols; ++x) {
+                const double r = std::hypot(x - cx, (y - 80) * 1.15);
+                f.raw.at<uint16_t>(y, x) += uint16_t(900 * (1. - std::tanh((r - 9) * .7)));
+            }
+        f.raw(cv::Rect(202, 40, 4, 4)).setTo(4095);
+    }
+    astro::Settings s;
+    s.pattern.clear();
+    s.mode = astro::Mode::Planet;
+    s.crop = 64;
+    astro::extractCompact(seq, s, {});
+    check(seq.frames[7].included && std::abs(seq.frames[7].centroid.x - 157) < 1 && !seq.frames[8].included &&
+              !seq.frames[8].rejection.isEmpty() && seq.frames[9].included &&
+              std::abs(seq.frames[9].centroid.x - 120) < 1,
+          "Failed to recover the planet after a jump and blank exposure");
+}
+
 void testTimestampPreview() {
     astro::Frame frame;
     frame.raw = cv::Mat(128, 400, CV_16U, cv::Scalar(100));
@@ -182,6 +350,10 @@ int main() {
         testTransitBayerBackground();
         testMissingChannel();
         testTimestampPreview();
+        testKnownMotion(false);
+        testKnownMotion(true);
+        testLostGuide();
+        testLargePlanet();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

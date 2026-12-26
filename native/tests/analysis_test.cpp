@@ -144,6 +144,10 @@ static void checkLocalPhaseCoverage() {
     auto cropped = recommendKernel(seq, a, s);
     require(full.width > cropped.width && cropped.width == .35,
             "APs outside output must not widen the recommended kernel");
+    // A sky AP outside the advice sample still occupies a slot in the alignment.
+    a.aps.insert(a.aps.begin(), AP{});
+    a.aps[0].sky = true;
+    a.aps[1].support = {0, 2};
     auto keep = recommendKeep(seq, a, s);
     require(keep.percent >= 5 && keep.percent <= 100 && keep.frames > 0, "Invalid local keep selection");
 }

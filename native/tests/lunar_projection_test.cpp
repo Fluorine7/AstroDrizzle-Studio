@@ -66,7 +66,7 @@ struct Baseline {
 void testReferenceResult(const Baseline &expected) {
     Fixture f;
     auto &s = f.settings;
-    s.suppressBayerGrid = false; // Original Python projection baseline.
+    s.recenterBayer = false; // Original Python projection baseline.
     s.kernel = expected.kernel;
     s.scale = expected.scale;
     // The Python fixture uses a deliberately tiny canvas, below the automatic minimum.
@@ -124,11 +124,11 @@ void testMonoAndDecodedRGB() {
 
 // Every half-pixel phase bin is populated, but the centers of the samples
 // within those bins differ. A neutral ramp should not turn into colored stripes.
-void testBayerRamp(bool rotated) {
+void testBayerRamp(bool rotated, const std::string &pattern = "GRBG") {
     for (double scale : {1., 1.5, 2., 2.5, 3., 4.}) {
         Settings s;
         s.scale = scale;
-        s.pattern = "GRBG";
+        s.pattern = pattern;
         s.kernelWidth = .45;
         s.normalize = false;
         Sequence seq;
@@ -156,7 +156,7 @@ void testBayerRamp(bool rotated) {
         }
         // Exercise the projection alone, before the color-ratio filter.
         const auto im = projectLunar(seq, {}, plan, s, {});
-        s.suppressBayerGrid = false;
+        s.recenterBayer = false;
         const auto before = projectLunar(seq, {}, plan, s, {});
         check(im.bayerRecentered && !before.bayerRecentered, "Incorrect sampling correction flag");
         check(cv::norm(im.planes[1], before.planes[1], cv::NORM_INF) == 0, "Green changed in projection");
@@ -195,7 +195,7 @@ void testBayerGrid() {
                 im.planes[2].at<float>(y, x) = blue.at<float>(y, x) + g * .03 * std::cos(CV_PI * y / scale - .4);
             }
         const auto green = im.planes[1].clone();
-        suppressBayerGrid(im, scale);
+        suppressBayerGrid(im, scale, GridMode::On);
         check(cv::norm(im.planes[0](interior), red(interior), cv::NORM_INF) < 1e-6 &&
                   cv::norm(im.planes[2](interior), blue(interior), cv::NORM_INF) < 1e-6,
               "Periodic color remained or fine neutral detail changed");
@@ -207,7 +207,7 @@ void testBayerGrid() {
         im.planes[0].at<float>(30, 30) = 0;
         im.planes[1].at<float>(60, 60) = 0;
         const auto b = im.planes[2].at<float>(60, 60);
-        suppressBayerGrid(im, scale);
+        suppressBayerGrid(im, scale, GridMode::On);
         check(im.planes[0].at<float>(30, 30) == 0 && im.planes[2].at<float>(60, 60) == b &&
                   cv::checkRange(im.planes[0]) && cv::checkRange(im.planes[2]),
               "Invalid denominator or missing channel contaminated neighbors");
@@ -216,12 +216,13 @@ void testBayerGrid() {
         im.planes[0].setTo(.25f);
         im.planes[0].colRange(96, size.width).setTo(.625f);
         const auto edge = im.planes[0].clone();
-        suppressBayerGrid(im, scale);
+        suppressBayerGrid(im, scale, GridMode::On);
         check(cv::norm(im.planes[0], edge, cv::NORM_INF) == 0, "Color leaked across a sharp edge");
     }
     Fixture f;
     auto plan = selectLunar(f.seq, f.alignment, f.settings);
-    f.settings.suppressBayerGrid = false;
+    f.settings.recenterBayer = false;
+    f.settings.gridMode = GridMode::Off;
     const auto original = projectLunar(f.seq, f.alignment, plan, f.settings, {});
     const auto off = project(f.seq, f.alignment, plan, f.settings, {});
     check(!off.gridSuppressed && !off.bayerRecentered, "Grid suppression cannot be disabled");
@@ -251,7 +252,7 @@ void testBayerChecker() {
             im.planes.emplace_back(input * gain);
             im.weights.emplace_back(size, CV_32F, cv::Scalar(1));
         }
-        suppressBayerGrid(im, scale);
+        suppressBayerGrid(im, scale, GridMode::On);
         for (int c = 0; c < 3; ++c)
             check(cv::norm(im.planes[c](roi), signal(roi) * ratios[c], cv::NORM_INF) < 2e-6,
                   "Achromatic Bayer checker remained or a genuine line was attenuated");
@@ -260,9 +261,68 @@ void testBayerChecker() {
             im.planes[c] = input * ratios[c];
         im.weights[1].at<float>(130, 86) = 0;
         im.planes[1].at<float>(130, 86) = 0;
-        suppressBayerGrid(im, scale);
+        suppressBayerGrid(im, scale, GridMode::On);
         check(im.planes[1].at<float>(130, 86) == 0 && im.planes[1].at<float>(130, 87) == input(130, 87),
               "Uneven coverage leaked into brightness correction");
+    }
+}
+
+void testAutomaticGrid(double scale) {
+    const int step = int(16 * scale);
+    const cv::Size size(step * 8, step * 4);
+    const cv::Rect left(step, step, step * 2, step * 2), right(step * 6, step, step, step);
+    for (int kind = 0; kind < 7; ++kind) {
+        Image im;
+        cv::RNG rng(789);
+        for (int c = 0; c < 3; ++c) {
+            im.planes.emplace_back(size, CV_32F);
+            im.weights.emplace_back(size, CV_32F, cv::Scalar(1));
+        }
+        cv::Mat1f ref(size);
+        for (int y = 0; y < size.height; ++y) {
+            for (int x = 0; x < size.width; ++x) {
+                const double u = CV_PI * x / scale, v = CV_PI * y / scale;
+                // True axial texture at precisely the sensor frequency.
+                const float g = float(.35 + .009 * std::sin(u + .9) + .007 * std::cos(v) + .0001 * x);
+                ref(y, x) = g;
+                const bool active = x < step * 4;
+                const bool checker = active && (kind == 2 || kind == 3);
+                const bool color =
+                    (active && (kind == 1 || kind == 3 || kind == 5)) || (kind == 4 && x < step && y < step);
+                const float value = g + (checker ? float(.002 * std::cos(u + .2) * std::cos(v - .3)) : 0.f);
+                for (int c = 0; c < 3; ++c) {
+                    float z = value;
+                    if (color && c == 0)
+                        z *= float(1 + .02 * std::cos(u + .2));
+                    // A single color edge spans adjacent tiles without a recurring grid.
+                    if (kind == 6 && c == 0 && x >= step * 2 + step / 2)
+                        z *= 1.06f;
+                    if (kind == 0)
+                        z += rng.uniform(-.0009f, .0009f);
+                    im.planes[c].at<float>(y, x) = z;
+                }
+            }
+        }
+        if (kind == 5)
+            im.weights[2].setTo(0);
+        auto original = im.planes[0].clone(), green = im.planes[1].clone();
+        suppressBayerGrid(im, scale, GridMode::Auto);
+        const bool color = kind == 1 || kind == 3, checker = kind == 2 || kind == 3;
+        if (im.colorGrid != color || im.checkerGrid != checker)
+            std::cerr << "Grid scale " << scale << " case " << kind << " tiles " << im.colorTiles << " / "
+                      << im.checkerTiles << '\n';
+        check(im.colorGrid == color && im.checkerGrid == checker && im.gridSuppressed == (color || checker),
+              "Wrong automatic Bayer grid decision");
+        check(cv::norm(original(right), im.planes[0](right), cv::NORM_INF) == 0,
+              "A local detection touched a remote tile");
+        if (!checker)
+            check(cv::norm(green, im.planes[1], cv::NORM_INF) == 0, "Color filtering changed green");
+        if (color || checker)
+            check(cv::norm(im.planes[0](left), ref(left), cv::NORM_INF) < 3.e-6,
+                  "Detected grid was not removed or real lines were lost");
+        else
+            check(cv::norm(original, im.planes[0], cv::NORM_INF) == 0,
+                  "Weak evidence changed unfiltered data");
     }
 }
 
@@ -320,6 +380,102 @@ void testFitPriority() {
         check(selected(.57) == std::vector<int>{0, 1, *pattern ? 4 : 3, 6},
               "Fallback lost a fit or ignored the phases of the retained frames");
         check(selected(1.) == std::vector<int>{0, 1, 3, 4, 6, 7, 8}, "Full depth must keep all valid frames");
+    }
+}
+
+void testBorrowedPhase() {
+    Fixture f;
+    f.settings.keep = .75;
+    f.settings.pattern = "GRBG";
+    f.settings.correctColor = false;
+    auto &ap = f.alignment.aps[0];
+    ap.textured = true;
+    ap.support = {1, 2};
+    ap.fittedFrames = {0, 1};
+    ap.scores = {102., 101., 100., 99.};
+    ap.valid = {1, 1, 1, 1, 0, 0, 0, 0, 0};
+    for (int k = 0; k < 4; ++k) {
+        ap.shifts[k] = {};
+        f.alignment.shifts[k] = f.seq.frames[k].origin + Point(k == 3 ? 8.5 : 8., 6.);
+    }
+    for (int i : {1, 2}) {
+        auto &p = f.alignment.aps[i];
+        p.fittedFrames = {0, 1, 2, 3};
+        p.shifts[2] = Point(.5, 0);
+        p.shifts[3] = Point(-.5, 0);
+    }
+    auto plan = selectLunar(f.seq, f.alignment, f.settings);
+    const auto &windows = plan.patches[0].windows;
+    check(windows.size() == 3 && windows[2].frame == 2 && windows[2].borrowed &&
+              windows[2].center.x == ap.center.x + .5,
+          "Phase diversity must use the corrected fallback centers");
+}
+
+void testGridCache() {
+    Fixture f;
+    auto &s = f.settings;
+    s.outputSize = {64, 64};
+    s.gridCacheBytes = 64 * 64 * 3 * sizeof(float);
+    s.gridMode = GridMode::Off;
+    const auto plan = select(f.seq, f.alignment, s);
+    auto plain = project(f.seq, f.alignment, plan, s);
+    check(plain.unfiltered.size() == 3, "Grid source not retained at budget boundary");
+    for (auto mode : {GridMode::On, GridMode::Auto, GridMode::Off}) {
+        s.gridMode = mode;
+        s.gridCacheBytes = 0;
+        auto expected = project(f.seq, f.alignment, plan, s);
+        auto next = reprocessGrid(plain, s);
+        check(expected.unfiltered.empty() && expected.gridSuppressed == next.gridSuppressed &&
+                  next.fwhm == expected.fwhm, "Incorrect cache fallback, detection or PSF");
+        for (int c = 0; c < 3; ++c)
+            check(next.weights[c].data == plain.weights[c].data &&
+                      cv::norm(next.planes[c], expected.planes[c], cv::NORM_INF) == 0,
+                  "Cached grid switch changed weights or accumulated prior filtering");
+        plain = std::move(next);
+    }
+}
+
+void testAliasedGrid() {
+    for (bool vertical : {false, true}) {
+        Image im;
+        for (int c = 0; c < 3; ++c) {
+            im.planes.emplace_back(256, 256, CV_32F, cv::Scalar(.4));
+            im.weights.emplace_back(256, 256, CV_32F, cv::Scalar(1));
+        }
+        for (int y = 0; y < 256; ++y)
+            for (int x = 0; x < 256; ++x)
+                im.planes[0].at<float>(y, x) *= float(1 + .02 * std::cos(3 * CV_PI * (vertical ? y : x) / 4));
+        auto original = im.planes[0].clone();
+        suppressBayerGrid(im, 4, GridMode::Auto);
+        check(im.gridTiles == 16 && !im.gridSuppressed && cv::norm(original, im.planes[0], cv::NORM_INF) == 0,
+              "4x detection aliased non-grid color detail onto the Bayer frequency");
+    }
+}
+
+void testNeighborFallback() {
+    Fixture f;
+    f.settings.keep = 1;
+    auto &ap = f.alignment.aps[0];
+    ap.textured = true;
+    ap.support = {1, 2};
+    ap.fittedFrames = {0, 2};
+    ap.shifts[1] = ap.shifts[3] = ap.shifts[4] = {};
+    for (int i : {1, 2}) {
+        auto &p = f.alignment.aps[i];
+        p.fittedFrames = {0, 1, 2, 3};
+        p.shifts[1] = Point(.4 + .1 * i, -.3);
+        p.shifts[3] = Point(2 * i - 3, 0);
+        p.shifts[4] = Point(.4, -.3); // not measured
+    }
+    const auto plan = selectLunar(f.seq, f.alignment, f.settings);
+    for (const auto &w : plan.patches[0].windows) {
+        const int k = w.frame;
+        if (k > 4)
+            continue;
+        const Point expected = f.alignment.shifts[k] - f.seq.frames[k].origin - Point(8, 6) + ap.center +
+                               (k == 1 ? Point(.55, -.3) : ap.shifts[k]);
+        check(w.borrowed == (k == 1) && cv::norm(w.center - expected) < 1.e-10,
+              "Fallback overrode a direct fit or trusted an inconsistent neighbor");
     }
 }
 
@@ -580,13 +736,20 @@ int main() {
                              {.529722571, .507557034, .544128597},
                              {.262032151, 1.087585568, .903742373}});
         testMonoAndDecodedRGB();
-        testBayerRamp(false);
+        for (const auto *pattern : {"GRBG", "GBRG", "RGGB", "BGGR"})
+            testBayerRamp(false, pattern);
         testBayerRamp(true);
+        for (double scale : {1., 1.5, 2., 2.5, 3., 4.})
+            testAutomaticGrid(scale);
         testBayerGrid();
         testBayerChecker();
         testAbortAndDimensions();
         testInteriorSkyBudget();
         testFitPriority();
+        testNeighborFallback();
+        testBorrowedPhase();
+        testAliasedGrid();
+        testGridCache();
         testTrackedRotation();
         testTapOrder();
         testRotatedGaussianOrder();

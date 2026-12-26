@@ -202,12 +202,12 @@ std::vector<AP> placeAPs(const cv::Mat &reference, int &side, int frames) {
     return aps;
 }
 
-void scoreFrame(std::vector<AP> &aps, int k, cv::Mat raw, const std::string &pattern, Point drift, int side,
-                double rawMax, Point rotation) {
+template <class Sample>
+void scoreFrame(std::vector<AP> &aps, int k, const cv::Mat &plane, const std::string &pattern, Point drift,
+                int side, double rawMax, Point rotation) {
     const bool color = !pattern.empty();
-    cv::Mat plane = asFloat(trackingPlane(raw));
     const int bin = color ? 2 : 1;
-    const int w = raw.cols / bin, h = raw.rows / bin, qsize = side / bin;
+    const int w = plane.cols / bin, h = plane.rows / bin, qsize = side / bin;
     cv::Mat values(h, w, CV_32F, cv::Scalar(0));
     std::array<cv::Point, 4> lattice{};
     if (color)
@@ -218,10 +218,10 @@ void scoreFrame(std::vector<AP> &aps, int k, cv::Mat raw, const std::string &pat
         // like sites cancels any constant G1/G2 offset. The scale keeps the
         // mean response to a linear ramp in the original score units.
         for (int y = 0; y < h - 1; ++y) {
-            const float *a = plane.ptr<float>(2 * y + g1.y) + g1.x;
-            const float *b = plane.ptr<float>(2 * y + g2.y) + g2.x;
-            const float *c = plane.ptr<float>(2 * y + g1.y + 2) + g1.x;
-            const float *d = plane.ptr<float>(2 * y + g2.y + 2) + g2.x;
+            const auto *a = plane.ptr<Sample>(2 * y + g1.y) + g1.x;
+            const auto *b = plane.ptr<Sample>(2 * y + g2.y) + g2.x;
+            const auto *c = plane.ptr<Sample>(2 * y + g1.y + 2) + g1.x;
+            const auto *d = plane.ptr<Sample>(2 * y + g2.y + 2) + g2.x;
             float *v = values.ptr<float>(y);
             for (int x = 0; x < w - 1; ++x) {
                 const int i = 2 * x;
@@ -255,9 +255,9 @@ void scoreFrame(std::vector<AP> &aps, int k, cv::Mat raw, const std::string &pat
     };
     for (auto &ap : aps) {
         Point center = ap.center + drift +
-                       lunar::displacement(rotation, ap.center - Point(raw.cols * .5, raw.rows * .5));
-        ap.valid[k] = center.x > -side * .5 && center.y > -side * .5 && center.x < raw.cols + side * .5 &&
-                      center.y < raw.rows + side * .5;
+                       lunar::displacement(rotation, ap.center - Point(plane.cols * .5, plane.rows * .5));
+        ap.valid[k] = center.x > -side * .5 && center.y > -side * .5 && center.x < plane.cols + side * .5 &&
+                      center.y < plane.rows + side * .5;
         const int x0 = int(std::floor(std::nearbyint(center.x - side * .5) / bin));
         const int y0 = int(std::floor(std::nearbyint(center.y - side * .5) / bin));
         const int left = std::clamp(x0, 0, w), top = std::clamp(y0, 0, h);
@@ -270,8 +270,8 @@ void scoreFrame(std::vector<AP> &aps, int k, cv::Mat raw, const std::string &pat
     }
     if (color) {
         for (int y = 0; y < h; ++y) {
-            const float *a = plane.ptr<float>(2 * y + lattice[1].y) + lattice[1].x;
-            const float *b = plane.ptr<float>(2 * y + lattice[2].y) + lattice[2].x;
+            const auto *a = plane.ptr<Sample>(2 * y + lattice[1].y) + lattice[1].x;
+            const auto *b = plane.ptr<Sample>(2 * y + lattice[2].y) + lattice[2].x;
             float *v = values.ptr<float>(y);
             for (int x = 0; x < w; ++x)
                 v[x] = a[2 * x] + b[2 * x];
@@ -332,6 +332,79 @@ std::vector<int> nearest(const std::vector<int> &indices, const std::vector<AP> 
     return order;
 }
 
+// placeAPs emits sorted rows, including a potentially shorter final step.
+// Search outwards in y and x and stop once the next row or column cannot
+// improve the fourth distance. No per-query copy of the complete AP list.
+class TextureIndex {
+    const std::vector<AP> &aps;
+    const std::vector<int> &indices;
+    struct Row {
+        double y;
+        int begin, end;
+    };
+    std::vector<Row> rows;
+
+  public:
+    TextureIndex(const std::vector<AP> &grid, const std::vector<int> &textured)
+        : aps(grid), indices(textured) {
+        for (int i = 0; i < int(indices.size()); ++i) {
+            double y = aps[indices[i]].center.y;
+            if (rows.empty() || rows.back().y != y)
+                rows.push_back({y, i, i});
+            rows.back().end = i + 1;
+        }
+    }
+
+    std::vector<int> query(Point center, double limit) const {
+        // Keep the reference argpartition tie order on small grids.
+        if (indices.size() <= 256)
+            return nearest(indices, aps, center);
+        std::array<std::pair<double, int>, 4> best;
+        int count = 0;
+        auto visit = [&](const Row &row) {
+            const double dy = row.y - center.y;
+            if (dy * dy > limit)
+                return false;
+            int right = int(std::lower_bound(indices.begin() + row.begin, indices.begin() + row.end,
+                                             center.x, [&](int i, double x) { return aps[i].center.x < x; }) -
+                            indices.begin());
+            auto consider = [&](int i) {
+                const Point d = aps[i].center - center;
+                const double distance = d.dot(d);
+                if (distance > limit)
+                    return false;
+                const auto entry = std::make_pair(distance, i);
+                const auto pos = std::lower_bound(best.begin(), best.begin() + count, entry);
+                if (pos != best.end()) {
+                    count = std::min(4, count + 1);
+                    std::move_backward(pos, best.begin() + count - 1, best.begin() + count);
+                    *pos = entry;
+                    if (count == 4)
+                        limit = best.back().first;
+                }
+                return true;
+            };
+            for (int j = right; j < row.end && consider(indices[j]); ++j) {}
+            for (int j = right - 1; j >= row.begin && consider(indices[j]); --j) {}
+            return true;
+        };
+        int below = int(std::lower_bound(rows.begin(), rows.end(), center.y,
+                                         [](const Row &r, double y) { return r.y < y; }) - rows.begin());
+        int above = below - 1;
+        while (below < int(rows.size()) || above >= 0) {
+            if (below < int(rows.size()) && !visit(rows[below++]))
+                below = int(rows.size());
+            if (above >= 0 && !visit(rows[above--]))
+                above = -1;
+        }
+        std::vector<int> found;
+        found.reserve(count);
+        for (int i = 0; i < count; ++i)
+            found.push_back(best[i].second);
+        return found;
+    }
+};
+
 std::pair<double, double> robustScale(const std::vector<double> &samples) {
     const double median = percentile(samples, .5);
     double scale = percentile(samples, .75) - percentile(samples, .25);
@@ -345,6 +418,45 @@ std::pair<double, double> robustScale(const std::vector<double> &samples) {
 }
 
 } // namespace
+
+void lunar::linkNeighbors(Alignment &result, const std::vector<int> &textured,
+                          const std::vector<int> &included, const Progress &progress) {
+    if (textured.empty())
+        return;
+    const int side = result.apSize;
+    const TextureIndex index(result.aps, textured);
+    for (size_t i = 0; i < result.aps.size(); ++i) {
+        if (i % 64 == 0)
+            report(progress, 90 + int(2 * i / result.aps.size()), QStringLiteral("匹配邻近 AP"));
+        auto &ap = result.aps[i];
+        if (ap.textured) {
+            if (ap.fittedFrames.size() < included.size()) {
+                for (int m : index.query(ap.center, 2.25 * side * side)) {
+                    const auto &other = result.aps[m];
+                    const auto d = other.center - ap.center;
+                    if (&other != &ap && d.dot(d) <= 2.25 * side * side && other.fittedFrames.size() >= 2)
+                        ap.support.push_back(m);
+                }
+            }
+            continue;
+        }
+        auto neighbors = index.query(ap.center, std::numeric_limits<double>::infinity());
+        double total = 0;
+        for (int m : neighbors) {
+            const auto &p = result.aps[m];
+            Point d = p.center - ap.center;
+            double w = 1. / (d.dot(d) + .25 * side * side);
+            ap.neighbors.emplace_back(m, w);
+            for (int k : included)
+                ap.shifts[k] += w * p.shifts[k];
+            total += w;
+        }
+        for (int k : included)
+            ap.shifts[k] /= total;
+        for (auto &neighbor : ap.neighbors)
+            neighbor.second /= total;
+    }
+}
 
 Alignment alignLunar(const Sequence &sequence, const Settings &settings, const Progress &progress) {
     const int n = int(sequence.frames.size());
@@ -447,9 +559,11 @@ Alignment alignLunar(const Sequence &sequence, const Settings &settings, const P
     result.aps = placeAPs(reference, side, n);
     result.apSize = side;
     lunar::prepareMotion(sequence, settings, result, drift, included, progress);
-    // A worker holds one float tracking plane, the local energy, and its double integral.
-    // Keep adjacent frames together for mapped recordings and bound scratch on large sensors.
-    const size_t bytesPerScore = first.raw.total() * (pattern.empty() ? 16 : 7);
+    // On an 8/16-bit CFA the green sums/differences are exact integers.
+    // Read those sites directly and retain only the half-size energy and integral.
+    const bool nativeCfa = !pattern.empty() && first.raw.channels() == 1 &&
+                           (first.raw.depth() == CV_8U || first.raw.depth() == CV_16U);
+    const size_t bytesPerScore = first.raw.total() * (pattern.empty() ? 16 : nativeCfa ? 3 : 7);
     const int scoreWorkers = int(std::clamp<size_t>((160u << 20) / std::max<size_t>(1, bytesPerScore), 1,
                                                     std::clamp(cv::getNumThreads(), 1, 8)));
     for (int start = 0; start < int(included.size()); start += scoreWorkers) {
@@ -457,8 +571,16 @@ Alignment alignLunar(const Sequence &sequence, const Settings &settings, const P
         cv::parallel_for_(cv::Range(start, end), [&](const cv::Range &range) {
             for (int j = range.start; j < range.end; ++j) {
                 const int k = included[j];
-                scoreFrame(result.aps, k, sequence.frames[k].raw, pattern, drift[k], side, sequence.rawMax,
-                           result.lunarRotation.empty() ? Point{} : result.lunarRotation[k]);
+                const auto &raw = sequence.frames[k].raw;
+                const auto rotation = result.lunarRotation.empty() ? Point{} : result.lunarRotation[k];
+                if (nativeCfa && raw.type() == CV_16UC1)
+                    scoreFrame<uint16_t>(result.aps, k, raw, pattern, drift[k], side, sequence.rawMax,
+                                         rotation);
+                else if (nativeCfa && raw.type() == CV_8UC1)
+                    scoreFrame<uchar>(result.aps, k, raw, pattern, drift[k], side, sequence.rawMax, rotation);
+                else
+                    scoreFrame<float>(result.aps, k, asFloat(trackingPlane(raw)), pattern, drift[k], side,
+                                      sequence.rawMax, rotation);
             }
         }, end - start);
         report(progress, 36 + int(14 * end / included.size()), QStringLiteral("评估各 AP 局部锐度"));
@@ -485,28 +607,13 @@ Alignment alignLunar(const Sequence &sequence, const Settings &settings, const P
         report(progress, 52 + int(38 * end / textured.size()), QStringLiteral("拟合局部视宁度位移"));
     }
     reference.release();
-    for (auto &ap : result.aps) {
-        if (ap.textured || textured.empty())
-            continue;
-        auto neighbors = nearest(textured, result.aps, ap.center);
-        double total = 0;
-        for (int m : neighbors) {
-            const auto &p = result.aps[m];
-            Point d = p.center - ap.center;
-            double w = 1. / (d.dot(d) + .25 * side * side);
-            ap.neighbors.emplace_back(m, w);
-            for (int k : included)
-                ap.shifts[k] += w * p.shifts[k];
-            total += w;
-        }
-        for (int k : included)
-            ap.shifts[k] /= total;
-        for (auto &neighbor : ap.neighbors)
-            neighbor.second /= total;
-    }
+    lunar::linkNeighbors(result, textured, included, progress);
     std::vector<double> local(n), lap;
     std::vector<int> counts(n);
-    for (const auto &ap : result.aps) {
+    for (size_t i = 0; i < result.aps.size(); ++i) {
+        if (i % 64 == 0)
+            report(progress, 92, QStringLiteral("汇总 AP 质量评分"));
+        const auto &ap = result.aps[i];
         std::vector<double> scores;
         for (int k : included) {
             if (ap.valid[k]) {
