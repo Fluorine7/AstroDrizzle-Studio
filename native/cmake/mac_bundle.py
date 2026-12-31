@@ -15,13 +15,17 @@ MACHO = {bytes.fromhex(m) for m in ("cffaedfe", "feedfacf", "cafebabe", "cafebab
 
 
 def commands(binary):
-    """Read load commands including LC_ID_DYLIB separately from actual dependencies."""
+    """Read dependencies, install names and deployment targets for all bundled slices."""
     output = subprocess.check_output(["/usr/bin/otool", "-l", binary], text=True)
     kind = None
     for line in output.splitlines():
         line = line.strip()
         if line.startswith("cmd "):
             kind = line[4:]
+        elif ((kind == "LC_BUILD_VERSION" and line.startswith("minos ")) or
+              (kind == "LC_VERSION_MIN_MACOSX" and line.startswith("version "))):
+            yield kind, line.split()[1]
+            kind = None
         elif kind and line.startswith(("name ", "path ")):
             path, offset, _ = line.split(" ", 1)[1].rpartition(" (offset ")
             if offset:
@@ -46,12 +50,20 @@ def relative_library(name):
     return Path(name).name
 
 
-def close_dependencies(app):
+def version_tuple(value):
+    major, minor, patch, *_ = [*map(int, value.split(".")), 0, 0]
+    return major, minor, patch
+
+
+def close_dependencies(app, deployment_target):
     contents = app / "Contents"
     frameworks = contents / "Frameworks"
     executables = contents / "MacOS"
-    with (contents / "Info.plist").open("rb") as stream:
-        main = executables / plistlib.load(stream)["CFBundleExecutable"]
+    plist = contents / "Info.plist"
+    with plist.open("rb") as stream:
+        info = plistlib.load(stream)
+    main = executables / info["CFBundleExecutable"]
+    minimum = deployment_target
     architectures = set(subprocess.check_output(["/usr/bin/lipo", "-archs", main], text=True).split())
     binaries = list(macho_files(contents))
     for binary in binaries:
@@ -67,6 +79,14 @@ def close_dependencies(app):
             tmp.replace(binary)
         changes = []
         load_commands = set(commands(binary))
+        versions = [v for k, v in load_commands if k in ("LC_BUILD_VERSION", "LC_VERSION_MIN_MACOSX")]
+        if not versions:
+            raise ValueError(f"{binary.name}: missing macOS deployment target")
+        required = max(versions, key=version_tuple)
+        if deployment_target and version_tuple(required) > version_tuple(deployment_target):
+            raise ValueError(f"{binary.name} requires macOS {required}, above target {deployment_target}")
+        if not minimum or version_tuple(required) > version_tuple(minimum):
+            minimum = required
         bundle_rpaths = {("LC_RPATH", "@executable_path/../Frameworks"), ("LC_RPATH", "@loader_path/../Frameworks")}
         if binary.parent == executables and bundle_rpaths.isdisjoint(load_commands):
             changes.extend(["-add_rpath", "@executable_path/../Frameworks"])
@@ -100,6 +120,10 @@ def close_dependencies(app):
         if changes:
             binary.chmod(binary.stat().st_mode | 0o200)
             subprocess.run(["/usr/bin/install_name_tool", *changes, binary], check=True)
+    # Finder must see the same minimum as the final Mach-O files, including Qt plugins.
+    info["LSMinimumSystemVersion"] = minimum
+    with plist.open("wb") as stream:
+        plistlib.dump(info, stream, sort_keys=False)
     return binaries
 
 
@@ -127,7 +151,9 @@ def identifier(app):
 
 
 def main():
-    source, destination, tool, *plugins = map(Path, sys.argv[1:])
+    source, destination = map(Path, sys.argv[1:3])
+    deployment_target = sys.argv[3]
+    tool, *plugins = map(Path, sys.argv[4:])
     if source.resolve() == destination.resolve():
         raise ValueError("install prefix must be separate from the build bundle")
     if destination.is_symlink() or (destination.exists() and identifier(destination) != identifier(source)):
@@ -152,7 +178,7 @@ def main():
         resources = contents / "Resources"
         resources.mkdir(exist_ok=True)
         (resources / "qt.conf").write_text("[Paths]\nPlugins=PlugIns\n", encoding="utf-8")
-        binaries = close_dependencies(app)
+        binaries = close_dependencies(app, deployment_target)
         sign(app, binaries)
         # copytree preserves the build directory's timestamp. Icon Services uses the
         # bundle timestamp to notice a changed icon when reinstalling to the same path.
